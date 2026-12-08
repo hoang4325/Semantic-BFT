@@ -1,0 +1,755 @@
+"""Invariant and mathematical specification test suite for ATSA."""
+
+from __future__ import annotations
+
+from itertools import combinations
+import math
+import random
+import time
+from typing import Any
+
+import pytest
+
+from src.atsa import (
+    ATSAConfig,
+    ByzantineNode,
+    HonestATSANode,
+    compute_phase2_rounds,
+    default_mock_refine_fn,
+    filter_safe_evidence,
+    run_atsa,
+    run_nowak_rybicki_pure,
+)
+from src.bracha_rb import (
+    KIND_ECHO,
+    KIND_READY,
+    KIND_VAL,
+    BrachaRBNode,
+    RBMessage,
+    deliver_threshold,
+    echo_threshold,
+    ready_amp_threshold,
+)
+from src.network import AsyncNetwork
+from src.tree_ops import (
+    RootedTree,
+    depth,
+    diameter,
+    distance,
+    generate_random_tree,
+    is_connected_subtree,
+    is_strict_tree,
+    lca,
+    lca_set,
+    project,
+    safe_area,
+    shallow_center,
+    tree_convex_hull,
+)
+
+
+def _bruteforce_safe_area(
+    tree: RootedTree,
+    items: list[tuple[int, Any]],
+    f: int,
+) -> set[Any]:
+    """Reference O(C(m, m-f) * |U|) intersection of tree convex hulls."""
+    m = len(items)
+    subset_size = m - f
+    inter: set[Any] | None = None
+    for comb in combinations(items, subset_size):
+        hull = tree_convex_hull(tree, [v for _, v in comb])
+        inter = hull if inter is None else (inter & hull)
+    return inter if inter is not None else set()
+
+
+def _bruteforce_project(tree: RootedTree, v: Any, H: set[Any]) -> Any:
+    """Reference argmin_{u in H} d_T(v, u) with uniqueness check."""
+    dists = [(distance(tree, v, u), u) for u in H]
+    min_d = min(d for d, _ in dists)
+    winners = [u for d, u in dists if d == min_d]
+    assert len(winners) == 1
+    return winners[0]
+
+
+def test_is_strict_tree_and_tree_basics() -> None:
+    vertices = ["r", "a", "b", "a1", "a2", "b1"]
+    edges = [("r", "a"), ("r", "b"), ("a", "a1"), ("a", "a2"), ("b", "b1")]
+    assert is_strict_tree(vertices, edges, root="r")
+
+    # Invalid cases: cycle, disconnected, self-loop, duplicate edge, missing root, empty
+    assert not is_strict_tree(["r", "a", "b"], [("r", "a"), ("a", "b"), ("b", "r")], "r")
+    assert not is_strict_tree(["r", "a", "b"], [("r", "a")], "r")
+    assert not is_strict_tree(["r", "a"], [("r", "a"), ("a", "a")], "r")
+    assert not is_strict_tree(["r", "a", "b"], [("r", "a"), ("a", "r")], "r")
+    assert not is_strict_tree(["r", "a"], [("r", "a")], "missing")
+    assert not is_strict_tree([], [], None)
+
+    tree = RootedTree(vertices, edges, root="r")
+    assert is_strict_tree(tree)
+    assert depth(tree, "r") == 0
+    assert depth(tree, "a") == 1
+    assert depth(tree, "a1") == 2
+    assert lca(tree, "a1", "a2") == "a"
+    assert lca(tree, "a1", "b1") == "r"
+    assert lca_set(tree, ["a1", "a2"]) == "a"
+    assert distance(tree, "a1", "b1") == 4
+    assert distance(tree, "a1", "a1") == 0
+    assert diameter(tree) == 4
+    assert tree_convex_hull(tree, ["a1", "b1"]) == {"a1", "a", "r", "b", "b1"}
+
+    rebuilt = RootedTree.from_parents(tree.parent, "r")
+    assert diameter(rebuilt) == 4
+    assert rebuilt.depth_map == tree.depth_map
+
+
+def test_safe_area_matches_bruteforce() -> None:
+    rng = random.Random(101)
+    for _ in range(50):
+        h = rng.randint(2, 5)
+        tree = generate_random_tree(h, rng)
+        f = rng.choice([0, 1, 2])
+        m = rng.randint(2 * f + 1, max(2 * f + 1, 3 * f + 3))
+        items = [(sid, rng.choice(tree.vertices)) for sid in range(m)]
+        fast_h = safe_area(tree, items, f)
+        ref_h = _bruteforce_safe_area(tree, items, f)
+        assert fast_h == ref_h
+        assert is_connected_subtree(tree, fast_h)
+
+
+def test_project_matches_bruteforce() -> None:
+    rng = random.Random(202)
+    for _ in range(50):
+        tree = generate_random_tree(rng.randint(2, 5), rng)
+        seeds = rng.sample(tree.vertices, min(len(tree.vertices), rng.randint(1, 4)))
+        sub_h = tree_convex_hull(tree, seeds)
+        for v in tree.vertices:
+            assert project(tree, v, sub_h) == _bruteforce_project(tree, v, sub_h)
+
+
+def test_shallow_center_even_and_odd_tiebreak() -> None:
+    # Tree: r -> {a, b}, a -> a1, a1 -> a2
+    tree = RootedTree(
+        ["r", "a", "b", "a1", "a2"],
+        [("r", "a"), ("r", "b"), ("a", "a1"), ("a1", "a2")],
+        root="r",
+    )
+    # Diameter 2 even path (a, r, b) -> unique center r
+    assert shallow_center(tree, {"a", "r", "b"}) == "r"
+    # Diameter 1 odd path (r, a) -> tie-break to shallower r (depth 0 < 1)
+    assert shallow_center(tree, {"r", "a"}) == "r"
+    # Diameter 3 odd path (a1, a, r, b) -> adjacent centers {a, r} -> shallower r
+    assert shallow_center(tree, {"a1", "a", "r", "b"}) == "r"
+    # Diameter 3 odd path (a2, a1, a, r) -> adjacent centers {a1, a} -> shallower a
+    assert shallow_center(tree, {"a2", "a1", "a", "r"}) == "a"
+    # Diameter 4 even path (a2, a1, a, r, b) -> unique center a
+    assert shallow_center(tree, {"a2", "a1", "a", "r", "b"}) == "a"
+
+
+def test_network_determinism_and_adversarial_priority() -> None:
+    def run_trace(seed: int) -> tuple[float, list[tuple[float, str, int, int, Any]]]:
+        net = AsyncNetwork(
+            num_nodes=5,
+            seed=seed,
+            scheduler_mode="adversarial_async",
+            byzantine_ids=[4],
+            record_trace=True,
+        )
+        received: list[tuple[float, int, int, Any]] = []
+        for nid in range(5):
+            net.register_handler(
+                nid,
+                lambda sender, payload, rx=nid: received.append((net.now, sender, rx, payload)),
+            )
+        for nid in range(4):
+            net.broadcast(nid, f"h_{nid}")
+        net.send_equivocating(4, {0: "eq_0", 1: "eq_1", 2: "eq_2", 3: "eq_3"})
+        net.run()
+        return net.now, [(ev.time, ev.kind, ev.sender, ev.receiver, ev.payload) for ev in net.trace]
+
+    t1, tr1 = run_trace(42)
+    t2, tr2 = run_trace(42)
+    assert t1 == t2
+    assert tr1 == tr2
+
+    # First 4 delivered messages must be all Byzantine equivocations before any honest message.
+    byz_times = [ev[0] for ev in tr1 if ev[2] == 4]
+    honest_times = [ev[0] for ev in tr1 if ev[2] != 4]
+    assert len(byz_times) == 4
+    assert max(byz_times) < min(honest_times)
+    byz_payloads = {ev[3]: ev[4] for ev in tr1 if ev[2] == 4}
+    assert byz_payloads == {0: "eq_0", 1: "eq_1", 2: "eq_2", 3: "eq_3"}
+
+
+def test_bracha_rb_properties() -> None:
+    assert echo_threshold(4, 1) == 3
+    assert echo_threshold(7, 2) == 5
+    assert echo_threshold(10, 2) == 7
+    assert ready_amp_threshold(2) == 3
+    assert deliver_threshold(2) == 5
+
+    # 1. Honest RB Validity & Totality + spoofing / duplicate defenses
+    n, f = 7, 2
+    net = AsyncNetwork(n, seed=77, scheduler_mode="adversarial_async", byzantine_ids=[5, 6])
+    delivered: dict[int, dict[tuple[Any, int], Any]] = {i: {} for i in range(n)}
+    nodes: dict[int, BrachaRBNode] = {}
+
+    for i in range(n):
+        rb = BrachaRBNode(
+            node_id=i,
+            n=n,
+            f=f,
+            network=net,
+            on_deliver=lambda tag, bc, val, nid=i: delivered[nid].__setitem__((tag, bc), val),
+        )
+        nodes[i] = rb
+        if i < 5:
+            net.register_handler(i, rb.handle_message)
+        else:
+            net.register_handler(i, lambda _s, _m: None)
+
+    nodes[0].rb_broadcast("r1", "v_honest")
+    # Byzantine node 5 tries spoofing VAL as broadcaster 0 and duplicating ECHO from 5.
+    net.broadcast(5, RBMessage(KIND_VAL, "r1", 0, "v_spoof"))
+    net.broadcast(5, RBMessage(KIND_ECHO, "r1", 0, "v_spoof"))
+    net.broadcast(5, RBMessage(KIND_ECHO, "r1", 0, "v_spoof"))
+    # Byzantine equivocation as broadcaster 6: force delivery of "v_A" while sending "v_B" to node 4.
+    net.send_equivocating(
+        6,
+        {
+            0: RBMessage(KIND_VAL, "r1", 6, "v_A"),
+            1: RBMessage(KIND_VAL, "r1", 6, "v_A"),
+            2: RBMessage(KIND_VAL, "r1", 6, "v_A"),
+            3: RBMessage(KIND_VAL, "r1", 6, "v_A"),
+            4: RBMessage(KIND_VAL, "r1", 6, "v_B"),
+        },
+    )
+    net.broadcast(6, RBMessage(KIND_ECHO, "r1", 6, "v_A"))
+    net.broadcast(6, RBMessage(KIND_READY, "r1", 6, "v_A"))
+
+    net.run()
+
+    for i in range(5):
+        assert delivered[i][("r1", 0)] == "v_honest"
+        assert delivered[i][("r1", 6)] == "v_A"
+
+
+def test_small_diameter_trees() -> None:
+    t0 = RootedTree(["r"], [], root="r")
+    assert compute_phase2_rounds(t0) == 0
+    res0 = run_atsa(t0, {0: "r", 1: "r", 2: "r"}, ATSAConfig(n=4, f=1, seed=1))
+    assert res0.all_decided
+    assert res0.expected_rounds == 0
+    assert all(nd.rounds_completed == 0 for nd in res0.nodes.values())
+    assert set(res0.decisions.values()) == {"r"}
+
+    t1 = RootedTree(["r", "a"], [("r", "a")], root="r")
+    assert compute_phase2_rounds(t1) == 0
+    res1 = run_atsa(t1, {0: "r", 1: "a", 2: "r"}, ATSAConfig(n=4, f=1, seed=2))
+    assert res1.all_decided
+    assert res1.expected_rounds == 0
+    for y_i in res1.decisions.values():
+        assert y_i in res1.convex_hull_honest
+    for y_i in res1.decisions.values():
+        for y_j in res1.decisions.values():
+            assert distance(t1, y_i, y_j) <= 1
+
+
+def test_optimistic_wait_mode_and_random_async() -> None:
+    rng = random.Random(303)
+    for idx in range(30):
+        tree = generate_random_tree(rng.randint(2, 4), rng)
+        n, f = 7, 1
+        honest_inputs = {nid: rng.choice(tree.vertices) for nid in range(n - f)}
+        strategy = "silent" if idx % 2 == 0 else "equivocate_and_forge"
+        mode = "random_async" if idx % 3 == 0 else "adversarial_async"
+        cfg = ATSAConfig(
+            n=n,
+            f=f,
+            tau=2,
+            wait_mode="optimistic",
+            optimistic_wait_delta=12.0,
+            balanced_sampling=(idx % 2 == 1),
+            scheduler_mode=mode,
+            seed=5000 + idx,
+            byzantine_strategy=strategy,
+        )
+        res = run_atsa(tree, honest_inputs, cfg)
+        assert res.all_decided
+        for nd in res.nodes.values():
+            assert len(nd.phase1_multiset) >= n - f
+            assert nd.rounds_completed == res.expected_rounds
+            assert nd.decision in res.convex_hull_honest
+        for y_i in res.decisions.values():
+            for y_j in res.decisions.values():
+                assert distance(tree, y_i, y_j) <= 1
+
+
+def test_nowak_rybicki_pure_baseline() -> None:
+    rng = random.Random(404)
+    configs = [(4, 1), (5, 1), (7, 1), (7, 2), (8, 2), (10, 2)]
+    for idx, (n, f) in enumerate(configs * 10):
+        tree = generate_random_tree(rng.randint(2, 5), rng)
+        honest_inputs = {nid: rng.choice(tree.vertices) for nid in range(n - f)}
+        cfg = ATSAConfig(
+            n=n,
+            f=f,
+            scheduler_mode="adversarial_async",
+            seed=9000 + idx,
+            byzantine_strategy="equivocate_and_forge",
+        )
+        res = run_nowak_rybicki_pure(tree, honest_inputs, cfg)
+        assert res.all_decided
+        assert res.total_refine_calls == 0
+        assert res.total_phase2_refine_calls == 0
+        assert res.network_messages_sent > 0
+        for nd in res.nodes.values():
+            assert nd.rounds_completed == res.expected_rounds
+            assert len(nd.phase1_multiset) == 0
+            assert nd.decision in res.convex_hull_honest
+        for y_i in res.decisions.values():
+            for y_j in res.decisions.values():
+                assert distance(tree, y_i, y_j) <= 1
+
+
+def test_esafe_boundary_n7_f1() -> None:
+    """Requirement 6: n=7, f=1 with 3 votes below branch A and 3 below branch B -> H_i={A, r, B} and E_safe non-empty."""
+    vertices = ["r", "A", "B", "A1", "A2", "A3", "B1", "B2", "B3"]
+    edges = [
+        ("r", "A"),
+        ("r", "B"),
+        ("A", "A1"),
+        ("A", "A2"),
+        ("A", "A3"),
+        ("B", "B1"),
+        ("B", "B2"),
+        ("B", "B3"),
+    ]
+    tree = RootedTree(vertices, edges, root="r")
+    items = [
+        (0, "A1", "ev_A1"),
+        (1, "A2", "ev_A2"),
+        (2, "A3", "ev_A3"),
+        (3, "B1", "ev_B1"),
+        (4, "B2", "ev_B2"),
+        (5, "B3", "ev_B3"),
+    ]
+    H_i = safe_area(tree, [(sid, v) for sid, v, _ in items], f=1)
+    assert H_i == {"A", "r", "B"}
+
+    # Naive hard filter x_j in H_i would wrongly produce empty list!
+    naive_in_hi = [item for item in items if item[1] in H_i]
+    assert naive_in_hi == []
+
+    e_safe_unbalanced = filter_safe_evidence(tree, H_i, items, balanced_sampling=False)
+    assert len(e_safe_unbalanced) == 6
+    assert {ev.projected_vertex for ev in e_safe_unbalanced} == {"A", "B"}
+    assert {ev.projected_leaf for ev in e_safe_unbalanced} == {"A", "B"}
+
+    e_safe_balanced = filter_safe_evidence(
+        tree, H_i, items, balanced_sampling=True, max_per_branch=2, rng=random.Random(7)
+    )
+    assert len(e_safe_balanced) == 4
+    assert sum(1 for ev in e_safe_balanced if ev.projected_vertex == "A") == 2
+    assert sum(1 for ev in e_safe_balanced if ev.projected_vertex == "B") == 2
+
+    # End-to-end ATSA run with n=7, f=1, silent Byzantine node so M_i is exact 6 leaves.
+    cfg = ATSAConfig(
+        n=7,
+        f=1,
+        tau=1,
+        wait_mode="strict",
+        balanced_sampling=True,
+        scheduler_mode="adversarial_async",
+        seed=71,
+        byzantine_strategy="silent",
+    )
+    honest_inputs = {sid: v for sid, v, _ in items}
+    res = run_atsa(tree, honest_inputs, cfg, byzantine_ids=[6])
+    assert res.all_decided
+    assert res.total_refine_calls == 6
+    for nd in res.nodes.values():
+        assert nd.safe_area_phase1 == {"A", "r", "B"}
+        assert nd.triggered
+        assert nd.e_safe is not None and len(nd.e_safe) > 0
+        assert nd.decision in res.convex_hull_honest
+    for y_i in res.decisions.values():
+        for y_j in res.decisions.values():
+            assert distance(tree, y_i, y_j) <= 1
+
+
+def test_esafe_vertical_chain_n7_f1() -> None:
+    """Point 1 regression: vertical chain H_i = {r, A} retains dissenting evidence projecting to r."""
+    vertices = ["r", "A", "B", "C", "D"]
+    edges = [("r", "A"), ("r", "B"), ("r", "C"), ("r", "D")]
+    tree = RootedTree(vertices, edges, root="r")
+
+    items = [
+        (0, "A", "ev_A0"),
+        (1, "A", "ev_A1"),
+        (2, "A", "ev_A2"),
+        (3, "B", "ev_B"),
+        (4, "C", "ev_C"),
+        (5, "D", "ev_D"),
+    ]
+    H_i = safe_area(tree, [(sid, v) for sid, v, _ in items], f=1)
+    assert H_i == {"r", "A"}
+
+    # Unbalanced retains all 6 items: 3 projected onto "A" and 3 dissenting votes onto "r".
+    e_safe_unbalanced = filter_safe_evidence(tree, H_i, items, balanced_sampling=False)
+    assert len(e_safe_unbalanced) == 6
+    assert sum(1 for ev in e_safe_unbalanced if ev.projected_vertex == "A") == 3
+    assert sum(1 for ev in e_safe_unbalanced if ev.projected_vertex == "r") == 3
+
+    # Balanced with max_per_branch=2 caps both "A" and "r" at 2 each.
+    e_safe_balanced = filter_safe_evidence(
+        tree, H_i, items, balanced_sampling=True, max_per_branch=2, rng=random.Random(9)
+    )
+    assert len(e_safe_balanced) == 4
+    assert sum(1 for ev in e_safe_balanced if ev.projected_vertex == "A") == 2
+    assert sum(1 for ev in e_safe_balanced if ev.projected_vertex == "r") == 2
+
+    # Asymmetric group sizes (4 on "A", 2 projecting to "r") with max_per_branch=3 caps only "A".
+    asym_items = [
+        (0, "A", "ev_A0"),
+        (1, "A", "ev_A1"),
+        (2, "A", "ev_A2"),
+        (3, "A", "ev_A3"),
+        (4, "B", "ev_B"),
+        (5, "C", "ev_C"),
+    ]
+    assert safe_area(tree, [(sid, v) for sid, v, _ in asym_items], f=1) == {"r", "A"}
+    e_safe_asym = filter_safe_evidence(
+        tree, {"r", "A"}, asym_items, balanced_sampling=True, max_per_branch=3, rng=random.Random(9)
+    )
+    assert len(e_safe_asym) == 5
+    assert sum(1 for ev in e_safe_asym if ev.projected_vertex == "A") == 3
+    assert sum(1 for ev in e_safe_asym if ev.projected_vertex == "r") == 2
+
+    # End-to-end ATSA run verifies every honest node passes both "A" and "r" evidence into E_safe.
+    cfg = ATSAConfig(
+        n=7,
+        f=1,
+        tau=1,
+        wait_mode="strict",
+        balanced_sampling=True,
+        max_evidence_per_branch=2,
+        scheduler_mode="adversarial_async",
+        seed=72,
+        byzantine_strategy="silent",
+    )
+    honest_inputs = {sid: v for sid, v, _ in items}
+    res = run_atsa(tree, honest_inputs, cfg, byzantine_ids=[6])
+    assert res.all_decided
+    assert res.total_refine_calls == 6
+    for nd in res.nodes.values():
+        assert nd.safe_area_phase1 == {"r", "A"}
+        assert nd.triggered
+        assert nd.e_safe is not None
+        assert sum(1 for ev in nd.e_safe if ev.projected_vertex == "A") == 2
+        assert sum(1 for ev in nd.e_safe if ev.projected_vertex == "r") == 2
+        assert nd.decision in res.convex_hull_honest
+    for y_i in res.decisions.values():
+        for y_j in res.decisions.values():
+            assert distance(tree, y_i, y_j) <= 1
+
+
+def test_future_round_buffering_and_asymmetric_quorums() -> None:
+    """Verify Points 2, 3, and 4: future-round buffering, U_i deduplication, and asymmetric M_i."""
+    # Point 2: Node 0 suffers extreme Phase 1 / LLM latency while peers complete Round 1
+    # and send Round 2 RB + WITNESS messages BEFORE node 0 enters Phase 2.
+    tree = RootedTree(["0", "1", "2", "3", "4"], [("0", "1"), ("1", "2"), ("2", "3"), ("3", "4")], "0")
+    assert compute_phase2_rounds(tree) == 2
+
+    n, f = 7, 1
+    honest_ids = (0, 1, 2, 3, 4, 5)
+    byz_ids = (6,)
+    cfg = ATSAConfig(
+        n=n,
+        f=f,
+        tau=1,
+        wait_mode="strict",
+        scheduler_mode="adversarial_async",
+        seed=314,
+        byzantine_strategy="equivocate_and_forge",
+    )
+    net = AsyncNetwork(n, seed=cfg.seed, scheduler_mode=cfg.scheduler_mode, byzantine_ids=byz_ids)
+
+    class DelayedPhase2Node(HonestATSANode):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.saw_future_round2_rb_before_phase2 = False
+            self.saw_future_round2_witness_before_phase2 = False
+
+        def _enter_phase2(self, start_vertex: Any) -> None:
+            self.network.schedule_timer(self.node_id, 150.0, ("delayed_phase2", start_vertex))
+
+        def on_timer(self, payload: Any) -> None:
+            if isinstance(payload, tuple) and payload[0] == "delayed_phase2":
+                self.saw_future_round2_rb_before_phase2 = len(self._rb_delivered[2]) >= 1
+                self.saw_future_round2_witness_before_phase2 = len(self._pending_witnesses[2]) >= 1
+                super()._enter_phase2(payload[1])
+                return
+            super().on_timer(payload)
+
+    honest_inputs = {0: "0", 1: "1", 2: "2", 3: "3", 4: "4", 5: "2"}
+    nodes: dict[int, HonestATSANode] = {}
+    slow_node = DelayedPhase2Node(0, tree, cfg, net, honest_inputs[0], refine_seed=1)
+    nodes[0] = slow_node
+    net.register_handler(0, slow_node.on_message, slow_node.on_timer)
+
+    for nid in range(1, 6):
+        nd = HonestATSANode(nid, tree, cfg, net, honest_inputs[nid], refine_seed=nid + 1)
+        nodes[nid] = nd
+        net.register_handler(nid, nd.on_message, nd.on_timer)
+
+    byz = ByzantineNode(6, tree, cfg, net, honest_ids, ("0",), seed=99)
+    net.register_handler(6, byz.on_message)
+
+    for nid in honest_ids:
+        nodes[nid].start()
+    byz.start()
+
+    net.run(stop_when=lambda: all(nd.decided for nd in nodes.values()), max_events=50_000)
+
+    assert slow_node.saw_future_round2_rb_before_phase2
+    assert slow_node.saw_future_round2_witness_before_phase2
+    assert all(nd.decided and nd.rounds_completed == 2 for nd in nodes.values())
+    hull = tree_convex_hull(tree, honest_inputs.values())
+    for nd in nodes.values():
+        assert nd.decision in hull
+    decs = [nd.decision for nd in nodes.values()]
+    assert all(distance(tree, a, b) <= 1 for a in decs for b in decs)
+
+    # Point 3: SafeArea enforces unique sender_id and handles dynamic m in [n-f, n].
+    with pytest.raises(ValueError, match="Duplicate sender_id"):
+        safe_area(tree, [(0, "0"), (0, "1"), (1, "2")], f=1)
+    # m = 6, f = 1 -> limit = 4: {"1", "2"}; adding 7th vote at "3" (m = 7 -> limit = 5) gives {"1", "2", "3"}.
+    votes_m6 = [(0, "0"), (1, "1"), (2, "2"), (3, "2"), (4, "2"), (5, "4")]
+    assert safe_area(tree, votes_m6, f=1) == {"1", "2"}
+    assert safe_area(tree, votes_m6 + [(6, "3")], f=1) == {"1", "2", "3"}
+
+    # Point 4: adversarial_async delivers all f Byzantine senders + distinct honest subsets across nodes.
+    for n_cfg, f_cfg in [(4, 1), (7, 2)]:
+        t_asym = generate_random_tree(3, random.Random(n_cfg * 10 + f_cfg))
+        h_inputs = {nid: t_asym.vertices[nid % len(t_asym.vertices)] for nid in range(n_cfg - f_cfg)}
+        res_asym = run_atsa(
+            t_asym,
+            h_inputs,
+            ATSAConfig(
+                n=n_cfg,
+                f=f_cfg,
+                tau=1,
+                wait_mode="strict",
+                scheduler_mode="adversarial_async",
+                seed=808,
+                byzantine_strategy="equivocate_and_forge",
+            ),
+        )
+        byz_set = set(res_asym.byzantine_ids)
+        sender_sets = []
+        for nd in res_asym.nodes.values():
+            keys = frozenset(nd.phase1_multiset.keys())
+            assert byz_set.issubset(keys)
+            sender_sets.append(keys)
+        assert len(set(sender_sets)) >= 2
+
+
+def test_lemma1_strict_n4f1_and_n7f2() -> None:
+    """Requirement 4: Lemma 1 at (4,1) and (7,2) with wait_mode='strict' -> |H_i|==1, 0% trigger."""
+    rng = random.Random(606)
+    for n, f in [(4, 1), (7, 2)]:
+        for idx in range(200):
+            tree = generate_random_tree(rng.randint(2, 5), rng)
+            honest_inputs = {nid: rng.choice(tree.vertices) for nid in range(n - f)}
+            cfg = ATSAConfig(
+                n=n,
+                f=f,
+                tau=10,  # Large tau ensures trigger only depends on |H_i| >= 2.
+                wait_mode="strict",
+                scheduler_mode="adversarial_async",
+                seed=12000 + idx,
+                byzantine_strategy="equivocate_and_forge",
+            )
+            res = run_atsa(tree, honest_inputs, cfg)
+            assert res.all_decided
+            assert res.total_refine_calls == 0
+            for nd in res.nodes.values():
+                assert nd.safe_area_phase1 is not None
+                assert len(nd.safe_area_phase1) == 1
+                assert not nd.triggered
+
+
+def test_lemma3_deep_lca_zero_refine() -> None:
+    """Requirement 5: Lemma 3 when depth(LCA(X_H)) >= tau -> 0 refine calls regardless of Byzantine behavior."""
+    rng = random.Random(707)
+    for n, f in [(5, 1), (7, 1), (8, 2), (10, 2)]:
+        for idx in range(50):
+            h = rng.randint(3, 5)
+            tree = generate_random_tree(h, rng)
+            tau = rng.randint(1, h - 1)
+            candidates = [
+                v for v in tree.vertices if depth(tree, v) >= tau and len(tree.children[v]) >= 1
+            ]
+            if not candidates:
+                candidates = [v for v in tree.vertices if depth(tree, v) >= tau]
+            anchor = rng.choice(candidates)
+            subtree_nodes = [v for v in tree.vertices if tree.is_ancestor(anchor, v)]
+            honest_inputs = {nid: rng.choice(subtree_nodes) for nid in range(n - f)}
+            cfg = ATSAConfig(
+                n=n,
+                f=f,
+                tau=tau,
+                wait_mode="strict",
+                scheduler_mode="adversarial_async",
+                seed=15000 + idx,
+                byzantine_strategy="equivocate_and_forge",
+            )
+            res = run_atsa(tree, honest_inputs, cfg)
+            assert depth(tree, res.lca_honest) >= tau
+            assert res.total_refine_calls == 0
+            assert res.total_phase2_refine_calls == 0
+            assert res.all_decided
+            for nd in res.nodes.values():
+                assert not nd.triggered
+                assert nd.decision in res.convex_hull_honest
+
+
+def test_10000_random_runs_invariants() -> None:
+    """Run 10,000 adversarial randomized simulations and assert 100% invariant compliance."""
+    configs = [(4, 1), (5, 1), (7, 1), (7, 2), (8, 2), (10, 2)]
+    total_runs = 10_000
+    base_count, rem = divmod(total_runs, len(configs))
+    schedule_counts = {
+        cfg: base_count + (1 if idx < rem else 0) for idx, cfg in enumerate(configs)
+    }
+    assert sum(schedule_counts.values()) == 10_000
+
+    master_rng = random.Random(20261208)
+
+    validity_violations = 0
+    agreement_violations = 0
+    termination_failures = 0
+    phase2_llm_calls = 0
+    empty_esafe_on_trigger = 0
+
+    lemma1_runs = 0
+    lemma1_violations = 0
+    lemma3_runs = 0
+    lemma3_violations = 0
+    triggered_runs = 0
+    total_refine_calls = 0
+
+    start_wall = time.perf_counter()
+    run_id = 0
+
+    for n, f in configs:
+        count = schedule_counts[(n, f)]
+        for local_idx in range(count):
+            run_id += 1
+            height = master_rng.randint(2, 5)
+            tree = generate_random_tree(height, master_rng)
+            tau = master_rng.randint(1, max(1, height - 1))
+
+            # ~25% of runs sample honest inputs inside a deep subtree (depth(LCA(X_H)) >= tau)
+            # to systematically stress Lemma 3 alongside general shallow/split runs.
+            deep_candidates = [v for v in tree.vertices if depth(tree, v) >= tau]
+            if local_idx % 4 == 0 and deep_candidates:
+                anchor = master_rng.choice(deep_candidates)
+                pool = [v for v in tree.vertices if tree.is_ancestor(anchor, v)]
+                honest_inputs = {nid: master_rng.choice(pool) for nid in range(n - f)}
+            else:
+                honest_inputs = {nid: master_rng.choice(tree.vertices) for nid in range(n - f)}
+
+            byz_strategy = "equivocate_and_forge" if local_idx % 2 == 0 else "mixed"
+            cfg = ATSAConfig(
+                n=n,
+                f=f,
+                tau=tau,
+                wait_mode="strict",
+                balanced_sampling=(local_idx % 3 == 0),
+                max_evidence_per_branch=3 if local_idx % 3 == 0 else None,
+                scheduler_mode="adversarial_async",
+                seed=100_000 + run_id,
+                use_phase1=True,
+                byzantine_strategy=byz_strategy,
+            )
+
+            res = run_atsa(
+                tree=tree,
+                honest_inputs=honest_inputs,
+                config=cfg,
+                refine_fn=default_mock_refine_fn,
+            )
+
+            expected_r = compute_phase2_rounds(tree)
+            phase2_llm_calls += res.total_phase2_refine_calls
+            total_refine_calls += res.total_refine_calls
+            if res.total_refine_calls > 0:
+                triggered_runs += 1
+
+            # 1. Termination in exact R = ceil(log2(Diameter(T))) rounds
+            if not res.all_decided or any(
+                nd.rounds_completed != expected_r for nd in res.nodes.values()
+            ):
+                termination_failures += 1
+
+            # 2. Strong Tree-Convex Validity
+            hull = res.convex_hull_honest
+            if any(nd.decision not in hull for nd in res.nodes.values()):
+                validity_violations += 1
+
+            # 3. 1-Granularity Agreement: d_T(y_i, y_j) <= 1
+            decs = list(res.decisions.values())
+            if any(distance(tree, yi, yj) > 1 for yi in decs for yj in decs):
+                agreement_violations += 1
+
+            # Check non-empty E_safe whenever triggered
+            for nd in res.nodes.values():
+                if nd.triggered and (nd.e_safe is None or len(nd.e_safe) == 0):
+                    empty_esafe_on_trigger += 1
+
+            # 4. Lemma 1: (4,1) and (7,2) with wait_mode="strict" -> |H_i| == 1, 0% trigger
+            if (n, f) in ((4, 1), (7, 2)):
+                lemma1_runs += 1
+                if res.total_refine_calls != 0 or any(
+                    nd.safe_area_phase1 is None or len(nd.safe_area_phase1) != 1
+                    for nd in res.nodes.values()
+                ):
+                    lemma1_violations += 1
+
+            # 5. Lemma 3: depth(LCA(X_H)) >= tau -> 0 refine calls
+            if depth(tree, res.lca_honest) >= tau:
+                lemma3_runs += 1
+                if res.total_refine_calls != 0:
+                    lemma3_violations += 1
+
+    elapsed = time.perf_counter() - start_wall
+
+    print(
+        "\n"
+        "=== ATSA 10,000-Run Invariant Verification Report ===\n"
+        f"Total runs executed        : {run_id} (elapsed: {elapsed:.2f}s)\n"
+        f"Configs (n, f)             : {schedule_counts}\n"
+        f"Validity violations        : {validity_violations} ({100.0 * validity_violations / run_id:.2f}%)\n"
+        f"1-Granularity violations   : {agreement_violations} ({100.0 * agreement_violations / run_id:.2f}%)\n"
+        f"Termination failures       : {termination_failures} ({100.0 * (run_id - termination_failures) / run_id:.2f}% terminated in exact R)\n"
+        f"Lemma 1 ((4,1)&(7,2)) runs : {lemma1_runs}, violations: {lemma1_violations}\n"
+        f"Lemma 3 (deep LCA) runs    : {lemma3_runs}, violations: {lemma3_violations}\n"
+        f"Triggered runs (Phase 1)   : {triggered_runs}/{run_id}, total refine calls: {total_refine_calls}\n"
+        f"Phase 2 LLM refine calls   : {phase2_llm_calls}\n"
+        f"Empty E_safe on trigger    : {empty_esafe_on_trigger}\n"
+        "====================================================="
+    )
+
+    assert run_id == 10_000
+    assert validity_violations == 0
+    assert agreement_violations == 0
+    assert termination_failures == 0
+    assert lemma1_runs == schedule_counts[(4, 1)] + schedule_counts[(7, 2)]
+    assert lemma1_violations == 0
+    assert lemma3_runs > 0
+    assert lemma3_violations == 0
+    assert phase2_llm_calls == 0
+    assert empty_esafe_on_trigger == 0
+    assert triggered_runs > 0
