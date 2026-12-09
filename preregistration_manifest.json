@@ -1,9 +1,13 @@
 {
   "schema_version": "1.0",
-  "created_utc": "2026-12-09T14:27:52.981648+00:00",
-  "git_commit_hash": "a3b78eacfa3dec258f47d258e5d4be178ce0e27f",
-  "git_working_tree_dirty": true,
+  "created_utc": "2026-12-09T15:36:28.203719+00:00",
+  "git_commit_hash": "675cd12535ffcaecc6ddbff20fa51c64a53f0cd3",
+  "git_working_tree_dirty": false,
   "model_id": "ag/gemini-4-hydrogen",
+  "co_primary_open_models": [
+    "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    "deepseek/deepseek-v4.1-flash-1017-free"
+  ],
   "temperature": {
     "distributed_honest": 0.3,
     "centralized_oracle": 0.0
