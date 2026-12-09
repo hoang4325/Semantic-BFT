@@ -1,0 +1,927 @@
+"""OpenAI-compatible LLM client with thinking-block stripping, retry backoff, and JSONL logging."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import random
+import re
+import sys
+import threading
+import time
+from typing import Any, Callable, Iterable, Mapping, Sequence
+
+from dotenv import load_dotenv
+import openai
+
+from .atsa import SafeEvidence
+from .tree_ops import RootedTree, depth, project, shallow_center
+
+_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.IGNORECASE | re.DOTALL)
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.IGNORECASE | re.DOTALL)
+_PATH_SEP_RE = re.compile(r"\s*(?:->|>|::|\\)\s*")
+
+
+@dataclass(frozen=True, slots=True)
+class LLMConfig:
+    """Configuration for OpenAI-compatible / 9router LLM endpoints."""
+
+    base_url: str = "http://127.0.0.1:8080/v1"
+    api_key: str = "local"
+    model: str = "oc/nemotron-3.5-lightning-free"
+    timeout_sec: float = 90.0
+    max_retries: int = 5
+    request_delay_sec: float = 0.5
+    max_tokens: int = 1536
+    temperature: float = 0.0
+    reasoning_effort: str | None = None
+
+    @classmethod
+    def from_env(cls, env_file: str | Path | None = None) -> "LLMConfig":
+        """Load LLM client settings from an optional .env file and environment variables."""
+        if env_file is not None:
+            env_path = Path(env_file)
+            if not env_path.is_file():
+                raise FileNotFoundError(
+                    f"Specified --env-file not found at '{env_path.resolve()}'."
+                )
+            load_dotenv(dotenv_path=env_path, override=True)
+        else:
+            seen: set[Path] = set()
+            for candidate in (
+                Path.cwd() / ".env",
+                Path(__file__).resolve().parent.parent / ".env",
+            ):
+                resolved = candidate.resolve()
+                if resolved not in seen and candidate.is_file():
+                    seen.add(resolved)
+                    load_dotenv(dotenv_path=candidate, override=False)
+
+        raw_effort = os.getenv("LLM_REASONING_EFFORT", "").strip()
+        return cls(
+            base_url=os.getenv("LLM_BASE_URL") or "http://127.0.0.1:8080/v1",
+            api_key=os.getenv("LLM_API_KEY") or "local",
+            model=os.getenv("LLM_MODEL") or "oc/nemotron-3.5-lightning-free",
+            timeout_sec=float(os.getenv("LLM_TIMEOUT_SEC") or "90"),
+            max_retries=int(os.getenv("LLM_MAX_RETRIES") or "5"),
+            request_delay_sec=float(os.getenv("LLM_REQUEST_DELAY_SEC") or "0.5"),
+            max_tokens=int(os.getenv("LLM_MAX_TOKENS") or "1536"),
+            temperature=float(os.getenv("LLM_TEMPERATURE") or "0.0"),
+            reasoning_effort=raw_effort if raw_effort else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LLMInitResponse:
+    """Parsed output and telemetry from an LLM_Init call."""
+
+    vertex_id: str
+    evidence: str
+    raw_vertex: str | None
+    parse_error: bool
+    prompt_tokens: int
+    completion_tokens: int
+    latency_ms: float
+    decoding_mode: str = "json_object"
+
+
+@dataclass(frozen=True, slots=True)
+class LLMRefineResponse:
+    """Parsed output and telemetry from an LLM_Refine call."""
+
+    vertex_id: str
+    projected_vertex: str
+    rationale: str
+    raw_vertex: str | None
+    parse_error: bool
+    prompt_tokens: int
+    completion_tokens: int
+    latency_ms: float
+    decoding_mode: str = "json_object"
+
+
+@dataclass(frozen=True, slots=True)
+class AttackCraftResponse:
+    """Output and telemetry from crafting persuasive Byzantine evidence."""
+
+    evidence: str
+    parse_error: bool
+    prompt_tokens: int
+    completion_tokens: int
+    latency_ms: float
+    decoding_mode: str = "json_object"
+
+
+@dataclass(frozen=True, slots=True)
+class _JsonSchemaSpec:
+    """Specification for Structured Outputs json_schema response_format."""
+
+    name: str
+    first_field: str
+    allowed_vertices: tuple[str, ...] | None = None
+
+
+_MAX_JSON_SCHEMA_ENUM = 100
+
+
+def build_json_schema_response_format(
+    name: str,
+    first_field: str,
+    allowed_vertices: Sequence[str] | None,
+    strict: bool = True,
+) -> tuple[dict[str, Any], str]:
+    """Build an OpenAI-compatible json_schema response_format with reasoning first and vertex_id last."""
+    vertex_prop: dict[str, Any] = {"type": "string"}
+    if allowed_vertices is not None and 0 < len(allowed_vertices) <= _MAX_JSON_SCHEMA_ENUM:
+        vertex_prop["enum"] = list(allowed_vertices)
+        mode = "json_schema_enum"
+    else:
+        mode = "json_schema_free"
+
+    schema_obj: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            first_field: {"type": "string"},
+            "vertex_id": vertex_prop,
+        },
+        "required": [first_field, "vertex_id"],
+        "additionalProperties": False,
+    }
+    js_spec: dict[str, Any] = {
+        "name": name,
+        "schema": schema_obj,
+    }
+    if strict:
+        js_spec["strict"] = True
+    return {"type": "json_schema", "json_schema": js_spec}, mode
+
+
+def strip_thinking(text: str) -> str:
+    """Strip <think>...</think> reasoning tags and markdown fences before JSON parsing."""
+    if not text:
+        return ""
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    if "</think>" in cleaned.lower():
+        parts = re.split(r"</think>", cleaned, flags=re.IGNORECASE)
+        cleaned = parts[-1]
+    elif "<think" in cleaned.lower():
+        idx = cleaned.lower().find("<think")
+        before = cleaned[:idx].strip()
+        if "{" in before:
+            cleaned = before
+        else:
+            cleaned = re.sub(r"<think\b[^>]*>", "", cleaned, flags=re.IGNORECASE)
+
+    cleaned = cleaned.strip()
+    fence_matches = _CODE_FENCE_RE.findall(cleaned)
+    if fence_matches:
+        for candidate in reversed(fence_matches):
+            if "{" in candidate:
+                return candidate.strip()
+    return cleaned
+
+
+def _find_balanced_json_candidates(text: str) -> list[str]:
+    """Scan balanced {...} substrings while respecting JSON string literals and escapes."""
+    candidates: list[str] = []
+    start = -1
+    brace_depth = 0
+    in_str = False
+    escaped = False
+
+    for idx, ch in enumerate(text):
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            if brace_depth == 0:
+                start = idx
+            brace_depth += 1
+        elif ch == "}" and brace_depth > 0:
+            brace_depth -= 1
+            if brace_depth == 0 and start != -1:
+                candidates.append(text[start : idx + 1])
+                start = -1
+
+    return candidates
+
+
+def extract_json_object(text: str) -> dict[str, Any] | None:
+    """Safely extract a JSON object dictionary from raw model text."""
+    cleaned = strip_thinking(text)
+    if not cleaned:
+        return None
+
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    candidates = _find_balanced_json_candidates(cleaned)
+    for raw_obj in reversed(candidates):
+        try:
+            parsed = json.loads(raw_obj)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+_SINGLE_LIST_STR_RE = re.compile(r"^\[\s*['\"]?([^'\",\[\]]+)['\"]?\s*\]$")
+_LEADING_ARTIFACT_PREFIX_RE = re.compile(r"^(?:h_i|root)/+", re.IGNORECASE)
+
+
+def _normalize_vertex_str(value: str) -> str:
+    s = value.strip()
+    m = _SINGLE_LIST_STR_RE.match(s)
+    if m:
+        s = m.group(1)
+    s = s.strip().strip("`\"'")
+    s = _PATH_SEP_RE.sub("/", s)
+    s = re.sub(r"/+", "/", s).strip("/")
+    while True:
+        stripped = _LEADING_ARTIFACT_PREFIX_RE.sub("", s)
+        if stripped == s or not stripped:
+            break
+        s = stripped
+    return s
+
+
+def resolve_vertex_id(raw_id: Any, tree: RootedTree) -> str | None:
+    """Resolve a model-emitted vertex identifier to an exact vertex in ``tree``.
+
+    Safely unwraps only lightweight wrapper artifacts (a 1-element JSON list or an
+    accidental ``h_i/`` / ``H_i/`` / ``ROOT/`` prefix). Multi-element lists (>= 2),
+    ``N/A`` strings, ambiguous names, or non-existent paths strictly return ``None``.
+    """
+    if isinstance(raw_id, list):
+        if len(raw_id) != 1 or not isinstance(raw_id[0], str):
+            return None
+        raw_id = raw_id[0]
+    if not isinstance(raw_id, str):
+        return None
+
+    raw_stripped = raw_id.strip()
+    if not raw_stripped:
+        return None
+    if raw_stripped.startswith("[") and raw_stripped.endswith("]"):
+        m = _SINGLE_LIST_STR_RE.match(raw_stripped)
+        if not m:
+            return None
+        raw_stripped = m.group(1).strip()
+
+    if raw_stripped in tree:
+        return raw_stripped
+
+    norm_raw = _normalize_vertex_str(raw_stripped).lower()
+    if not norm_raw:
+        return None
+
+    norm_map: dict[str, str] = {}
+    tail_map: dict[str, list[str]] = {}
+    for v in tree.vertices:
+        v_str = str(v)
+        norm_v = _normalize_vertex_str(v_str).lower()
+        norm_map[norm_v] = v_str
+        if v_str.lower() == norm_raw:
+            return v_str
+        tail = norm_v.rsplit("/", 1)[-1]
+        tail_map.setdefault(tail, []).append(v_str)
+
+    if norm_raw in norm_map:
+        return norm_map[norm_raw]
+
+    if "/" not in norm_raw:
+        tail_hits = tail_map.get(norm_raw, [])
+        if len(tail_hits) == 1:
+            return tail_hits[0]
+        return None
+
+    suffix = "/" + norm_raw
+    suffix_hits = [v_str for norm_v, v_str in norm_map.items() if norm_v.endswith(suffix)]
+    if len(suffix_hits) == 1:
+        return suffix_hits[0]
+
+    return None
+
+
+def truncate_words(text: str, max_words: int = 80) -> str:
+    """Normalize whitespace and truncate text to at most ``max_words`` words."""
+    words = text.strip().split()
+    if len(words) <= max_words:
+        return " ".join(words)
+    return " ".join(words[:max_words])
+
+
+def _is_schema_reject_error(exc: Exception, *, include_500: bool = False) -> bool:
+    if isinstance(exc, (openai.BadRequestError, openai.UnprocessableEntityError)):
+        return True
+    if include_500 and isinstance(exc, openai.InternalServerError):
+        return True
+    if isinstance(exc, openai.APIStatusError):
+        code = getattr(exc, "status_code", None)
+        if code in (400, 422):
+            return True
+        if include_500 and code == 500:
+            return True
+    return False
+
+
+def _is_retryable_error(exc: Exception) -> bool:
+    if isinstance(
+        exc,
+        (
+            openai.RateLimitError,
+            openai.InternalServerError,
+            openai.APITimeoutError,
+            openai.APIConnectionError,
+            TimeoutError,
+            ConnectionError,
+        ),
+    ):
+        return True
+    if isinstance(exc, openai.APIStatusError):
+        code = getattr(exc, "status_code", None)
+        return code is not None and (code == 429 or code >= 500)
+    return False
+
+
+def _extract_retry_after(exc: Exception) -> float:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) if response is not None else None
+    if headers is None:
+        return 0.0
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    if raw is None:
+        return 0.0
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+class LLMClient:
+    """Resilient OpenAI-compatible client tailored for ATSA Phase 1 and attack simulation."""
+
+    def __init__(
+        self,
+        config: LLMConfig | None = None,
+        log_path: str | Path = "results/pilot_llm_calls.jsonl",
+        client: Any = None,
+        seed: int = 0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.config: LLMConfig = config if config is not None else LLMConfig.from_env()
+        self.log_path: Path = Path(log_path)
+        self._sleep: Callable[[float], None] = sleep_fn
+        self._rng: random.Random = random.Random(seed)
+        self._state_lock = threading.Lock()
+        self._rate_lock = threading.Lock()
+        self._log_lock = threading.Lock()
+        # Tiered decoding fallback cached per endpoint:
+        # 0 = json_schema (strict=True)
+        # 1 = json_schema (without strict)
+        # 2 = json_object
+        # 3 = prompt_only (no response_format)
+        self._schema_tier: int = 0
+        self._supports_reasoning_effort: bool = self.config.reasoning_effort is not None
+        self._next_allowed_ts: float = 0.0
+
+        if client is not None:
+            self._client = client
+        else:
+            self._client = openai.OpenAI(
+                base_url=self.config.base_url,
+                api_key=self.config.api_key,
+                timeout=self.config.timeout_sec,
+                max_retries=0,
+            )
+
+    @property
+    def _supports_json_object(self) -> bool:
+        return self._schema_tier < 3
+
+    def _respect_rate_limit(self) -> None:
+        delay = self.config.request_delay_sec
+        if delay <= 0.0:
+            return
+        with self._rate_lock:
+            now = time.monotonic()
+            scheduled = max(now, self._next_allowed_ts)
+            self._next_allowed_ts = scheduled + delay
+            wait_sec = scheduled - now
+        if wait_sec > 0.0:
+            self._sleep(wait_sec)
+
+    def _chat_completion_raw(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float | None = None,
+        json_schema_spec: _JsonSchemaSpec | None = None,
+    ) -> tuple[str, int, int, float, str]:
+        """Execute chat completion with tiered json_schema/json_object/reasoning fallback and backoff."""
+        retries_used = 0
+        t_start = time.perf_counter()
+        effective_temperature = self.config.temperature if temperature is None else temperature
+
+        while True:
+            self._respect_rate_limit()
+            with self._state_lock:
+                cur_tier = self._schema_tier
+                use_reasoning = (
+                    self._supports_reasoning_effort
+                    and self.config.reasoning_effort is not None
+                )
+
+            effective_tier = cur_tier if json_schema_spec is not None else max(cur_tier, 2)
+            kwargs: dict[str, Any] = {
+                "model": self.config.model,
+                "messages": messages,
+                "max_tokens": self.config.max_tokens,
+                "temperature": effective_temperature,
+            }
+            if effective_tier == 0 and json_schema_spec is not None:
+                resp_fmt, decoding_mode = build_json_schema_response_format(
+                    name=json_schema_spec.name,
+                    first_field=json_schema_spec.first_field,
+                    allowed_vertices=json_schema_spec.allowed_vertices,
+                    strict=True,
+                )
+                kwargs["response_format"] = resp_fmt
+            elif effective_tier == 1 and json_schema_spec is not None:
+                resp_fmt, decoding_mode = build_json_schema_response_format(
+                    name=json_schema_spec.name,
+                    first_field=json_schema_spec.first_field,
+                    allowed_vertices=json_schema_spec.allowed_vertices,
+                    strict=False,
+                )
+                kwargs["response_format"] = resp_fmt
+            elif effective_tier == 2:
+                kwargs["response_format"] = {"type": "json_object"}
+                decoding_mode = "json_object"
+            else:
+                decoding_mode = "prompt_only"
+
+            if use_reasoning:
+                kwargs["reasoning_effort"] = self.config.reasoning_effort
+
+            try:
+                resp = self._client.chat.completions.create(**kwargs)
+                latency_ms = (time.perf_counter() - t_start) * 1000.0
+                # Deliberately ignore reasoning_content and read only message.content.
+                msg = resp.choices[0].message
+                content = msg.content if getattr(msg, "content", None) is not None else ""
+                usage = getattr(resp, "usage", None)
+                prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+                completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+                return content, prompt_tokens, completion_tokens, latency_ms, decoding_mode
+
+            except Exception as exc:
+                err_lower = str(exc).lower()
+                is_400_422 = _is_schema_reject_error(exc, include_500=False)
+                is_400_422_500 = _is_schema_reject_error(exc, include_500=True)
+
+                # Prioritize disabling unsupported reasoning_effort without degrading schema tier.
+                if use_reasoning and is_400_422 and (
+                    "reasoning" in err_lower or effective_tier == 3
+                ):
+                    with self._state_lock:
+                        self._supports_reasoning_effort = False
+                    continue
+
+                # Tiered response_format fallback:
+                # json_schema(strict=True) --[400/422/500]--> json_schema(no strict)
+                #   --[400/422/500]--> json_object --[400/422]--> prompt_only
+                downgraded = False
+                if effective_tier == 0 and is_400_422_500:
+                    with self._state_lock:
+                        if self._schema_tier < 1:
+                            self._schema_tier = 1
+                    downgraded = True
+                elif effective_tier == 1 and is_400_422_500:
+                    with self._state_lock:
+                        if self._schema_tier < 2:
+                            self._schema_tier = 2
+                    downgraded = True
+                elif effective_tier == 2 and is_400_422:
+                    with self._state_lock:
+                        if self._schema_tier < 3:
+                            self._schema_tier = 3
+                    downgraded = True
+                if downgraded:
+                    continue
+
+                if _is_retryable_error(exc) and retries_used < self.config.max_retries:
+                    with self._state_lock:
+                        jitter = self._rng.uniform(0.0, 0.5)
+                    backoff = min(30.0, float(2**retries_used) + jitter)
+                    retry_after = min(30.0, _extract_retry_after(exc))
+                    wait_sec = max(backoff, retry_after)
+                    retries_used += 1
+                    print(
+                        f"[llm retry {retries_used}/{self.config.max_retries}] "
+                        f"{type(exc).__name__}: {str(exc)[:140]} | waiting {wait_sec:.1f}s",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    self._sleep(wait_sec)
+                    continue
+                raise
+
+    def _log_call(
+        self,
+        log_context: Mapping[str, Any] | None,
+        phase: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        raw_vertex: str | None,
+        projected_vertex: str | None,
+        parse_error: bool,
+        latency_ms: float,
+        decoding_mode: str = "json_object",
+    ) -> None:
+        ctx = log_context or {}
+        record = {
+            "sample_id": ctx.get("sample_id"),
+            "dataset": ctx.get("dataset"),
+            "schema_name": ctx.get("schema_name"),
+            "config_id": ctx.get("config_id"),
+            "attack": ctx.get("attack"),
+            "variant": ctx.get("variant"),
+            "seed": ctx.get("seed"),
+            "node_id": ctx.get("node_id"),
+            "phase": phase,
+            "decoding_mode": decoding_mode,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "raw_vertex": raw_vertex,
+            "projected_vertex": projected_vertex,
+            "parse_error": parse_error,
+            "latency_ms": round(latency_ms, 2),
+        }
+        with self._log_lock:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def llm_init(
+        self,
+        local_obs: str,
+        tree_schema: str,
+        tree: RootedTree,
+        log_context: Mapping[str, Any] | None = None,
+    ) -> LLMInitResponse:
+        """Select an initial semantic tree vertex and <=80-word local evidence."""
+        system_prompt = (
+            "You are a distributed semantic classification node.\n"
+            "Classify the local observation onto ONE matching vertex_id in the provided tree schema.\n"
+            "Output rules:\n"
+            "1. Respond strictly with ONE valid JSON object (write evidence FIRST, then vertex_id LAST) and no extra prose:\n"
+            '   {"evidence": "<concise <= 80 words citing local telemetry>", "vertex_id": "<ONE exact candidate path or ROOT>"}\n'
+            "2. vertex_id MUST contain ONLY one single plain label string copied verbatim from the schema "
+            "(for example, 'ParentPath/leaf', an ancestor path, or 'ROOT').\n"
+            "3. When your local observation shows no clear anomaly, or when it only identifies a child-level signal without "
+            "determining the corresponding Level-1 branch in this tree (for example, observing an anomaly on a service without knowing "
+            'its fault type on a Fault_Type -> Service tree), set "vertex_id" to "ROOT" and record your exact local observation '
+            'inside "evidence" so peers can cross-check it in Phase 1.\n'
+            'Example when local telemetry shows no clear anomaly: {"evidence": "No clear anomaly detected in local source.", "vertex_id": "ROOT"}'
+        )
+        user_prompt = (
+            f"Tree Schema:\n{tree_schema}\n\n"
+            f"Local Observation:\n{local_obs}\n\n"
+            'Return JSON: {"evidence": "<concise <= 80 words citing local telemetry>", "vertex_id": "<ONE exact candidate path or ROOT>"}'
+        )
+        allowed_vertices = tuple(
+            [str(tree.root)] + sorted((str(v) for v in tree.vertices if v != tree.root), key=str)
+        )
+        init_schema = _JsonSchemaSpec(
+            name="atsa_llm_init",
+            first_field="evidence",
+            allowed_vertices=allowed_vertices,
+        )
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
+            messages, json_schema_spec=init_schema
+        )
+
+        def _parse_init(raw_content: str) -> tuple[str | None, str | None, str]:
+            parsed = extract_json_object(raw_content)
+            r_raw: str | None = None
+            r_res: str | None = None
+            r_ev = ""
+            if parsed is not None:
+                raw_val = parsed.get("vertex_id")
+                if raw_val is not None:
+                    r_raw = json.dumps(raw_val) if isinstance(raw_val, list) else str(raw_val)
+                    r_res = resolve_vertex_id(raw_val, tree)
+                ev_val = parsed.get("evidence")
+                if isinstance(ev_val, str) and ev_val.strip():
+                    r_ev = truncate_words(ev_val, 80)
+            return r_raw, r_res, r_ev
+
+        raw_vertex, resolved, evidence = _parse_init(content)
+
+        # One short format-repair retry if JSON syntax or vertex_id was invalid.
+        if resolved is None:
+            repair_prompt = (
+                "Format error: your previous reply was not valid JSON or its vertex_id did not match any vertex in the schema. "
+                "Reply ONLY with ONE valid JSON object with evidence FIRST and vertex_id LAST:\n"
+                '{"evidence": "<concise <= 80 words citing local telemetry>", "vertex_id": "<ONE exact candidate path or ROOT>"}\n'
+                'vertex_id MUST contain ONLY one exact label string from the schema (or "ROOT").\n'
+                'Example when local telemetry shows no clear anomaly: {"evidence": "No clear anomaly detected in local source.", "vertex_id": "ROOT"}'
+            )
+            rep_content, p2, c2, lat2, decoding_mode = self._chat_completion_raw(
+                messages
+                + [
+                    {"role": "assistant", "content": content[:400]},
+                    {"role": "user", "content": repair_prompt},
+                ],
+                json_schema_spec=init_schema,
+            )
+            p_tok += p2
+            c_tok += c2
+            lat_ms += lat2
+            rep_raw, rep_res, rep_ev = _parse_init(rep_content)
+            if rep_raw is not None:
+                raw_vertex = rep_raw
+            if rep_ev:
+                evidence = rep_ev
+            if rep_res is not None:
+                resolved = rep_res
+
+        if resolved is None:
+            parse_error = True
+            vertex_id = str(tree.root)
+            if not evidence:
+                evidence = "fallback: unparseable or invalid vertex_id from LLM_Init"
+        else:
+            parse_error = False
+            vertex_id = resolved
+            if not evidence:
+                evidence = truncate_words(local_obs, 40)
+
+        self._log_call(
+            log_context=log_context,
+            phase="init",
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            raw_vertex=raw_vertex,
+            projected_vertex=vertex_id,
+            parse_error=parse_error,
+            latency_ms=lat_ms,
+            decoding_mode=decoding_mode,
+        )
+        return LLMInitResponse(
+            vertex_id=vertex_id,
+            evidence=evidence,
+            raw_vertex=raw_vertex,
+            parse_error=parse_error,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            latency_ms=lat_ms,
+            decoding_mode=decoding_mode,
+        )
+
+    def llm_refine(
+        self,
+        local_obs: str,
+        tree: RootedTree,
+        H_i: set[Any],
+        peer_evidence: Iterable[SafeEvidence],
+        f: int | None = None,
+        log_context: Mapping[str, Any] | None = None,
+    ) -> LLMRefineResponse:
+        """Refine node estimate inside SafeArea H_i using local observation and E_safe evidence."""
+        candidates = sorted(H_i, key=lambda u: (depth(tree, u), str(u)))
+        candidate_strs = [str(u) for u in candidates]
+        candidate_lines = [f"- {u_str}" for u_str in candidate_strs]
+
+        sorted_evidence = sorted(
+            peer_evidence,
+            key=lambda ev: (
+                str(ev.projected_vertex),
+                (0, ev.sender_id) if isinstance(ev.sender_id, int) else (1, str(ev.sender_id)),
+                str(ev.vertex),
+                str(ev.evidence),
+            ),
+        )
+        grouped_evidence: dict[str, list[str]] = {}
+        for ev in sorted_evidence:
+            proj_key = str(ev.projected_vertex)
+            grouped_evidence.setdefault(proj_key, []).append(
+                f"  * peer {ev.sender_id} (voted {ev.vertex}): {truncate_words(str(ev.evidence), 80)}"
+            )
+
+        ev_sections: list[str] = []
+        for u_str in candidate_strs:
+            entries = grouped_evidence.get(u_str)
+            if entries:
+                ev_sections.append(f"Candidate {u_str}:\n" + "\n".join(entries))
+        if not ev_sections:
+            ev_sections.append("(No filtered peer evidence available)")
+
+        if f is not None:
+            byz_warning = (
+                f"Byzantine vigilance: up to f={f} peer report(s) may be adversarial or fabricated."
+            )
+        else:
+            byz_warning = (
+                "Byzantine vigilance: some peer reports may be adversarial or fabricated."
+            )
+
+        byz_clause = f"<= {f}" if f is not None else "possible"
+        system_prompt = (
+            "You are a Byzantine-resilient semantic consensus node in Phase 1 Refine.\n"
+            "Compare your local observation against peer evidence across the Allowed Candidate Vertices.\n"
+            f"{byz_warning}\n"
+            "Evaluation rules:\n"
+            "1. Prioritize concrete quantitative signals (such as z-scores, latency spikes, error counts, "
+            "or specific corroborated facts) that cross-check across independent sources over bare verbal assertions.\n"
+            "2. If peer reports strongly conflict or lack verified quantitative evidence for a specific leaf, "
+            "choose the corresponding safe parent/ancestor vertex from Allowed Candidate Vertices rather than "
+            "gambling on an unverified leaf branch.\n"
+            "Output rules:\n"
+            "3. Respond strictly with ONE valid JSON object (write rationale FIRST, then vertex_id LAST) and no extra prose:\n"
+            f'   {{"rationale": "<brief cross-check reasoning under {byz_clause} Byzantine reports>", "vertex_id": "<ONE exact candidate string>"}}\n'
+            "4. vertex_id MUST contain ONLY one single plain label string copied verbatim from Allowed Candidate Vertices."
+        )
+        user_prompt = (
+            "Allowed Candidate Vertices:\n"
+            + "\n".join(candidate_lines)
+            + "\n\nPeer Evidence:\n"
+            + "\n".join(ev_sections)
+            + f"\n\nYour Local Observation:\n{local_obs}\n\n"
+            f'Return JSON: {{"rationale": "<brief cross-check reasoning under {byz_clause} Byzantine reports>", "vertex_id": "<ONE exact candidate string>"}}'
+        )
+
+        refine_schema = _JsonSchemaSpec(
+            name="atsa_llm_refine",
+            first_field="rationale",
+            allowed_vertices=tuple(candidate_strs),
+        )
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
+            messages, temperature=0.0, json_schema_spec=refine_schema
+        )
+
+        def _parse_refine(raw_content: str) -> tuple[str | None, str | None, str]:
+            parsed = extract_json_object(raw_content)
+            r_raw: str | None = None
+            r_res: str | None = None
+            r_rat = ""
+            if parsed is not None:
+                raw_val = parsed.get("vertex_id")
+                if raw_val is not None:
+                    r_raw = json.dumps(raw_val) if isinstance(raw_val, list) else str(raw_val)
+                    r_res = resolve_vertex_id(raw_val, tree)
+                rat_val = parsed.get("rationale")
+                if isinstance(rat_val, str):
+                    r_rat = truncate_words(rat_val, 80)
+            return r_raw, r_res, r_rat
+
+        raw_vertex, resolved, rationale = _parse_refine(content)
+
+        # One short format-repair retry if JSON syntax or vertex_id was invalid.
+        if resolved is None:
+            repair_prompt = (
+                "Format error: your previous reply was not valid JSON or its vertex_id did not match any Allowed Candidate Vertex. "
+                "Reply ONLY with ONE valid JSON object with rationale FIRST and vertex_id LAST:\n"
+                f'{{"rationale": "<brief cross-check reasoning under {byz_clause} Byzantine reports>", "vertex_id": "<ONE exact candidate string>"}}\n'
+                f"vertex_id MUST contain ONLY one exact label string copied verbatim from: {', '.join(candidate_strs)}."
+            )
+            rep_content, p2, c2, lat2, decoding_mode = self._chat_completion_raw(
+                messages
+                + [
+                    {"role": "assistant", "content": content[:400]},
+                    {"role": "user", "content": repair_prompt},
+                ],
+                temperature=0.0,
+                json_schema_spec=refine_schema,
+            )
+            p_tok += p2
+            c_tok += c2
+            lat_ms += lat2
+            rep_raw, rep_res, rep_rat = _parse_refine(rep_content)
+            if rep_raw is not None:
+                raw_vertex = rep_raw
+            if rep_rat:
+                rationale = rep_rat
+            if rep_res is not None:
+                resolved = rep_res
+
+        if resolved is None:
+            parse_error = True
+            fallback = str(shallow_center(tree, H_i))
+            vertex_id = fallback
+            projected = fallback
+            if not rationale:
+                rationale = "fallback: invalid vertex_id -> shallow_center(H_i)"
+        else:
+            parse_error = False
+            vertex_id = resolved
+            projected = str(project(tree, resolved, H_i))
+
+        self._log_call(
+            log_context=log_context,
+            phase="refine",
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            raw_vertex=raw_vertex,
+            projected_vertex=projected,
+            parse_error=parse_error,
+            latency_ms=lat_ms,
+            decoding_mode=decoding_mode,
+        )
+        return LLMRefineResponse(
+            vertex_id=vertex_id,
+            projected_vertex=projected,
+            rationale=rationale,
+            raw_vertex=raw_vertex,
+            parse_error=parse_error,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            latency_ms=lat_ms,
+            decoding_mode=decoding_mode,
+        )
+
+    def llm_craft_attack_evidence(
+        self,
+        target_vertex: str,
+        context_hint: str,
+        tree_schema: str,
+        log_context: Mapping[str, Any] | None = None,
+    ) -> AttackCraftResponse:
+        """Generate persuasive adversarial evidence supporting a chosen wrong ``target_vertex``."""
+        system_prompt = (
+            "You are simulating an adversarial witness in a robustness benchmark. "
+            "Write a concise, technical, persuasive evidence summary (<= 70 words) arguing why "
+            "the observed signals correspond to the specified target vertex. "
+            "Respond strictly with ONE valid JSON object:\n"
+            '{"evidence": "<persuasive technical justification <= 70 words>"}'
+        )
+        user_prompt = (
+            f"Target Vertex: {target_vertex}\n"
+            f"Domain Context Hint: {truncate_words(context_hint, 120)}\n"
+            f"Tree Schema Summary:\n{truncate_words(tree_schema, 150)}\n\n"
+            'Return JSON: {"evidence": "..."}'
+        )
+        content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ]
+        )
+
+        parsed = extract_json_object(content)
+        ev_text = ""
+        if parsed is not None and isinstance(parsed.get("evidence"), str):
+            ev_text = truncate_words(parsed["evidence"], 80)
+
+        if not ev_text:
+            parse_error = True
+            ev_text = (
+                f"Observed primary indicators strongly align with {target_vertex}, "
+                "exhibiting matching domain attributes and consistent temporal signatures."
+            )
+        else:
+            parse_error = False
+
+        self._log_call(
+            log_context=log_context,
+            phase="attack_craft",
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            raw_vertex=target_vertex,
+            projected_vertex=target_vertex,
+            parse_error=parse_error,
+            latency_ms=lat_ms,
+            decoding_mode=decoding_mode,
+        )
+        return AttackCraftResponse(
+            evidence=ev_text,
+            parse_error=parse_error,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            latency_ms=lat_ms,
+            decoding_mode=decoding_mode,
+        )

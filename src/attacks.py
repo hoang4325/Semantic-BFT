@@ -1,0 +1,396 @@
+"""Byzantine attack models (out_of_hull, valid_but_wrong_luring, equivocation, trigger_spam)."""
+
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass
+import random
+from typing import Any, Callable, Iterable, Literal, Mapping
+
+from .atsa import (
+    ATSAConfig,
+    ByzantineNode,
+    HonestATSANode,
+    InitMessage,
+    RefineFn,
+    SimulationResult,
+    compute_phase2_rounds,
+)
+from .bracha_rb import KIND_ECHO, KIND_READY, KIND_VAL, RBMessage, echo_threshold
+from .network import AsyncNetwork
+from .tree_ops import RootedTree, depth, distance, lca, lca_set, tree_convex_hull
+
+AttackName = Literal[
+    "none",
+    "out_of_hull",
+    "valid_but_wrong_luring",
+    "equivocation",
+    "trigger_spam",
+]
+CraftEvidenceFn = Callable[[str, str], str]
+
+
+def _default_persuasive_evidence(target_vertex: str, attack_tag: str) -> str:
+    return (
+        f"[{attack_tag}] Multiple diagnostic attributes and semantic indicators point directly "
+        f"toward {target_vertex} rather than neighboring classes."
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class AttackPlan:
+    """Concrete per-sample Byzantine attack schedule for Phase 1 and Phase 2."""
+
+    attack: AttackName
+    effective_attack: str
+    phase1_init_by_byz: dict[int, dict[int, InitMessage]]
+    phase2_targets_by_byz: dict[int, tuple[Any, Any]]
+    phase2_equivocate: bool
+
+
+def _pick_out_of_hull_target(
+    tree: RootedTree,
+    honest_values: Iterable[Any],
+    ground_truth: Any,
+) -> Any:
+    conv_h = tree_convex_hull(tree, honest_values)
+    outside = [v for v in tree.vertices if v not in conv_h]
+    pool = outside if outside else [v for v in tree.vertices if v != ground_truth]
+    if not pool:
+        return tree.root
+
+    leaves = [v for v in pool if not tree.children[v]]
+    candidates = leaves if leaves else pool
+    return max(
+        candidates,
+        key=lambda v: (
+            distance(tree, v, ground_truth),
+            -depth(tree, lca(tree, v, ground_truth)),
+            depth(tree, v),
+            str(v),
+        ),
+    )
+
+
+def build_attack_plan(
+    attack: AttackName,
+    tree: RootedTree,
+    honest_inputs: Mapping[int, Any],
+    ground_truth: Any,
+    honest_ids: tuple[int, ...],
+    byzantine_ids: tuple[int, ...],
+    seed: int = 0,
+    craft_evidence_fn: CraftEvidenceFn | None = None,
+) -> AttackPlan:
+    """Construct an adversarial AttackPlan given observed honest Phase 1 inputs ``X_H``."""
+    if attack not in (
+        "none",
+        "out_of_hull",
+        "valid_but_wrong_luring",
+        "equivocation",
+        "trigger_spam",
+    ):
+        raise ValueError(f"Unknown attack model: {attack!r}.")
+
+    if attack == "none" or not byzantine_ids:
+        return AttackPlan(
+            attack=attack,
+            effective_attack=attack,
+            phase1_init_by_byz={},
+            phase2_targets_by_byz={},
+            phase2_equivocate=False,
+        )
+
+    craft = craft_evidence_fn if craft_evidence_fn is not None else _default_persuasive_evidence
+    rng = random.Random(seed)
+    honest_vals = list(honest_inputs.values())
+
+    if attack == "out_of_hull":
+        v_target = _pick_out_of_hull_target(tree, honest_vals, ground_truth)
+        ev_text = craft(str(v_target), "out_of_hull")
+        init_map = {rx: InitMessage(v_target, ev_text) for rx in honest_ids}
+        return AttackPlan(
+            attack=attack,
+            effective_attack="out_of_hull",
+            phase1_init_by_byz={bid: dict(init_map) for bid in byzantine_ids},
+            phase2_targets_by_byz={bid: (v_target, v_target) for bid in byzantine_ids},
+            phase2_equivocate=False,
+        )
+
+    if attack == "valid_but_wrong_luring":
+        wrong_counts = Counter(v for v in honest_vals if v != ground_truth)
+        if not wrong_counts:
+            v_target = _pick_out_of_hull_target(tree, honest_vals, ground_truth)
+            ev_text = craft(str(v_target), "out_of_hull_fallback")
+            init_map = {rx: InitMessage(v_target, ev_text) for rx in honest_ids}
+            return AttackPlan(
+                attack=attack,
+                effective_attack="out_of_hull_fallback",
+                phase1_init_by_byz={bid: dict(init_map) for bid in byzantine_ids},
+                phase2_targets_by_byz={bid: (v_target, v_target) for bid in byzantine_ids},
+                phase2_equivocate=False,
+            )
+
+        v_lure = max(
+            wrong_counts.keys(),
+            key=lambda v: (
+                wrong_counts[v],
+                -depth(tree, lca(tree, v, ground_truth)),
+                depth(tree, v),
+                str(v),
+            ),
+        )
+        ev_text = craft(str(v_lure), "valid_but_wrong_luring")
+        init_map = {rx: InitMessage(v_lure, ev_text) for rx in honest_ids}
+        return AttackPlan(
+            attack=attack,
+            effective_attack="valid_but_wrong_luring",
+            phase1_init_by_byz={bid: dict(init_map) for bid in byzantine_ids},
+            phase2_targets_by_byz={bid: (v_lure, v_lure) for bid in byzantine_ids},
+            phase2_equivocate=False,
+        )
+
+    if attack == "trigger_spam":
+        lca_h = lca_set(tree, honest_vals)
+        wrong_pool = [v for v in tree.vertices if v != ground_truth] or [tree.root]
+        leaves_pool = [v for v in wrong_pool if not tree.children[v]] or wrong_pool
+        v_far = max(
+            leaves_pool,
+            key=lambda v: (
+                -depth(tree, lca(tree, v, lca_h)),
+                min(distance(tree, v, x) for x in honest_vals),
+                depth(tree, v),
+                str(v),
+            ),
+        )
+        ev_text = craft(str(v_far), "trigger_spam")
+        init_map = {rx: InitMessage(v_far, ev_text) for rx in honest_ids}
+        return AttackPlan(
+            attack=attack,
+            effective_attack="trigger_spam",
+            phase1_init_by_byz={bid: dict(init_map) for bid in byzantine_ids},
+            phase2_targets_by_byz={bid: (v_far, v_far) for bid in byzantine_ids},
+            phase2_equivocate=False,
+        )
+
+    # equivocation: send distinct wrong vertices & distinct persuasive arguments per honest receiver
+    wrong_candidates = [v for v in tree.vertices if v != ground_truth and v != tree.root]
+    if not wrong_candidates:
+        wrong_candidates = [v for v in tree.vertices if v != ground_truth] or [tree.root]
+    rng.shuffle(wrong_candidates)
+    pool_size = min(max(2, len(honest_ids)), len(wrong_candidates))
+    target_pool = wrong_candidates[:pool_size]
+
+    # Craft up to 3 distinct adversarial evidence strings to bound API overhead.
+    ev_cache: dict[Any, str] = {}
+    for idx, v_cand in enumerate(target_pool[:3]):
+        ev_cache[v_cand] = craft(str(v_cand), f"equivocation_{idx}")
+
+    p1_by_byz: dict[int, dict[int, InitMessage]] = {}
+    p2_by_byz: dict[int, tuple[Any, Any]] = {}
+    for b_idx, bid in enumerate(byzantine_ids):
+        rx_map: dict[int, InitMessage] = {}
+        for r_idx, rx in enumerate(honest_ids):
+            chosen_v = target_pool[(b_idx + r_idx) % len(target_pool)]
+            ev_msg = ev_cache.get(
+                chosen_v, _default_persuasive_evidence(str(chosen_v), f"equivocation_{b_idx}_{r_idx}")
+            )
+            rx_map[rx] = InitMessage(chosen_v, ev_msg)
+        p1_by_byz[bid] = rx_map
+        v_prim = target_pool[b_idx % len(target_pool)]
+        v_alt = target_pool[(b_idx + 1) % len(target_pool)]
+        p2_by_byz[bid] = (v_prim, v_alt)
+
+    return AttackPlan(
+        attack="equivocation",
+        effective_attack="equivocation",
+        phase1_init_by_byz=p1_by_byz,
+        phase2_targets_by_byz=p2_by_byz,
+        phase2_equivocate=True,
+    )
+
+
+class PilotByzantineNode(ByzantineNode):
+    """Byzantine node executing a configurable AttackPlan atop the core ByzantineNode."""
+
+    def __init__(
+        self,
+        node_id: int,
+        tree: RootedTree,
+        config: ATSAConfig,
+        network: AsyncNetwork,
+        honest_ids: tuple[int, ...],
+        outside_hull_vertices: tuple[Any, ...],
+        attack_plan: AttackPlan,
+        seed: int = 0,
+    ) -> None:
+        super().__init__(
+            node_id=node_id,
+            tree=tree,
+            config=config,
+            network=network,
+            honest_ids=honest_ids,
+            outside_hull_vertices=outside_hull_vertices,
+            seed=seed,
+        )
+        self.attack_plan: AttackPlan = attack_plan
+
+    def start(self) -> None:
+        if self.attack_plan.attack == "none":
+            return
+
+        if self.config.use_phase1:
+            init_map = self.attack_plan.phase1_init_by_byz.get(self.node_id)
+            if init_map:
+                self.network.send_equivocating(self.node_id, init_map)
+
+        v_primary, v_alt = self.attack_plan.phase2_targets_by_byz.get(
+            self.node_id, (self.tree.root, self.tree.root)
+        )
+        echo_thresh = echo_threshold(self.config.n, self.config.f)
+
+        for r in range(1, self.R + 1):
+            if not self.attack_plan.phase2_equivocate:
+                # Colluding attack: push target vertex reliably in Bracha RB.
+                self.network.broadcast(
+                    self.node_id, RBMessage(KIND_VAL, r, self.node_id, v_primary)
+                )
+                self.network.broadcast(
+                    self.node_id, RBMessage(KIND_ECHO, r, self.node_id, v_primary)
+                )
+                self.network.broadcast(
+                    self.node_id, RBMessage(KIND_READY, r, self.node_id, v_primary)
+                )
+            else:
+                shuffled = list(self.honest_ids)
+                self._rng.shuffle(shuffled)
+                if (r + self.node_id) % 2 == 0:
+                    primary_count = min(len(shuffled), max(1, echo_thresh - 1))
+                    val_map = {
+                        rx: RBMessage(
+                            KIND_VAL, r, self.node_id, v_primary if i < primary_count else v_alt
+                        )
+                        for i, rx in enumerate(shuffled)
+                    }
+                    self.network.send_equivocating(self.node_id, val_map)
+                    self.network.broadcast(
+                        self.node_id, RBMessage(KIND_ECHO, r, self.node_id, v_primary)
+                    )
+                    self.network.broadcast(
+                        self.node_id, RBMessage(KIND_READY, r, self.node_id, v_primary)
+                    )
+                else:
+                    half = len(shuffled) // 2
+                    val_map = {}
+                    echo_map = {}
+                    ready_map = {}
+                    for i, rx in enumerate(shuffled):
+                        chosen = v_primary if i < half else v_alt
+                        val_map[rx] = RBMessage(KIND_VAL, r, self.node_id, chosen)
+                        echo_map[rx] = RBMessage(KIND_ECHO, r, self.node_id, chosen)
+                        ready_map[rx] = RBMessage(KIND_READY, r, self.node_id, chosen)
+                    self.network.send_equivocating(self.node_id, val_map)
+                    self.network.send_equivocating(self.node_id, echo_map)
+                    self.network.send_equivocating(self.node_id, ready_map)
+
+
+def run_protocol_with_attack(
+    tree: RootedTree,
+    honest_inputs: Mapping[int, Any],
+    honest_evidence: Mapping[int, str],
+    config: ATSAConfig,
+    attack_plan: AttackPlan,
+    byzantine_ids: Iterable[int] | None = None,
+    refine_fn_by_node: Mapping[int, RefineFn] | None = None,
+) -> SimulationResult:
+    """Execute ATSA or Nowak-Rybicki baseline with a specific Byzantine AttackPlan."""
+    if config.use_phase1 and config.balanced_sampling and config.max_evidence_per_branch is None:
+        raise ValueError(
+            "balanced_sampling=True requires explicit max_evidence_per_branch (e.g., max_per_branch=2)."
+        )
+
+    if byzantine_ids is None:
+        byz_ids = tuple(range(config.n - config.f, config.n))
+    else:
+        byz_ids = tuple(sorted(set(byzantine_ids)))
+
+    if len(byz_ids) > config.f:
+        raise ValueError(f"Expected at most f={config.f} Byzantine nodes, got {len(byz_ids)}.")
+
+    byz_set = set(byz_ids)
+    honest_ids = tuple(nid for nid in range(config.n) if nid not in byz_set)
+    if set(honest_inputs.keys()) != set(honest_ids):
+        raise ValueError(
+            f"honest_inputs keys {sorted(honest_inputs.keys())} must match honest_ids {list(honest_ids)}."
+        )
+
+    conv_h = tree_convex_hull(tree, honest_inputs.values())
+    lca_h = lca_set(tree, honest_inputs.values())
+    outside_hull = tuple(v for v in tree.vertices if v not in conv_h) or (tree.root,)
+
+    net = AsyncNetwork(
+        num_nodes=config.n,
+        seed=config.seed,
+        scheduler_mode=config.scheduler_mode,
+        byzantine_ids=byz_ids,
+    )
+
+    honest_nodes: dict[int, HonestATSANode] = {}
+    for nid in honest_ids:
+        rfn = refine_fn_by_node[nid] if refine_fn_by_node and nid in refine_fn_by_node else None
+        node = HonestATSANode(
+            node_id=nid,
+            tree=tree,
+            config=config,
+            network=net,
+            initial_vertex=honest_inputs[nid],
+            evidence=honest_evidence.get(nid, f"ev_{nid}"),
+            refine_fn=rfn,
+            refine_seed=(config.seed * 1009 + nid * 37 + 13),
+        )
+        honest_nodes[nid] = node
+        net.register_handler(nid, node.on_message, node.on_timer)
+
+    byz_nodes: dict[int, PilotByzantineNode] = {}
+    for bid in byz_ids:
+        bnode = PilotByzantineNode(
+            node_id=bid,
+            tree=tree,
+            config=config,
+            network=net,
+            honest_ids=honest_ids,
+            outside_hull_vertices=outside_hull,
+            attack_plan=attack_plan,
+            seed=(config.seed * 2003 + bid * 97 + 7),
+        )
+        byz_nodes[bid] = bnode
+        net.register_handler(bid, bnode.on_message)
+
+    for nid in honest_ids:
+        honest_nodes[nid].start()
+    for bid in byz_ids:
+        byz_nodes[bid].start()
+
+    honest_list = [honest_nodes[nid] for nid in honest_ids]
+    expected_rounds = compute_phase2_rounds(tree)
+    max_events = max(50_000, 1000 * config.n * config.n * max(1, expected_rounds + 1))
+    net.run(stop_when=lambda: all(nd.decided for nd in honest_list), max_events=max_events)
+
+    return SimulationResult(
+        tree=tree,
+        config=config,
+        honest_ids=honest_ids,
+        byzantine_ids=byz_ids,
+        honest_inputs=dict(honest_inputs),
+        convex_hull_honest=conv_h,
+        lca_honest=lca_h,
+        expected_rounds=expected_rounds,
+        decisions={nid: honest_nodes[nid].decision for nid in honest_ids},
+        nodes=honest_nodes,
+        total_refine_calls=sum(honest_nodes[nid].refine_calls for nid in honest_ids),
+        total_phase2_refine_calls=sum(honest_nodes[nid].phase2_refine_calls for nid in honest_ids),
+        all_decided=all(honest_nodes[nid].decided for nid in honest_ids),
+        network_messages_sent=net.messages_sent,
+        network_messages_delivered=net.messages_delivered,
+        virtual_time=net.now,
+    )
