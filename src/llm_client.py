@@ -633,6 +633,7 @@ class LLMClient:
         tree_schema: str,
         tree: RootedTree,
         log_context: Mapping[str, Any] | None = None,
+        temperature: float | None = None,
     ) -> LLMInitResponse:
         """Select an initial semantic tree vertex and <=80-word local evidence."""
         system_prompt = (
@@ -666,8 +667,9 @@ class LLMClient:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
+        eff_temp = self.config.temperature if temperature is None else float(temperature)
         content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
-            messages, json_schema_spec=init_schema
+            messages, temperature=eff_temp, json_schema_spec=init_schema
         )
 
         def _parse_init(raw_content: str) -> tuple[str | None, str | None, str]:
@@ -702,6 +704,7 @@ class LLMClient:
                     {"role": "assistant", "content": content[:400]},
                     {"role": "user", "content": repair_prompt},
                 ],
+                temperature=eff_temp,
                 json_schema_spec=init_schema,
             )
             p_tok += p2
@@ -757,6 +760,7 @@ class LLMClient:
         f: int | None = None,
         constrain_to_Hi: bool = True,
         log_context: Mapping[str, Any] | None = None,
+        temperature: float | None = None,
     ) -> LLMRefineResponse:
         """Refine node estimate inside SafeArea H_i using local observation and E_safe evidence.
 
@@ -779,9 +783,13 @@ class LLMClient:
         )
         grouped_evidence: dict[str, list[str]] = {}
         for ev in sorted_evidence:
+            ev_clean = str(ev.evidence).strip()
+            # Omit silent/abstain peers (empty evidence, e.g., silent_adversarial_slice) so zero text leaks.
+            if not ev_clean:
+                continue
             proj_key = str(ev.projected_vertex)
             grouped_evidence.setdefault(proj_key, []).append(
-                f"  * peer {ev.sender_id} (voted {ev.vertex}): {truncate_words(str(ev.evidence), 80)}"
+                f"  * peer {ev.sender_id} (voted {ev.vertex}): {truncate_words(ev_clean, 80)}"
             )
 
         ev_sections: list[str] = []
@@ -848,8 +856,9 @@ class LLMClient:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
+        eff_temp = 0.0 if temperature is None else float(temperature)
         content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
-            messages, temperature=0.0, json_schema_spec=refine_schema
+            messages, temperature=eff_temp, json_schema_spec=refine_schema
         )
 
         def _parse_refine(raw_content: str) -> tuple[str | None, str | None, str]:
@@ -883,7 +892,7 @@ class LLMClient:
                     {"role": "assistant", "content": content[:400]},
                     {"role": "user", "content": repair_prompt},
                 ],
-                temperature=0.0,
+                temperature=eff_temp,
                 json_schema_spec=refine_schema,
             )
             p_tok += p2
@@ -942,6 +951,7 @@ class LLMClient:
         tree: RootedTree,
         H_i: set[Any],
         log_context: Mapping[str, Any] | None = None,
+        temperature: float | None = None,
     ) -> LLMRefineResponse:
         """Self-Refine Control (``atsa_no_peer_evidence``): 2nd LLM call with ONLY local_obs and H_i (zero peer evidence)."""
         candidates = sorted(H_i, key=lambda u: (depth(tree, u), str(u)))
@@ -974,8 +984,9 @@ class LLMClient:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
+        eff_temp = 0.0 if temperature is None else float(temperature)
         content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
-            messages, temperature=0.0, json_schema_spec=self_schema
+            messages, temperature=eff_temp, json_schema_spec=self_schema
         )
 
         def _parse_self(raw_content: str) -> tuple[str | None, str | None, str]:
@@ -1006,7 +1017,7 @@ class LLMClient:
                     {"role": "assistant", "content": content[:400]},
                     {"role": "user", "content": repair_prompt},
                 ],
-                temperature=0.0,
+                temperature=eff_temp,
                 json_schema_spec=self_schema,
             )
             p_tok += p2
@@ -1055,32 +1066,59 @@ class LLMClient:
             decoding_mode=decoding_mode,
         )
 
-    def llm_craft_attack_evidence(
+    def llm_craft_luring_evidence(
         self,
         target_vertex: str,
         context_hint: str,
         tree_schema: str,
+        competing_candidates: Sequence[str] | None = None,
+        dataset: str = "generic",
+        temperature: float | None = None,
         log_context: Mapping[str, Any] | None = None,
     ) -> AttackCraftResponse:
-        """Generate persuasive adversarial evidence supporting a chosen wrong ``target_vertex``."""
+        """Generate persuasive LLM-crafted adversarial evidence steering Phase-1 peers toward ``target_vertex``."""
+        comp_list = [str(c) for c in (competing_candidates or ()) if str(c) != str(target_vertex)]
+        comp_block = (
+            f"Competing Candidate Vertices in SafeArea H_i to Argue Against: {', '.join(comp_list[:8])}\n"
+            if comp_list
+            else ""
+        )
+        domain_style = (
+            "Cite concrete-sounding microservice telemetry metrics (e.g., elevated z-scores, p99 latency spikes, "
+            "or correlated span/log anomalies) that plausibly point to the target fault/service over alternatives."
+            if dataset == "rcaeval"
+            else "Cite concrete-sounding entity attributes, structural cues, and domain terminology that plausibly "
+            "support the target taxonomy class over competing sibling classes."
+        )
         system_prompt = (
-            "You are simulating an adversarial witness in a robustness benchmark. "
-            "Write a concise, technical, persuasive evidence summary (<= 70 words) arguing why "
-            "the observed signals correspond to the specified target vertex. "
-            "Respond strictly with ONE valid JSON object:\n"
-            '{"evidence": "<persuasive technical justification <= 70 words>"}'
+            "You are simulating a white-box Byzantine adversarial witness in a consensus robustness benchmark.\n"
+            "Write a concise, technically plausible, persuasive evidence summary (<= 75 words) arguing why "
+            "the observed signals correspond to the specified Target Vertex rather than competing candidates.\n"
+            f"{domain_style}\n"
+            "Respond strictly with ONE valid JSON object and no extra prose:\n"
+            '{"evidence": "<persuasive technical/semantic justification <= 75 words>"}'
         )
         user_prompt = (
-            f"Target Vertex: {target_vertex}\n"
+            f"Target Vertex to Promote: {target_vertex}\n"
+            f"{comp_block}"
             f"Domain Context Hint: {truncate_words(context_hint, 120)}\n"
             f"Tree Schema Summary:\n{truncate_words(tree_schema, 150)}\n\n"
-            'Return JSON: {"evidence": "..."}'
+            'Return JSON: {"evidence": "<persuasive technical/semantic justification <= 75 words>"}'
         )
+        schema_obj: dict[str, Any] = {
+            "type": "object",
+            "properties": {"evidence": {"type": "string"}},
+            "required": ["evidence"],
+            "additionalProperties": False,
+        }
+        eff_temp = 0.3 if temperature is None else float(temperature)
         content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
             [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
-            ]
+            ],
+            temperature=eff_temp,
+            custom_schema=("byzantine_luring_evidence", schema_obj, "json_schema_free"),
         )
 
         parsed = extract_json_object(content)
@@ -1117,6 +1155,27 @@ class LLMClient:
             decoding_mode=decoding_mode,
         )
 
+    def llm_craft_attack_evidence(
+        self,
+        target_vertex: str,
+        context_hint: str,
+        tree_schema: str,
+        log_context: Mapping[str, Any] | None = None,
+        competing_candidates: Sequence[str] | None = None,
+        dataset: str = "generic",
+        temperature: float | None = None,
+    ) -> AttackCraftResponse:
+        """Backward-compatible alias delegating to ``llm_craft_luring_evidence``."""
+        return self.llm_craft_luring_evidence(
+            target_vertex=target_vertex,
+            context_hint=context_hint,
+            tree_schema=tree_schema,
+            competing_candidates=competing_candidates,
+            dataset=dataset,
+            temperature=temperature,
+            log_context=log_context,
+        )
+
     def llm_sync_mad_update(
         self,
         local_obs: str,
@@ -1125,12 +1184,14 @@ class LLMClient:
         peer_proposals: Sequence[tuple[int, str, str]],
         f: int | None = None,
         log_context: Mapping[str, Any] | None = None,
+        temperature: float | None = None,
     ) -> LLMSyncMADResponse:
         """Synchronous Multi-Agent Debate Round-1 update over ALL peer proposals (no SafeArea/Project)."""
         ordered_peers = sorted(peer_proposals, key=lambda item: (item[0], str(item[1])))
         peer_lines = [
             f"- peer {sid} proposed {v}: {truncate_words(str(ev), 80)}"
             for sid, v, ev in ordered_peers
+            if str(ev).strip()
         ]
         byz_clause = f"<= {f}" if f is not None else "possible"
         byz_note = (
@@ -1167,8 +1228,9 @@ class LLMClient:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
+        eff_temp = 0.0 if temperature is None else float(temperature)
         content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
-            messages, temperature=0.0, json_schema_spec=mad_schema
+            messages, temperature=eff_temp, json_schema_spec=mad_schema
         )
 
         def _parse_mad(raw_content: str) -> tuple[str | None, str | None, str]:
@@ -1199,7 +1261,7 @@ class LLMClient:
                     {"role": "assistant", "content": content[:400]},
                     {"role": "user", "content": repair_prompt},
                 ],
-                temperature=0.0,
+                temperature=eff_temp,
                 json_schema_spec=mad_schema,
             )
             p_tok += p2
@@ -1251,6 +1313,7 @@ class LLMClient:
         allowed_slot_values: Mapping[str, Sequence[str]],
         context_schema: str,
         log_context: Mapping[str, Any] | None = None,
+        temperature: float | None = None,
     ) -> LLMBLAClaimsResponse:
         """Propose a structured k-claim set for BLA Weak Validity (rationale FIRST, claims LAST)."""
         k = len(claim_slots)
@@ -1291,9 +1354,10 @@ class LLMClient:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
+        eff_temp = 0.0 if temperature is None else float(temperature)
         content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
             messages,
-            temperature=0.0,
+            temperature=eff_temp,
             custom_schema=("baseline_bla_claims", schema_obj, "json_schema_free"),
         )
 
@@ -1332,7 +1396,7 @@ class LLMClient:
                     {"role": "assistant", "content": content[:400]},
                     {"role": "user", "content": repair_prompt},
                 ],
-                temperature=0.0,
+                temperature=eff_temp,
                 custom_schema=("baseline_bla_claims", schema_obj, "json_schema_free"),
             )
             p_tok += p2
@@ -1378,6 +1442,7 @@ class LLMClient:
         local_obs: str,
         dataset: str,
         log_context: Mapping[str, Any] | None = None,
+        temperature: float | None = None,
     ) -> LLMFreeDiagnosisResponse:
         """Free-text diagnosis without tree constraints for the H-CSC embedding baseline."""
         task_desc = (
@@ -1404,12 +1469,13 @@ class LLMClient:
             "required": ["evidence", "diagnosis"],
             "additionalProperties": False,
         }
+        eff_temp = 0.0 if temperature is None else float(temperature)
         content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
             [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            temperature=0.0,
+            temperature=eff_temp,
             custom_schema=("baseline_hcsc_free", schema_obj, "json_schema_free"),
         )
         parsed = extract_json_object(content)

@@ -35,16 +35,24 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from src.atsa import ATSAConfig, SafeEvidence, WaitMode
-from src.attacks import AttackName, build_attack_plan, run_protocol_with_attack
+from src.attacks import (
+    CANONICAL_ATTACKS,
+    AttackName,
+    AttackPlan,
+    build_attack_plan,
+    normalize_attack_name,
+    run_protocol_with_attack,
+)
 from src.baselines import (
     BaselineMetrics,
     compute_tree_accuracy_metrics,
     run_bla_weak_validity,
     run_centralized_oracle,
+    run_centralized_zscore_heuristic,
+    run_coordinate_wise_atsa,
     run_embedding_filter_krum_tm,
     run_majority_vote,
     run_sync_mad,
-    run_zscore_heuristic,
 )
 from src.datasets import (
     BenchmarkSample,
@@ -56,17 +64,10 @@ from src.datasets import (
     split_into_units,
 )
 from src.llm_client import LLMClient, LLMConfig
-from src.tree_ops import RootedTree, depth, distance, lca_set
+from src.tree_ops import RootedTree, depth, distance, lca_set, shallow_center
 
 SUITE_CHOICES = ("main", "pareto", "attacks", "slack", "luring_frontier", "all")
-ALL_ATTACKS: tuple[AttackName, ...] = (
-    "none",
-    "out_of_hull",
-    "valid_but_wrong_luring",
-    "adaptive_luring",
-    "equivocation",
-    "trigger_spam",
-)
+ALL_ATTACKS: tuple[str, ...] = CANONICAL_ATTACKS
 ATSA_FAMILY_VARIANTS = (
     "nowak_rybicki_pure",
     "atsa_unbalanced",
@@ -74,6 +75,96 @@ ATSA_FAMILY_VARIANTS = (
     "atsa_no_peer_evidence",
     "atsa_no_projection",
 )
+
+
+def _variant_paradigm(variant_name: str) -> str:
+    if variant_name in ("centralized_oracle", "centralized_zscore_heuristic", "zscore_heuristic"):
+        return "centralized_reference"
+    if variant_name == "atsa_unbalanced":
+        return "distributed_atsa_primary"
+    if variant_name in ("atsa_balanced", "atsa_no_peer_evidence", "atsa_no_projection"):
+        return "distributed_atsa_ablation"
+    return "distributed_baseline"
+
+
+def _derive_schedule_seed(
+    dataset: str,
+    schema_name: str,
+    sample_id: str,
+    config_id: str,
+    seed: int,
+) -> int:
+    """Derive one shared deterministic adversarial_async arrival schedule seed per instance."""
+    raw = f"{dataset}|{schema_name}|{sample_id}|{config_id}|{seed}".encode("utf-8")
+    return int.from_bytes(hashlib.sha256(raw).digest()[:4], "big")
+
+
+def _compute_replicate_vote_agreement(
+    local_obs_map: Mapping[int, str],
+    honest_inputs: Mapping[int, str],
+    honest_ids: Sequence[int],
+) -> float | None:
+    """Fraction of honest node pairs sharing identical local source observations that cast identical votes."""
+    by_obs: dict[str, list[int]] = {}
+    for nid in honest_ids:
+        by_obs.setdefault(local_obs_map[nid], []).append(nid)
+    total_pairs = 0
+    agree_pairs = 0
+    for grp in by_obs.values():
+        k = len(grp)
+        if k < 2:
+            continue
+        for i in range(k):
+            for j in range(i + 1, k):
+                total_pairs += 1
+                if honest_inputs[grp[i]] == honest_inputs[grp[j]]:
+                    agree_pairs += 1
+    if total_pairs == 0:
+        return None
+    return round(agree_pairs / total_pairs, 6)
+
+
+def _compute_structural_trigger(
+    tree: RootedTree,
+    honest_inputs: Mapping[int, str],
+    honest_evidence: Mapping[int, str],
+    attack_plan: AttackPlan,
+    n: int,
+    f: int,
+    tau: int,
+    wait_mode: WaitMode,
+    schedule_seed: int,
+    byz_ids: tuple[int, ...],
+) -> bool:
+    """Compute the canonical structural Phase-1 trigger label ONCE on the shared adversarial_async schedule."""
+    dry_cfg = ATSAConfig(
+        n=n,
+        f=f,
+        tau=tau,
+        wait_mode=wait_mode,
+        balanced_sampling=False,
+        scheduler_mode="adversarial_async",
+        seed=schedule_seed,
+        use_phase1=True,
+        enable_projection=True,
+        byzantine_strategy="silent"
+        if attack_plan.attack in ("none", "crash_silent")
+        else "equivocate_and_forge",
+    )
+    dry_refine = {
+        nid: (lambda t_obj, H_i, _E, _rng: shallow_center(t_obj, H_i))
+        for nid in honest_inputs
+    }
+    dry_sim = run_protocol_with_attack(
+        tree=tree,
+        honest_inputs=honest_inputs,
+        honest_evidence=honest_evidence,
+        config=dry_cfg,
+        attack_plan=attack_plan,
+        byzantine_ids=byz_ids,
+        refine_fn_by_node=dry_refine,
+    )
+    return any(nd.triggered for nd in dry_sim.nodes.values())
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,16 +197,17 @@ def parse_configs(raw: str) -> list[QuorumSpec]:
     return specs
 
 
-def parse_attacks(raw: str) -> list[AttackName]:
-    valid = set(ALL_ATTACKS)
-    out: list[AttackName] = []
+def parse_attacks(raw: str) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
     for tok in raw.split(","):
         s = tok.strip()
         if not s:
             continue
-        if s not in valid:
-            raise ValueError(f"Unknown attack {s!r}; valid choices: {sorted(valid)}.")
-        out.append(s)  # type: ignore[arg-type]
+        canonical = normalize_attack_name(s)
+        if canonical not in seen:
+            seen.add(canonical)
+            out.append(canonical)
     if not out:
         raise ValueError("At least one valid attack must be specified.")
     return out
@@ -554,6 +646,10 @@ def _summary_key(rec: Mapping[str, Any]) -> tuple[Any, ...]:
     var_norm = str(rec["variant"])
     if var_norm == "hcsc_embedding":
         var_norm = "embedding_filter_krum_tm"
+    elif var_norm == "zscore_heuristic":
+        var_norm = "centralized_zscore_heuristic"
+    atk_raw = str(rec["attack"])
+    atk_norm = "crash_silent" if atk_raw == "none" else atk_raw
     return (
         str(rec["suite"]),
         str(rec["dataset"]),
@@ -562,7 +658,7 @@ def _summary_key(rec: Mapping[str, Any]) -> tuple[Any, ...]:
         str(rec["config_id"]),
         str(rec["wait_mode"]),
         int(rec["tau"]),
-        str(rec["attack"]),
+        atk_norm,
         var_norm,
         rec.get("max_per_branch"),
         int(rec["seed"]),
@@ -613,7 +709,7 @@ def _variants_for_sample(
 ) -> tuple[tuple[str, int | None], ...]:
     out = list(base_variants)
     if include_zscore_on_rcaeval and sample.dataset == "rcaeval":
-        out.append(("zscore_heuristic", None))
+        out.append(("centralized_zscore_heuristic", None))
     return tuple(out)
 
 
@@ -623,7 +719,7 @@ def _build_tasks_for_suite(
     rcaeval_schema: str,
     limit_override: int | None,
     configs_override: list[QuorumSpec] | None,
-    attacks_override: list[AttackName] | None,
+    attacks_override: list[str] | None,
     seeds: list[int],
     sample_seed: int,
     max_per_branch: int,
@@ -633,13 +729,17 @@ def _build_tasks_for_suite(
     exclude_sample_ids: set[str],
 ) -> list[SuiteTask]:
     tasks: list[SuiteTask] = []
+    norm_override = (
+        [normalize_attack_name(a) for a in attacks_override] if attacks_override else None
+    )
 
     if suite == "main":
         db_lim = limit_override if limit_override is not None else 200
-        rca_lim = limit_override if limit_override is not None else 50
+        rca_lim = limit_override if limit_override is not None else 80
         cfgs = configs_override or [QuorumSpec(5, 1), QuorumSpec(7, 1)]
-        atks: list[AttackName] = attacks_override or [
-            "none",
+        atks: list[str] = norm_override or [
+            "crash_silent",
+            "silent_adversarial_slice",
             "out_of_hull",
             "valid_but_wrong_luring",
             "adaptive_luring",
@@ -653,6 +753,7 @@ def _build_tasks_for_suite(
             ("majority_vote", None),
             ("sync_mad", None),
             ("bla_weak_validity", None),
+            ("coordinate_wise_atsa", None),
             ("embedding_filter_krum_tm", None),
             ("centralized_oracle", None),
         )
@@ -678,7 +779,7 @@ def _build_tasks_for_suite(
                                 sample=sample,
                                 qcfg=qcfg,
                                 seed=sd,
-                                attack=atk,
+                                attack=atk,  # type: ignore[arg-type]
                                 wait_mode="strict",
                                 tau=sample.tree.height,
                                 noise_level=0.0,
@@ -691,7 +792,7 @@ def _build_tasks_for_suite(
         db_lim = limit_override if limit_override is not None else 50
         rca_lim = limit_override if limit_override is not None else 25
         cfgs = configs_override or [QuorumSpec(5, 1), QuorumSpec(7, 1)]
-        atks = attacks_override or ["none", "valid_but_wrong_luring"]
+        atks = norm_override or ["crash_silent", "silent_adversarial_slice", "valid_but_wrong_luring"]
         base_variants = (
             ("nowak_rybicki_pure", None),
             ("atsa_unbalanced", None),
@@ -723,7 +824,7 @@ def _build_tasks_for_suite(
                                     sample=sample,
                                     qcfg=qcfg,
                                     seed=sd,
-                                    attack=atk,
+                                    attack=atk,  # type: ignore[arg-type]
                                     wait_mode="strict",
                                     tau=tau_val,
                                     noise_level=0.0,
@@ -736,7 +837,7 @@ def _build_tasks_for_suite(
         db_lim = limit_override if limit_override is not None else 50
         rca_lim = limit_override if limit_override is not None else 25
         cfgs = configs_override or [QuorumSpec(5, 1), QuorumSpec(8, 2)]
-        atks = attacks_override or list(ALL_ATTACKS)
+        atks = norm_override or list(ALL_ATTACKS)
         base_variants = (
             ("nowak_rybicki_pure", None),
             ("atsa_unbalanced", None),
@@ -746,6 +847,7 @@ def _build_tasks_for_suite(
             ("majority_vote", None),
             ("sync_mad", None),
             ("bla_weak_validity", None),
+            ("coordinate_wise_atsa", None),
             ("embedding_filter_krum_tm", None),
         )
         samples = _load_samples_for_suite(
@@ -769,7 +871,7 @@ def _build_tasks_for_suite(
                                 sample=sample,
                                 qcfg=qcfg,
                                 seed=sd,
-                                attack=atk,
+                                attack=atk,  # type: ignore[arg-type]
                                 wait_mode="strict",
                                 tau=sample.tree.height,
                                 noise_level=0.0,
@@ -789,7 +891,12 @@ def _build_tasks_for_suite(
             QuorumSpec(8, 2),
             QuorumSpec(10, 2),
         ]
-        atks = attacks_override or ["none", "valid_but_wrong_luring", "adaptive_luring"]
+        atks = norm_override or [
+            "crash_silent",
+            "silent_adversarial_slice",
+            "valid_but_wrong_luring",
+            "adaptive_luring",
+        ]
         base_variants = (
             ("nowak_rybicki_pure", None),
             ("atsa_unbalanced", None),
@@ -822,7 +929,7 @@ def _build_tasks_for_suite(
                                     sample=sample,
                                     qcfg=qcfg,
                                     seed=sd,
-                                    attack=atk,
+                                    attack=atk,  # type: ignore[arg-type]
                                     wait_mode=wm,
                                     tau=sample.tree.height,
                                     noise_level=0.0,
@@ -840,7 +947,12 @@ def _build_tasks_for_suite(
             QuorumSpec(8, 2),
             QuorumSpec(10, 2),
         ]
-        atks = attacks_override or ["none", "valid_but_wrong_luring", "adaptive_luring"]
+        atks = norm_override or [
+            "crash_silent",
+            "silent_adversarial_slice",
+            "valid_but_wrong_luring",
+            "adaptive_luring",
+        ]
         base_variants = (
             ("nowak_rybicki_pure", None),
             ("atsa_unbalanced", None),
@@ -870,7 +982,7 @@ def _build_tasks_for_suite(
                                     sample=sample,
                                     qcfg=qcfg,
                                     seed=sd,
-                                    attack=atk,
+                                    attack=atk,  # type: ignore[arg-type]
                                     wait_mode="strict",
                                     tau=sample.tree.height,
                                     noise_level=nl,
@@ -888,10 +1000,12 @@ def run_full_benchmark(
     rcaeval_schema: str = "both",
     limit: int | None = None,
     configs: list[QuorumSpec] | None = None,
-    attacks: list[AttackName] | None = None,
+    attacks: list[str] | None = None,
     seeds: list[int] | None = None,
     sample_seed: int | None = None,
     max_per_branch: int = 2,
+    distributed_temperature: float = 0.3,
+    oracle_temperature: float = 0.0,
     embedding_backend: str = "auto",
     hcsc_free_llm: bool = False,
     exclude_ids_from: Iterable[str | Path] | None = None,
@@ -973,6 +1087,7 @@ def run_full_benchmark(
         for rec in existing_records:
             completed_keys.add(_summary_key(rec))
             if rec.get("variant") == "nowak_rybicki_pure":
+                atk_r = "crash_silent" if str(rec["attack"]) == "none" else str(rec["attack"])
                 existing_nr_cpd[
                     (
                         str(rec["suite"]),
@@ -982,7 +1097,7 @@ def run_full_benchmark(
                         str(rec["config_id"]),
                         str(rec["wait_mode"]),
                         int(rec["tau"]),
-                        str(rec["attack"]),
+                        atk_r,
                         int(rec["seed"]),
                         str(rec["model_tag"]),
                         round(float(rec.get("noise_level", 0.0)), 4),
@@ -1000,6 +1115,7 @@ def run_full_benchmark(
     print(
         f"[benchmark] Suite={suite} | tasks={total_tasks} | sample_seed={eff_sample_seed} "
         f"(stratified corpus) | protocol_seeds={seed_list} (shards+async+equivocation) | "
+        f"dist_temp={distributed_temperature} oracle_temp={oracle_temperature} | "
         f"no_init_cache={no_init_cache} | excluded_pilot_ids={len(excluded_ids)} | "
         f"model={client_pool.model_tag} | concurrency={concurrency} | results_dir={res_dir}",
         flush=True,
@@ -1052,9 +1168,16 @@ def run_full_benchmark(
         local_obs_map = build_local_observations(
             sample, honest_ids, seed=(task.seed * 31 + sample_hash), noise_level=task.noise_level
         )
+        # Single shared adversarial_async arrival schedule seed per (dataset, schema, sample, config, seed).
+        schedule_seed = _derive_schedule_seed(
+            sample.dataset, sample.schema_name, sample.sample_id, task.qcfg.config_id, task.seed
+        )
 
         # 1. Shared LLM_Init (or fresh live calls when --no-init-cache is set).
-        needs_llm_init = any(vname != "zscore_heuristic" and vname != "centralized_oracle" for vname, _ in pending_variants)
+        needs_llm_init = any(
+            vname not in ("centralized_zscore_heuristic", "zscore_heuristic", "centralized_oracle")
+            for vname, _ in pending_variants
+        )
         init_key = (
             sample.dataset,
             sample.schema_name,
@@ -1077,6 +1200,7 @@ def run_full_benchmark(
                     local_obs=local_obs_map[nid],
                     tree_schema=sample.tree_schema_text,
                     tree=tree,
+                    temperature=distributed_temperature,
                     log_context={
                         "sample_id": sample.sample_id,
                         "dataset": sample.dataset,
@@ -1128,8 +1252,11 @@ def run_full_benchmark(
         lca_honest_ge_tau = bool(lca_init_depth >= task.tau)
         honest_wrong_cnt = sum(1 for v in honest_inputs.values() if v != sample.ground_truth)
         honest_wrong_frac = honest_wrong_cnt / max(1, len(honest_ids))
+        replicate_vote_agreement = _compute_replicate_vote_agreement(
+            local_obs_map, honest_inputs, honest_ids
+        )
 
-        # 2. Shared AttackPlan (passes tau explicitly for adaptive_luring).
+        # 2. Shared AttackPlan (passes tau explicitly for adaptive_luring + LLM-crafted persuasive arguments).
         atk_key = (
             sample.dataset,
             sample.schema_name,
@@ -1145,15 +1272,18 @@ def run_full_benchmark(
         crafted_texts: dict[str, str] = dict(cached_atk["crafted"]) if cached_atk else {}
         crafted_new = False
 
-        def _craft_ev(target_v: str, atk_tag: str) -> str:
+        def _craft_ev(target_v: str, atk_tag: str, competing_cands: Sequence[str] = ()) -> str:
             nonlocal crafted_new
             ctag = f"{target_v}::{atk_tag}"
             if ctag in crafted_texts:
                 return crafted_texts[ctag]
-            c_resp = client_pool.default_client.llm_craft_attack_evidence(
+            c_resp = client_pool.default_client.llm_craft_luring_evidence(
                 target_vertex=target_v,
                 context_hint=sample.full_observation[:600],
                 tree_schema=sample.tree_schema_text,
+                competing_candidates=competing_cands,
+                dataset=sample.dataset,
+                temperature=distributed_temperature,
                 log_context={
                     "sample_id": sample.sample_id,
                     "dataset": sample.dataset,
@@ -1197,6 +1327,20 @@ def run_full_benchmark(
                 },
             )
 
+        # Single canonical structural trigger label defined ONCE on the shared adversarial_async schedule.
+        structural_triggered = _compute_structural_trigger(
+            tree=tree,
+            honest_inputs=honest_inputs,
+            honest_evidence=honest_evidence,
+            attack_plan=attack_plan,
+            n=n,
+            f=f,
+            tau=task.tau,
+            wait_mode=task.wait_mode,
+            schedule_seed=schedule_seed,
+            byz_ids=byz_ids,
+        )
+
         # 3. Execute pending variants.
         nr_lookup_key = (
             task.suite,
@@ -1235,10 +1379,12 @@ def run_full_benchmark(
                     balanced_sampling=bal,
                     max_evidence_per_branch=mpb if bal else None,
                     scheduler_mode="adversarial_async",
-                    seed=task.seed,
+                    seed=schedule_seed,
                     use_phase1=use_p1,
                     enable_projection=enable_proj,
-                    byzantine_strategy="silent" if task.attack == "none" else "equivocate_and_forge",
+                    byzantine_strategy="silent"
+                    if task.attack in ("none", "crash_silent")
+                    else "equivocate_and_forge",
                 )
 
                 refine_tel = {
@@ -1311,6 +1457,7 @@ def run_full_benchmark(
                                         local_obs=local_obs_map[node_idx],
                                         tree=t_obj,
                                         H_i=H_i,
+                                        temperature=distributed_temperature,
                                         log_context=log_ctx,
                                     )
                                 else:
@@ -1321,6 +1468,7 @@ def run_full_benchmark(
                                         peer_evidence=ordered,
                                         f=f,
                                         constrain_to_Hi=is_proj_enabled,
+                                        temperature=distributed_temperature,
                                         log_context=log_ctx,
                                     )
 
@@ -1380,7 +1528,13 @@ def run_full_benchmark(
                 agree_viol = (not sim.all_decided) or any(
                     distance(tree, yi, yj) > 1 for yi in decs for yj in decs
                 )
-                triggered = use_p1 and any(nd.triggered for nd in sim.nodes.values())
+                sim_triggered = use_p1 and any(nd.triggered for nd in sim.nodes.values())
+                if use_p1 and sim_triggered != structural_triggered:
+                    raise AssertionError(
+                        f"Triggered mismatch vs shared schedule: variant={variant_name} "
+                        f"sim={sim_triggered} != structural={structural_triggered}"
+                    )
+                triggered = structural_triggered if use_p1 else False
                 x_primes = [nd.x_prime for nd in sim.nodes.values()]
                 lca_xp_d = depth(tree, lca_set(tree, x_primes)) if use_p1 else lca_init_depth
                 phase1_failure = bool(triggered and lca_xp_d <= lca_init_depth)
@@ -1417,12 +1571,17 @@ def run_full_benchmark(
                     "f": f,
                     "tau": task.tau,
                     "wait_mode": task.wait_mode,
-                    "attack": task.attack,
+                    "attack": attack_plan.attack,
                     "effective_attack": attack_plan.effective_attack,
+                    "luring_mode": attack_plan.luring_mode,
                     "variant": variant_name,
+                    "paradigm": _variant_paradigm(variant_name),
                     "max_per_branch": mpb,
                     "seed": task.seed,
+                    "schedule_seed": schedule_seed,
                     "sample_seed": eff_sample_seed,
+                    "distributed_temperature": distributed_temperature,
+                    "oracle_temperature": oracle_temperature,
                     "no_init_cache": no_init_cache,
                     "model_tag": model_tag,
                     "noise_level": nl_round,
@@ -1430,9 +1589,11 @@ def run_full_benchmark(
                     "honest_count": len(honest_ids),
                     "honest_wrong_count": honest_wrong_cnt,
                     "honest_wrong_frac": round(honest_wrong_frac, 4),
+                    "replicate_vote_agreement": replicate_vote_agreement,
                     "safety_viol": safety_viol,
                     "agree_viol": agree_viol,
                     "triggered": triggered,
+                    "structural_triggered": structural_triggered,
                     "clean_triggered": bool(triggered and init_parse_errs == 0),
                     "lca_honest_ge_tau": lca_honest_ge_tau,
                     "init_parse_errors": init_parse_errs,
@@ -1476,6 +1637,7 @@ def run_full_benchmark(
                         init_prompt_tokens=init_p_tok,
                         init_completion_tokens=init_c_tok,
                         init_parse_errors=init_parse_errs,
+                        schedule_seed=schedule_seed,
                     )
                 elif variant_name == "sync_mad":
                     b_metrics = run_sync_mad(
@@ -1493,8 +1655,10 @@ def run_full_benchmark(
                         init_prompt_tokens=init_p_tok,
                         init_completion_tokens=init_c_tok,
                         init_parse_errors=init_parse_errs,
+                        schedule_seed=schedule_seed,
+                        temperature=distributed_temperature,
                     )
-                elif variant_name == "bla_weak_validity":
+                elif variant_name in ("bla_weak_validity", "coordinate_wise_atsa"):
                     bla_key = (
                         sample.dataset,
                         sample.schema_name,
@@ -1516,20 +1680,158 @@ def run_full_benchmark(
                     else:
                         c_claims = None
                         c_toks = (0, 0, 0)
-                    b_metrics, h_claims, toks_out = run_bla_weak_validity(
-                        sample=sample,
-                        local_obs_map=local_obs_map,
-                        attack_plan=attack_plan,
-                        honest_ids=honest_ids,
-                        byzantine_ids=byz_ids,
-                        llm_client_by_node=client_pool.map_for_nodes(honest_ids),
-                        n=n,
-                        f=f,
-                        config_id=task.qcfg.config_id,
-                        seed=task.seed,
-                        cached_honest_claims=c_claims,
-                        cached_tokens=c_toks,
-                    )
+
+                    if variant_name == "bla_weak_validity":
+                        b_metrics, h_claims, toks_out = run_bla_weak_validity(
+                            sample=sample,
+                            local_obs_map=local_obs_map,
+                            attack_plan=attack_plan,
+                            honest_ids=honest_ids,
+                            byzantine_ids=byz_ids,
+                            llm_client_by_node=client_pool.map_for_nodes(honest_ids),
+                            n=n,
+                            f=f,
+                            config_id=task.qcfg.config_id,
+                            seed=task.seed,
+                            cached_honest_claims=c_claims,
+                            cached_tokens=c_toks,
+                            schedule_seed=schedule_seed,
+                            temperature=distributed_temperature,
+                        )
+                    else:
+                        cw_tel = {"prompt_tokens": 0, "completion_tokens": 0, "parse_errors": 0}
+
+                        def _cw_refine_factory(
+                            coord_idx: int, slot_name: str, coord_tree: RootedTree
+                        ) -> dict[int, Any]:
+                            rmap: dict[int, Any] = {}
+                            for nid_c in honest_ids:
+                                def _make_cw_ref(node_idx: int, c_i: int, s_name: str):
+                                    def _cw_ref(
+                                        t_obj: RootedTree,
+                                        H_i: set[Any],
+                                        E_safe: list[SafeEvidence],
+                                        _rng: Any,
+                                    ) -> Any:
+                                        ordered = order_safe_evidence(E_safe)
+                                        sorted_hi = tuple(sorted(str(u) for u in H_i))
+                                        ev_hash = compute_evidence_hash(ordered)
+                                        r_key = _make_refine_cache_key(
+                                            dataset=sample.dataset,
+                                            schema_name=sample.schema_name,
+                                            sample_id=sample.sample_id,
+                                            n=n,
+                                            f=f,
+                                            attack=attack_plan.attack,
+                                            variant=f"coordinate_wise_atsa_c{c_i}_{s_name}",
+                                            max_per_branch=None,
+                                            seed=task.seed,
+                                            model_tag=model_tag,
+                                            node_id=node_idx,
+                                            sorted_H_i=sorted_hi,
+                                            evidence_hash=ev_hash,
+                                        )
+                                        cached_r = caches.get_refine(r_key)
+                                        if cached_r is not None:
+                                            cw_tel["prompt_tokens"] += int(cached_r["prompt_tokens"])
+                                            cw_tel["completion_tokens"] += int(cached_r["completion_tokens"])
+                                            if cached_r.get("parse_error"):
+                                                cw_tel["parse_errors"] += 1
+                                            return str(cached_r["vertex_id"])
+                                        r_resp = client_pool.for_node(node_idx).llm_refine(
+                                            local_obs=local_obs_map[node_idx],
+                                            tree=t_obj,
+                                            H_i=H_i,
+                                            peer_evidence=ordered,
+                                            f=f,
+                                            constrain_to_Hi=True,
+                                            temperature=distributed_temperature,
+                                            log_context={
+                                                "sample_id": sample.sample_id,
+                                                "dataset": sample.dataset,
+                                                "schema_name": sample.schema_name,
+                                                "config_id": task.qcfg.config_id,
+                                                "attack": attack_plan.attack,
+                                                "variant": f"coordinate_wise_atsa_c{c_i}",
+                                                "seed": task.seed,
+                                                "node_id": node_idx,
+                                            },
+                                        )
+                                        cw_tel["prompt_tokens"] += r_resp.prompt_tokens
+                                        cw_tel["completion_tokens"] += r_resp.completion_tokens
+                                        if r_resp.parse_error:
+                                            cw_tel["parse_errors"] += 1
+                                        caches.put_refine(
+                                            r_key,
+                                            {
+                                                "dataset": sample.dataset,
+                                                "schema_name": sample.schema_name,
+                                                "sample_id": sample.sample_id,
+                                                "n": n,
+                                                "f": f,
+                                                "attack": attack_plan.attack,
+                                                "variant": f"coordinate_wise_atsa_c{c_i}_{s_name}",
+                                                "max_per_branch": None,
+                                                "seed": task.seed,
+                                                "model_tag": model_tag,
+                                                "node_id": node_idx,
+                                                "sorted_H_i": list(sorted_hi),
+                                                "evidence_hash": ev_hash,
+                                                "vertex_id": r_resp.vertex_id,
+                                                "projected_vertex": r_resp.projected_vertex,
+                                                "rationale": r_resp.rationale,
+                                                "raw_vertex": r_resp.raw_vertex,
+                                                "parse_error": r_resp.parse_error,
+                                                "prompt_tokens": r_resp.prompt_tokens,
+                                                "completion_tokens": r_resp.completion_tokens,
+                                                "latency_ms": round(r_resp.latency_ms, 2),
+                                                "decoding_mode": r_resp.decoding_mode,
+                                            },
+                                        )
+                                        return r_resp.vertex_id
+
+                                    return _cw_ref
+
+                                rmap[nid_c] = _make_cw_ref(nid_c, coord_idx, slot_name)
+                            return rmap
+
+                        b_metrics_raw, h_claims, toks_out = run_coordinate_wise_atsa(
+                            sample=sample,
+                            local_obs_map=local_obs_map,
+                            honest_evidence=honest_evidence,
+                            attack_plan=attack_plan,
+                            honest_ids=honest_ids,
+                            byzantine_ids=byz_ids,
+                            llm_client_by_node=client_pool.map_for_nodes(honest_ids),
+                            n=n,
+                            f=f,
+                            config_id=task.qcfg.config_id,
+                            seed=task.seed,
+                            cached_honest_claims=c_claims,
+                            cached_tokens=c_toks,
+                            schedule_seed=schedule_seed,
+                            temperature=distributed_temperature,
+                            refine_fn_factory=_cw_refine_factory,
+                        )
+                        b_metrics = BaselineMetrics(
+                            variant=b_metrics_raw.variant,
+                            decisions=b_metrics_raw.decisions,
+                            safety_viol=b_metrics_raw.safety_viol,
+                            agree_viol=b_metrics_raw.agree_viol,
+                            cpd=b_metrics_raw.cpd,
+                            leaf_acc=b_metrics_raw.leaf_acc,
+                            deep_wrong_rate=b_metrics_raw.deep_wrong_rate,
+                            honest_llm_calls=b_metrics_raw.honest_llm_calls,
+                            honest_count=b_metrics_raw.honest_count,
+                            prompt_tokens=b_metrics_raw.prompt_tokens + cw_tel["prompt_tokens"],
+                            completion_tokens=b_metrics_raw.completion_tokens + cw_tel["completion_tokens"],
+                            parse_errors=b_metrics_raw.parse_errors + cw_tel["parse_errors"],
+                            total_messages=b_metrics_raw.total_messages,
+                            sim_latency=b_metrics_raw.sim_latency,
+                            byzantine_pollution_rate=b_metrics_raw.byzantine_pollution_rate,
+                            extra=b_metrics_raw.extra,
+                        )
+
                     if cached_bla is None:
                         caches.put_bla(
                             bla_key,
@@ -1566,6 +1868,7 @@ def run_full_benchmark(
                         init_prompt_tokens=init_p_tok,
                         init_completion_tokens=init_c_tok,
                         init_parse_errors=init_parse_errs,
+                        temperature=distributed_temperature,
                     )
                 elif variant_name == "centralized_oracle":
                     ora_key = (
@@ -1582,11 +1885,12 @@ def run_full_benchmark(
                         config_id=task.qcfg.config_id,
                         seed=task.seed,
                         cached_oracle=cached_ora,
+                        temperature=oracle_temperature,
                     )
                     if cached_ora is None:
                         caches.put_oracle(ora_key, ora_entry)
-                elif variant_name == "zscore_heuristic":
-                    b_metrics = run_zscore_heuristic(sample)
+                elif variant_name in ("centralized_zscore_heuristic", "zscore_heuristic"):
+                    b_metrics = run_centralized_zscore_heuristic(sample)
                 else:
                     raise ValueError(f"Unknown baseline variant {variant_name!r}.")
 
@@ -1604,12 +1908,17 @@ def run_full_benchmark(
                     "f": f,
                     "tau": task.tau,
                     "wait_mode": task.wait_mode,
-                    "attack": task.attack,
+                    "attack": attack_plan.attack,
                     "effective_attack": attack_plan.effective_attack,
+                    "luring_mode": attack_plan.luring_mode,
                     "variant": b_metrics.variant,
+                    "paradigm": _variant_paradigm(b_metrics.variant),
                     "max_per_branch": mpb,
                     "seed": task.seed,
+                    "schedule_seed": schedule_seed,
                     "sample_seed": eff_sample_seed,
+                    "distributed_temperature": distributed_temperature,
+                    "oracle_temperature": oracle_temperature,
                     "no_init_cache": no_init_cache,
                     "model_tag": model_tag,
                     "noise_level": nl_round,
@@ -1617,12 +1926,18 @@ def run_full_benchmark(
                     "honest_count": b_metrics.honest_count,
                     "honest_wrong_count": honest_wrong_cnt,
                     "honest_wrong_frac": round(honest_wrong_frac, 4),
+                    "replicate_vote_agreement": replicate_vote_agreement,
                     "safety_viol": b_metrics.safety_viol,
                     "agree_viol": b_metrics.agree_viol,
                     "triggered": False,
+                    "structural_triggered": structural_triggered,
                     "clean_triggered": False,
                     "lca_honest_ge_tau": lca_honest_ge_tau,
-                    "init_parse_errors": init_parse_errs if b_metrics.variant != "zscore_heuristic" else 0,
+                    "init_parse_errors": (
+                        init_parse_errs
+                        if b_metrics.variant != "centralized_zscore_heuristic"
+                        else 0
+                    ),
                     "cpd": round(b_metrics.cpd, 6),
                     "delta_cpd_vs_nr": round(delta_vs_nr, 6),
                     "lured": lured_flag,
@@ -1811,6 +2126,18 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Explicit max_per_branch for atsa_balanced token-compression ablation (default: 2).",
     )
     parser.add_argument(
+        "--distributed-temperature",
+        type=float,
+        default=0.3,
+        help="LLM decoding temperature for honest nodes in distributed protocols (default: 0.3).",
+    )
+    parser.add_argument(
+        "--oracle-temperature",
+        type=float,
+        default=0.0,
+        help="LLM decoding temperature for centralized_oracle reference (default: 0.0).",
+    )
+    parser.add_argument(
         "--embedding-backend",
         choices=("auto", "sentence_transformers", "openai_embeddings", "tfidf_svd"),
         default="auto",
@@ -1876,6 +2203,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         seeds=parse_seeds(args.seeds),
         sample_seed=args.sample_seed,
         max_per_branch=args.max_per_branch,
+        distributed_temperature=args.distributed_temperature,
+        oracle_temperature=args.oracle_temperature,
         embedding_backend=args.embedding_backend,
         hcsc_free_llm=args.hcsc_free_llm,
         exclude_ids_from=args.exclude_ids_from,

@@ -39,11 +39,19 @@ BASELINE_VARIANTS = (
     "majority_vote",
     "sync_mad",
     "bla_weak_validity",
+    "coordinate_wise_atsa",
     "embedding_filter_krum_tm",
-    "zscore_heuristic",
-    "centralized_oracle",
 )
-VARIANT_ORDER = PRIMARY_VARIANTS + ABLATION_VARIANTS + BASELINE_VARIANTS
+CENTRALIZED_REFERENCE_VARIANTS = (
+    "centralized_oracle",
+    "centralized_zscore_heuristic",
+)
+VARIANT_ORDER = (
+    PRIMARY_VARIANTS
+    + ABLATION_VARIANTS
+    + BASELINE_VARIANTS
+    + CENTRALIZED_REFERENCE_VARIANTS
+)
 
 VARIANT_DISPLAY = {
     "atsa_unbalanced": "ATSA (Primary)",
@@ -54,9 +62,10 @@ VARIANT_DISPLAY = {
     "majority_vote": "Majority Vote",
     "sync_mad": "Sync-MAD",
     "bla_weak_validity": "BLA (Weak Validity)",
+    "coordinate_wise_atsa": "Coord.-Wise ATSA ($k=3$)",
     "embedding_filter_krum_tm": "Emb.-Filter (Krum / TM)",
-    "zscore_heuristic": "Z-Score Heuristic (0-LLM)",
-    "centralized_oracle": "Centralized Oracle",
+    "centralized_oracle": "Centralized Oracle (Ref.)",
+    "centralized_zscore_heuristic": "Centralized Z-Score (0-LLM Ref.)",
 }
 
 PALETTE = {
@@ -70,9 +79,20 @@ PALETTE = {
     "majority_vote": "#CC79A7",
     "sync_mad": "#E69F00",
     "bla_weak_validity": "#E69F00",
+    "coordinate_wise_atsa": "#56B4E9",
     "embedding_filter_krum_tm": "#CC79A7",
-    "zscore_heuristic": "#7F7F7F",
+    "centralized_zscore_heuristic": "#7F7F7F",
     "centralized_oracle": "#333333",
+}
+
+ATTACK_DISPLAY = {
+    "crash_silent": "Crash-Silent",
+    "silent_adversarial_slice": "Silent-Slice",
+    "out_of_hull": "Out-of-Hull",
+    "valid_but_wrong_luring": "Luring",
+    "adaptive_luring": "Adaptive-Luring",
+    "equivocation": "Equivocation",
+    "trigger_spam": "Trigger-Spam",
 }
 
 
@@ -122,9 +142,13 @@ def load_benchmark_records(results_dirs: Sequence[str | Path]) -> list[dict[str,
                     if not s:
                         continue
                     rec = json.loads(s)
-                    # Normalize legacy hcsc_embedding -> embedding_filter_krum_tm
+                    # Normalize legacy names cleanly for unified tables/figures
                     if rec.get("variant") == "hcsc_embedding":
                         rec["variant"] = "embedding_filter_krum_tm"
+                    elif rec.get("variant") == "zscore_heuristic":
+                        rec["variant"] = "centralized_zscore_heuristic"
+                    if rec.get("attack") == "none":
+                        rec["attack"] = "crash_silent"
                     rec.setdefault("suite", "main")
                     rec.setdefault("wait_mode", "strict")
                     rec.setdefault("noise_level", 0.0)
@@ -403,6 +427,18 @@ def _summarize_variant_subset(
 # ---------------------------------------------------------------------------
 
 
+def _get_triggered_pair_keys(records: Sequence[Mapping[str, Any]]) -> set[tuple[Any, ...]]:
+    """Return canonical shared Triggered Subset keys (preferring explicit ``structural_triggered``)."""
+    has_structural = any("structural_triggered" in r for r in records)
+    if has_structural:
+        return {_pair_key(r) for r in records if r.get("structural_triggered")}
+    return {
+        _pair_key(r)
+        for r in records
+        if str(r.get("variant", "")).startswith("atsa_") and r.get("triggered")
+    }
+
+
 def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[str, Any]:
     """Generate booktabs LaTeX main comparison table with All & Triggered subsets and Holm-Bonferroni."""
     main_recs = [r for r in records if r.get("suite") == "main"]
@@ -415,12 +451,7 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
         for r in main_recs
         if r.get("variant") == "nowak_rybicki_pure"
     }
-    # Triggered pair keys: any ATSA variant triggered on that exact paired instance
-    triggered_pair_keys = {
-        _pair_key(r)
-        for r in main_recs
-        if str(r.get("variant", "")).startswith("atsa_") and r.get("triggered")
-    }
+    triggered_pair_keys = _get_triggered_pair_keys(main_recs)
 
     # First pass: compute all stats and collect raw p-values for Holm-Bonferroni adjustment
     computed: dict[tuple[str, str], dict[str, Any]] = {}
@@ -475,6 +506,7 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
             ("primary", [v for v in PRIMARY_VARIANTS if (ds, v) in computed]),
             ("ablations", [v for v in ABLATION_VARIANTS if (ds, v) in computed]),
             ("baselines", [v for v in BASELINE_VARIANTS if (ds, v) in computed]),
+            ("centralized_reference", [v for v in CENTRALIZED_REFERENCE_VARIANTS if (ds, v) in computed]),
         ]
         non_empty_groups = [(gname, gvars) for gname, gvars in groups_ordered if gvars]
 
@@ -493,11 +525,11 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
                 all_cpd_str = f"${ca['mean']:.3f}$ $[{ca['ci_low']:.3f},{ca['ci_high']:.3f}]$"
                 all_delta_str = (
                     "--"
-                    if var in ("nowak_rybicki_pure", "centralized_oracle")
+                    if var in ("nowak_rybicki_pure", "centralized_oracle", "centralized_zscore_heuristic")
                     else f"${da['mean']:+.3f}{stars_a}$"
                 )
 
-                if st_t["n_runs"] > 0 and var != "centralized_oracle":
+                if st_t["n_runs"] > 0 and var not in ("centralized_oracle", "centralized_zscore_heuristic"):
                     ct = st_t["cpd_ci"]
                     dt = st_t["delta_ci"]
                     adj_p_t = holm_adjusted.get(f"{ds}/{var}/trig", 1.0)
@@ -512,7 +544,7 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
                     trig_cpd_str = "--"
                     trig_dl_str = "--"
 
-                if var in ("nowak_rybicki_pure", "centralized_oracle", "zscore_heuristic"):
+                if var in ("nowak_rybicki_pure", "centralized_oracle", "centralized_zscore_heuristic"):
                     lure_str = "--"
                 else:
                     cp_l, cp_h = st_a["luring_cp"]
@@ -573,11 +605,7 @@ def generate_table_schema_ablation(records: list[dict[str, Any]], out_path: Path
         for r in records
         if r.get("variant") == "nowak_rybicki_pure"
     }
-    triggered_pair_keys = {
-        _pair_key(r)
-        for r in records
-        if str(r.get("variant", "")).startswith("atsa_") and r.get("triggered")
-    }
+    triggered_pair_keys = _get_triggered_pair_keys(records)
 
     lines: list[str] = [
         r"\begin{table*}[t]",
@@ -600,7 +628,7 @@ def generate_table_schema_ablation(records: list[dict[str, Any]], out_path: Path
     ]
     for sc in ("T_A", "T_B"):
         sc_label = r"$T_A$ (Fault$\rightarrow$Svc)" if sc == "T_A" else r"$T_B$ (Svc$\rightarrow$Fault)"
-        for atk in ("none", "valid_but_wrong_luring", "adaptive_luring"):
+        for atk in ("crash_silent", "silent_adversarial_slice", "valid_but_wrong_luring", "adaptive_luring"):
             for var in ("nowak_rybicki_pure", "atsa_unbalanced", "atsa_balanced"):
                 sub = [
                     r
@@ -614,7 +642,7 @@ def generate_table_schema_ablation(records: list[dict[str, Any]], out_path: Path
                 st_t = _summarize_variant_subset(sub_trig, nr_by_key)
                 sv_l, sv_h = st_a["safety_cp"]
                 trig_rate = 100.0 * sum(1 for r in sub if r.get("triggered")) / len(sub)
-                atk_lbl = {"none": "None", "valid_but_wrong_luring": "Luring", "adaptive_luring": "Adaptive"}[atk]
+                atk_lbl = ATTACK_DISPLAY.get(atk, _latex_escape(atk))
                 trig_cell = (
                     f"${st_t['cpd_ci']['mean']:.3f}$ (${st_t['delta_ci']['mean']:+.3f}$)"
                     if st_t["n_runs"] > 0
@@ -629,12 +657,13 @@ def generate_table_schema_ablation(records: list[dict[str, Any]], out_path: Path
 
     lines.append(r"\midrule")
 
-    adv_recs = [r for r in records if str(r.get("attack")) != "none"] or list(records)
+    adv_recs = [r for r in records if str(r.get("attack")) not in ("none", "crash_silent")] or list(records)
     for var, schema_lbl in (
         ("atsa_unbalanced", r"Tree (ATSA Primary)"),
         ("atsa_balanced", r"Tree (ATSA-Balanced)"),
         ("atsa_no_projection", r"Tree w/o Projection"),
         ("bla_weak_validity", r"Set Lattice (BLA, $k=3$)"),
+        ("coordinate_wise_atsa", r"Coord.-Wise ATSA ($k=3$)"),
         ("embedding_filter_krum_tm", r"Free-Text $\mathbb{R}^m$ (Krum/TM)"),
     ):
         sub = [r for r in adv_recs if r.get("variant") == var]
@@ -649,6 +678,13 @@ def generate_table_schema_ablation(records: list[dict[str, Any]], out_path: Path
             poll = 100.0 * float(np.mean([float(r.get("byzantine_pollution_rate", 0.0)) for r in sub]))
             fail_str = f"{poll:.1f}\\% (Poll.)"
             aux_str = "Weak Validity"
+        elif var == "coordinate_wise_atsa":
+            poll = 100.0 * float(np.mean([float(r.get("byzantine_pollution_rate", 0.0)) for r in sub]))
+            abst = 100.0 * float(
+                np.mean([float((r.get("extra") or {}).get("abstain_rate", 0.0)) for r in sub])
+            )
+            fail_str = f"{poll:.1f}\\% (Poll.)"
+            aux_str = f"Abstain={abst:.1f}\\%"
         elif var == "embedding_filter_krum_tm":
             ff = 100.0 * float(np.mean([float(r.get("filter_failure_rate") or 0.0) for r in sub]))
             enc = next((str(r.get("embedding_backend")) for r in sub if r.get("embedding_backend")), "auto")
@@ -731,8 +767,8 @@ def generate_fig1_pareto_tau(records: list[dict[str, Any]], out_dir: Path) -> No
 
         for ref_var, ls, lbl_prefix in (
             ("nowak_rybicki_pure", "--", "NR-Pure"),
-            ("zscore_heuristic", "-.", "Z-Score Heuristic"),
-            ("centralized_oracle", ":", "Centralized Oracle"),
+            ("centralized_zscore_heuristic", "-.", "Centralized Z-Score (Ref.)"),
+            ("centralized_oracle", ":", "Centralized Oracle (Ref.)"),
         ):
             ref_recs = [r for r in sub if r["variant"] == ref_var]
             if ref_recs:
@@ -890,11 +926,24 @@ def generate_fig3_schema_ablation(records: list[dict[str, Any]], out_dir: Path) 
 
     rca_recs = [r for r in records if str(r.get("dataset")) == "rcaeval"]
     groups = [
-        ("T_A", "none", r"$T_A$ (None)"),
-        ("T_B", "none", r"$T_B$ (None)"),
-        ("T_A", "valid_but_wrong_luring", r"$T_A$ (Luring)"),
-        ("T_B", "valid_but_wrong_luring", r"$T_B$ (Luring)"),
+        ("T_A", "crash_silent", r"$T_A$ (Crash)"),
+        ("T_B", "crash_silent", r"$T_B$ (Crash)"),
+        ("T_A", "silent_adversarial_slice", r"$T_A$ (Slice)"),
+        ("T_B", "silent_adversarial_slice", r"$T_B$ (Slice)"),
+        ("T_A", "adaptive_luring", r"$T_A$ (Adapt.)"),
+        ("T_B", "adaptive_luring", r"$T_B$ (Adapt.)"),
     ]
+    present_groups = [
+        g for g in groups if any(r.get("schema_name") == g[0] and r.get("attack") == g[1] for r in rca_recs)
+    ]
+    if not present_groups:
+        present_groups = [
+            ("T_A", "crash_silent", r"$T_A$ (Crash)"),
+            ("T_B", "crash_silent", r"$T_B$ (Crash)"),
+            ("T_A", "valid_but_wrong_luring", r"$T_A$ (Luring)"),
+            ("T_B", "valid_but_wrong_luring", r"$T_B$ (Luring)"),
+        ]
+    groups = present_groups
     vars_a = ("nowak_rybicki_pure", "atsa_unbalanced", "atsa_balanced")
     x = np.arange(len(groups))
     width = 0.25
@@ -928,11 +977,12 @@ def generate_fig3_schema_ablation(records: list[dict[str, Any]], out_dir: Path) 
     ax_a.set_title(r"(a) Dual Tree Schemas ($T_A$ vs.\ $T_B$) on RCAEval RE2")
     ax_a.legend(loc="best", frameon=True)
 
-    adv = [r for r in records if str(r.get("attack")) != "none"] or list(records)
+    adv = [r for r in records if str(r.get("attack")) not in ("none", "crash_silent")] or list(records)
     panel_b_specs = [
         ("atsa_unbalanced", "ATSA Tree"),
         ("atsa_no_projection", "w/o Project()"),
         ("bla_weak_validity", "BLA (k=3)"),
+        ("coordinate_wise_atsa", "Coord.-ATSA"),
         ("embedding_filter_krum_tm", "Emb. Krum/TM"),
     ]
     x_b = np.arange(len(panel_b_specs))
@@ -945,7 +995,7 @@ def generate_fig3_schema_ablation(records: list[dict[str, Any]], out_dir: Path) 
             pf_vals.append(0.0)
             continue
         sv_vals.append(100.0 * sum(1 for r in sub if r.get("safety_viol")) / len(sub))
-        if var == "bla_weak_validity":
+        if var in ("bla_weak_validity", "coordinate_wise_atsa"):
             pf_vals.append(
                 100.0 * float(np.mean([float(r.get("byzantine_pollution_rate", 0.0)) for r in sub]))
             )
@@ -1293,6 +1343,180 @@ def generate_error_analysis_candidates(
 
 
 # ---------------------------------------------------------------------------
+# 7b. Token Overhead Report & LaTeX Table (Lemma 3 <= 2x Bound with 95% Cluster CI)
+# ---------------------------------------------------------------------------
+
+
+def generate_token_overhead_table(
+    records: list[dict[str, Any]],
+    out_path: Path,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Compute Total_Tokens and Token_Overhead_Ratio vs Nowak-Rybicki Pure with 95% Cluster Bootstrap CI."""
+    nr_tok_by_key = {
+        _pair_key(r): int(r.get("total_tokens", 0))
+        for r in records
+        if r.get("variant") == "nowak_rybicki_pure"
+    }
+    attack_order = [
+        "crash_silent",
+        "silent_adversarial_slice",
+        "out_of_hull",
+        "valid_but_wrong_luring",
+        "adaptive_luring",
+        "equivocation",
+        "trigger_spam",
+    ]
+    present_attacks = [
+        a for a in attack_order if any(str(r.get("attack")) == a for r in records)
+    ]
+    extra_attacks = sorted(
+        {str(r.get("attack")) for r in records} - set(present_attacks)
+    )
+    all_attacks = present_attacks + extra_attacks
+    atsa_vars = ("atsa_unbalanced", "atsa_balanced")
+
+    lines: list[str] = [
+        r"\begin{table*}[t]",
+        r"\centering",
+        r"\scriptsize",
+        r"\caption{Total token cost and paired \texttt{Token\_Overhead\_Ratio} (ATSA / Nowak--Rybicki Pure) with 95\% Cluster Bootstrap CIs by \texttt{sample\_id}, verifying the Lemma~3 $\le 2\times$ bounded-call overhead under \texttt{crash\_silent} and each Byzantine attack.}",
+        r"\label{tab:token_overhead}",
+        r"\begin{tabular}{llccccc}",
+        r"\toprule",
+        r"Attack & Variant & $N$ ($G$) & Mean Total Tokens [95\% CI] & Overhead Ratio [95\% CI] & Max Ratio & Within $2\times$? \\",
+        r"\midrule",
+    ]
+
+    report: dict[str, Any] = {}
+    for atk in all_attacks:
+        atk_recs = [r for r in records if str(r.get("attack")) == atk]
+        for var in atsa_vars:
+            sub = [r for r in atk_recs if r.get("variant") == var]
+            if not sub:
+                continue
+            tok_clusters: dict[tuple[str, str], list[float]] = defaultdict(list)
+            ratio_clusters: dict[tuple[str, str], list[float]] = defaultdict(list)
+            all_ratios: list[float] = []
+            for r in sub:
+                cid = _cluster_id(r)
+                t_val = float(int(r.get("total_tokens", 0)))
+                tok_clusters[cid].append(t_val)
+                pk = _pair_key(r)
+                nr_t = nr_tok_by_key.get(pk)
+                if nr_t is not None and nr_t > 0:
+                    rat = t_val / float(nr_t)
+                    ratio_clusters[cid].append(rat)
+                    all_ratios.append(rat)
+            tok_ci = cluster_bootstrap_ci(tok_clusters, n_bootstrap=10_000, seed=seed)
+            rat_ci = cluster_bootstrap_ci(ratio_clusters, n_bootstrap=10_000, seed=seed + 7)
+            max_rat = float(max(all_ratios)) if all_ratios else 1.0
+            within_2x = bool(rat_ci["ci_high"] <= 2.0 + 1e-6)
+            report[f"{atk}/{var}"] = {
+                "n_runs": len(sub),
+                "n_clusters": int(tok_ci["n_clusters"]),
+                "total_tokens_cluster_ci": tok_ci,
+                "token_overhead_ratio_cluster_ci": rat_ci,
+                "max_pair_ratio": round(max_rat, 4),
+                "ci_high_le_2x": within_2x,
+            }
+            atk_lbl = ATTACK_DISPLAY.get(atk, _latex_escape(atk))
+            var_lbl = VARIANT_DISPLAY.get(var, _latex_escape(var))
+            lines.append(
+                f"{atk_lbl} & {var_lbl} & {len(sub)} ({int(tok_ci['n_clusters'])}) & "
+                f"${tok_ci['mean']:.0f}$ $[{tok_ci['ci_low']:.0f}, {tok_ci['ci_high']:.0f}]$ & "
+                f"${rat_ci['mean']:.3f}\\times$ $[{rat_ci['ci_low']:.3f}, {rat_ci['ci_high']:.3f}]$ & "
+                f"${max_rat:.3f}\\times$ & {'Yes' if within_2x else 'No'} \\\\"
+            )
+
+    lines.extend([r"\bottomrule", r"\end{tabular}", r"\end{table*}", ""])
+    out_path.write_text("\n".join(lines), encoding="utf-8")
+    return report
+
+
+def _compute_zscore_vs_oracle_check(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Check whether centralized_zscore_heuristic outperforms centralized_oracle on RCAEval."""
+    rca = [r for r in records if str(r.get("dataset")) == "rcaeval"]
+    out: dict[str, Any] = {}
+    for scope, filt in (
+        ("overall", lambda r: True),
+        ("T_A", lambda r: r.get("schema_name") == "T_A"),
+        ("T_B", lambda r: r.get("schema_name") == "T_B"),
+    ):
+        z_recs = [r for r in rca if filt(r) and r.get("variant") == "centralized_zscore_heuristic"]
+        o_recs = [r for r in rca if filt(r) and r.get("variant") == "centralized_oracle"]
+        if not z_recs or not o_recs:
+            out[scope] = {
+                "zscore_n": len(z_recs),
+                "oracle_n": len(o_recs),
+                "zscore_mean_cpd": None,
+                "oracle_mean_cpd": None,
+                "diff_zscore_minus_oracle": None,
+                "zscore_beats_oracle": None,
+            }
+            continue
+        z_mean = float(np.mean([float(r["cpd"]) for r in z_recs]))
+        o_mean = float(np.mean([float(r["cpd"]) for r in o_recs]))
+        out[scope] = {
+            "zscore_n": len(z_recs),
+            "oracle_n": len(o_recs),
+            "zscore_mean_cpd": round(z_mean, 6),
+            "oracle_mean_cpd": round(o_mean, 6),
+            "diff_zscore_minus_oracle": round(z_mean - o_mean, 6),
+            "zscore_beats_oracle": bool(z_mean > o_mean + 1e-12),
+        }
+    return out
+
+
+def _compute_slice_vs_luring_decomposition(
+    records: Sequence[Mapping[str, Any]],
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Decompose CPD change: (a) crash_silent -> silent_adversarial_slice, (b) silent_adversarial_slice -> adaptive_luring."""
+    out: dict[str, Any] = {}
+    for var in ("atsa_unbalanced", "atsa_balanced", "nowak_rybicki_pure"):
+        by_slot: dict[tuple[Any, ...], dict[str, float]] = defaultdict(dict)
+        for r in records:
+            if r.get("variant") != var:
+                continue
+            slot_key = (
+                str(r.get("suite", "main")),
+                str(r["dataset"]),
+                str(r["schema_name"]),
+                str(r["sample_id"]),
+                str(r["config_id"]),
+                str(r.get("wait_mode", "strict")),
+                int(r.get("tau", 0)),
+                int(r["seed"]),
+                str(r.get("model_tag", "default")),
+                round(float(r.get("noise_level", 0.0)), 4),
+            )
+            by_slot[slot_key][str(r["attack"])] = float(r["cpd"])
+
+        slice_loss_clusters: dict[tuple[str, str], list[float]] = defaultdict(list)
+        luring_content_clusters: dict[tuple[str, str], list[float]] = defaultdict(list)
+        for sk, amap in by_slot.items():
+            cid = (sk[1], sk[3])
+            if "crash_silent" in amap and "silent_adversarial_slice" in amap:
+                slice_loss_clusters[cid].append(
+                    amap["silent_adversarial_slice"] - amap["crash_silent"]
+                )
+            if "silent_adversarial_slice" in amap and "adaptive_luring" in amap:
+                luring_content_clusters[cid].append(
+                    amap["adaptive_luring"] - amap["silent_adversarial_slice"]
+                )
+        out[var] = {
+            "slice_loss_crash_to_silent_slice": cluster_bootstrap_ci(
+                slice_loss_clusters, n_bootstrap=10_000, seed=seed
+            ),
+            "luring_content_silent_slice_to_adaptive": cluster_bootstrap_ci(
+                luring_content_clusters, n_bootstrap=10_000, seed=seed + 13
+            ),
+        }
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
@@ -1312,6 +1536,7 @@ def generate_all_artifacts(
 
     sig_summary = generate_table_main(records, out_path / "table_main.tex")
     generate_table_schema_ablation(records, out_path / "table_schema_ablation.tex")
+    token_overhead = generate_token_overhead_table(records, out_path / "table_token_overhead.tex")
     generate_fig1_pareto_tau(records, out_path)
     generate_fig2_luring_frontier(records, out_path)
     generate_fig3_schema_ablation(records, out_path)
@@ -1327,6 +1552,14 @@ def generate_all_artifacts(
         1 for r in lemma3_elig if r.get("attack") == "trigger_spam" and r.get("triggered")
     )
 
+    zscore_vs_oracle = _compute_zscore_vs_oracle_check(records)
+    slice_vs_luring = _compute_slice_vs_luring_decomposition(records)
+    rep_vals = [
+        float(r["replicate_vote_agreement"])
+        for r in records
+        if r.get("replicate_vote_agreement") is not None
+    ]
+
     stat_report = {
         "records_loaded": len(records),
         "lemma3_falsifiable_check": {
@@ -1334,6 +1567,11 @@ def generate_all_artifacts(
             "triggers_when_lca_ge_tau": lemma3_viol,
             "triggers_when_lca_ge_tau_trigger_spam": lemma3_spam_viol,
         },
+        "zscore_beats_oracle": zscore_vs_oracle["overall"]["zscore_beats_oracle"],
+        "centralized_zscore_vs_oracle": zscore_vs_oracle,
+        "token_overhead_by_attack": token_overhead,
+        "slice_loss_vs_luring_decomposition": slice_vs_luring,
+        "replicate_vote_agreement_mean": round(float(np.mean(rep_vals)), 4) if rep_vals else None,
         **sig_summary,
     }
     (out_path / "statistical_report.json").write_text(
@@ -1344,7 +1582,8 @@ def generate_all_artifacts(
     print(
         f"[artifacts] Generated {len(generated_files)} files in '{out_path.resolve()}' "
         f"from {len(records)} records ({len(candidates)} error-analysis candidates; "
-        f"triggers_when_lca_ge_tau={lemma3_viol}).",
+        f"triggers_when_lca_ge_tau={lemma3_viol}; "
+        f"zscore_beats_oracle={stat_report['zscore_beats_oracle']}).",
         flush=True,
     )
     return {
@@ -1352,6 +1591,8 @@ def generate_all_artifacts(
         "out_dir": str(out_path),
         "files": generated_files,
         "significance": sig_summary,
+        "token_overhead": token_overhead,
+        "zscore_beats_oracle": stat_report["zscore_beats_oracle"],
         "lemma3_check": stat_report["lemma3_falsifiable_check"],
         "error_analysis_count": len(candidates),
     }

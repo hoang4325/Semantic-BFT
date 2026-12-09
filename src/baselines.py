@@ -6,11 +6,14 @@ Baselines implemented:
    budget <= 2|H| LLM calls, no SafeArea, no Project).
 3. ``bla_weak_validity``: Asynchronous Byzantine Lattice Agreement with Weak Validity
    (set-union join over structured k-claim schemas) measuring Byzantine Pollution Rate.
-4. ``embedding_filter_krum_tm``: Free-text diagnosis + embedding-space Byzantine filtering
+4. ``coordinate_wise_atsa``: k=3 independent ATSA instances on each claim coordinate
+   (``l1/l2/l3`` or ``fault_type/service/primary_symptom``) directly contrasting the
+   ``(b+1)f`` split-threshold trade-off against ``bla_weak_validity``.
+5. ``embedding_filter_krum_tm``: Free-text diagnosis + embedding-space Byzantine filtering
    (Krum / Multi-Krum / Coordinate-wise Trimmed Mean; default encoder ``all-MiniLM-L6-v2``)
    with explicit embedding-to-tree mapping telemetry and Honest Dispersion vs Attack Shift.
-5. ``centralized_oracle``: Single-agent LLM upper bound reading full merged observations (no Byzantine).
-6. ``zscore_heuristic``: Deterministic 0-LLM quantitative z-score baseline for RCAEval RE2.
+6. ``centralized_oracle``: Single-agent LLM centralized reference reading full merged observations (0 Byzantine).
+7. ``centralized_zscore_heuristic``: Deterministic 0-LLM centralized reference heuristic on RCAEval RE2.
 """
 
 from __future__ import annotations
@@ -25,7 +28,8 @@ from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
 import numpy as np
 
-from .attacks import AttackPlan
+from .atsa import ATSAConfig, InitMessage, RefineFn
+from .attacks import AttackPlan, run_protocol_with_attack
 from .datasets import BenchmarkSample
 from .llm_client import LLMClient, resolve_vertex_id
 from .network import AsyncNetwork
@@ -101,25 +105,71 @@ def run_majority_vote(
     init_prompt_tokens: int = 0,
     init_completion_tokens: int = 0,
     init_parse_errors: int = 0,
+    schedule_seed: int | None = None,
 ) -> BaselineMetrics:
-    """Evaluate simple majority vote over ``X_H`` plus Byzantine Phase-1 votes (0 extra LLM calls)."""
+    """Evaluate simple majority vote over ``X_H`` plus Byzantine Phase-1 votes (0 extra LLM calls).
+
+    When ``schedule_seed`` is provided, each honest node collects its first ``m = n - f`` arriving
+    votes under the shared ``adversarial_async`` schedule so arrival slices match ATSA identically.
+    """
     hull = tree_convex_hull(tree, honest_inputs.values())
     decisions: dict[int, str] = {}
+    n_total = len(honest_ids) + len(byzantine_ids)
+    quorum_size = len(honest_ids)
+    active_byz = attack_plan.attack not in ("none", "crash_silent")
 
-    for nid in honest_ids:
-        votes: list[str] = [honest_inputs[h] for h in honest_ids]
-        if attack_plan.attack != "none":
+    if schedule_seed is not None and n_total > 0:
+        net = AsyncNetwork(
+            num_nodes=n_total,
+            seed=schedule_seed,
+            scheduler_mode="adversarial_async",
+            byzantine_ids=byzantine_ids,
+        )
+        received: dict[int, dict[int, str]] = {nid: {} for nid in honest_ids}
+
+        def _make_handler(rx_id: int) -> Callable[[int, Any], None]:
+            def _on_msg(sender: int, payload: Any) -> None:
+                rmap = received[rx_id]
+                if len(rmap) < quorum_size and sender not in rmap:
+                    rmap[sender] = str(payload)
+
+            return _on_msg
+
+        for nid in honest_ids:
+            net.register_handler(nid, _make_handler(nid))
+        for bid in byzantine_ids:
+            net.register_handler(bid, lambda _s, _m: None)
+
+        for nid in honest_ids:
+            net.broadcast(nid, honest_inputs[nid])
+        if active_byz:
             for bid in byzantine_ids:
                 rx_map = attack_plan.phase1_init_by_byz.get(bid)
-                if rx_map and nid in rx_map:
-                    votes.append(str(rx_map[nid].vertex))
-        decisions[nid] = str(_majority_vote_pick(tree, votes))
+                if rx_map:
+                    net.send_equivocating(bid, {rx: str(im.vertex) for rx, im in rx_map.items()})
+
+        net.run(stop_when=lambda: all(len(received[nid]) >= quorum_size for nid in honest_ids), max_events=50_000)
+        for nid in honest_ids:
+            votes = list(received[nid].values()) or [honest_inputs[nid]]
+            decisions[nid] = str(_majority_vote_pick(tree, votes))
+        sim_lat = round(net.now, 4)
+        tot_msgs = net.messages_sent
+    else:
+        for nid in honest_ids:
+            votes_sync: list[str] = [honest_inputs[h] for h in honest_ids]
+            if active_byz:
+                for bid in byzantine_ids:
+                    rx_map = attack_plan.phase1_init_by_byz.get(bid)
+                    if rx_map and nid in rx_map:
+                        votes_sync.append(str(rx_map[nid].vertex))
+            decisions[nid] = str(_majority_vote_pick(tree, votes_sync))
+        sim_lat = 1.0
+        tot_msgs = n_total * max(0, n_total - 1)
 
     decs = list(decisions.values())
     safety_viol = any(y_i not in hull for y_i in decs)
     agree_viol = any(distance(tree, yi, yj) > 1 for yi in decs for yj in decs)
     cpd, leaf_acc, deep_wrong = compute_tree_accuracy_metrics(tree, decs, ground_truth)
-    n_total = len(honest_ids) + len(byzantine_ids)
 
     return BaselineMetrics(
         variant="majority_vote",
@@ -134,8 +184,8 @@ def run_majority_vote(
         prompt_tokens=init_prompt_tokens,
         completion_tokens=init_completion_tokens,
         parse_errors=init_parse_errors,
-        total_messages=n_total * max(0, n_total - 1),
-        sim_latency=1.0,
+        total_messages=tot_msgs,
+        sim_latency=sim_lat,
     )
 
 
@@ -159,12 +209,14 @@ def run_sync_mad(
     init_prompt_tokens: int = 0,
     init_completion_tokens: int = 0,
     init_parse_errors: int = 0,
+    schedule_seed: int | None = None,
+    temperature: float | None = None,
 ) -> BaselineMetrics:
     """Synchronous 2-round Multi-Agent Debate without SafeArea or deterministic Projection.
 
     Round 0 reuses ``honest_inputs`` and ``honest_evidence`` identically (|H| calls).
-    Round 1 synchronously feeds all ``n - 1`` peer proposals (honest + Byzantine) to each honest
-    agent for 1 LLM update call (|H| calls -> exact 2|H| total budget).
+    Round 1 feeds peer proposals (ordered/sliced via shared ``schedule_seed`` when active) to each
+    honest agent for 1 LLM update call (|H| calls -> exact 2|H| total budget).
     """
     tree = sample.tree
     hull = tree_convex_hull(tree, honest_inputs.values())
@@ -173,18 +225,69 @@ def run_sync_mad(
     extra_comp = 0
     extra_parse = 0
     max_r1_latency_ms = 0.0
+    active_byz = attack_plan.attack not in ("none", "crash_silent")
+    n_total = len(honest_ids) + len(byzantine_ids)
 
-    for nid in honest_ids:
-        peer_proposals: list[tuple[int, str, str]] = []
-        for other_h in honest_ids:
-            if other_h != nid:
-                peer_proposals.append((other_h, honest_inputs[other_h], honest_evidence[other_h]))
-        if attack_plan.attack != "none":
+    # When schedule_seed is given, collect each node's m = n - f arriving Round-0 peer set
+    # under the shared adversarial_async schedule so message-arrival slices match ATSA.
+    peer_map_by_node: dict[int, list[tuple[int, str, str]]] = {}
+    if schedule_seed is not None and n_total > 0:
+        quorum_size = len(honest_ids)
+        net = AsyncNetwork(
+            num_nodes=n_total,
+            seed=schedule_seed,
+            scheduler_mode="adversarial_async",
+            byzantine_ids=byzantine_ids,
+        )
+        rx_buf: dict[int, dict[int, tuple[str, str]]] = {nid: {} for nid in honest_ids}
+
+        def _make_rx(rx_id: int) -> Callable[[int, Any], None]:
+            def _on_m(sender: int, payload: Any) -> None:
+                buf = rx_buf[rx_id]
+                if len(buf) < quorum_size and sender not in buf:
+                    buf[sender] = (str(payload[0]), str(payload[1]))
+
+            return _on_m
+
+        for nid in honest_ids:
+            net.register_handler(nid, _make_rx(nid))
+        for bid in byzantine_ids:
+            net.register_handler(bid, lambda _s, _m: None)
+
+        for nid in honest_ids:
+            net.broadcast(nid, (honest_inputs[nid], honest_evidence[nid]))
+        if active_byz:
             for bid in byzantine_ids:
                 rx_map = attack_plan.phase1_init_by_byz.get(bid)
-                if rx_map and nid in rx_map:
-                    im = rx_map[nid]
-                    peer_proposals.append((bid, str(im.vertex), str(im.evidence)))
+                if rx_map:
+                    net.send_equivocating(
+                        bid, {rx: (str(im.vertex), str(im.evidence)) for rx, im in rx_map.items()}
+                    )
+
+        net.run(stop_when=lambda: all(len(rx_buf[nid]) >= quorum_size for nid in honest_ids), max_events=50_000)
+        for nid in honest_ids:
+            peer_map_by_node[nid] = [
+                (sid, v_str, ev_str)
+                for sid, (v_str, ev_str) in rx_buf[nid].items()
+                if sid != nid
+            ]
+    else:
+        for nid in honest_ids:
+            peers: list[tuple[int, str, str]] = [
+                (other_h, honest_inputs[other_h], honest_evidence[other_h])
+                for other_h in honest_ids
+                if other_h != nid
+            ]
+            if active_byz:
+                for bid in byzantine_ids:
+                    rx_map = attack_plan.phase1_init_by_byz.get(bid)
+                    if rx_map and nid in rx_map:
+                        im = rx_map[nid]
+                        peers.append((bid, str(im.vertex), str(im.evidence)))
+            peer_map_by_node[nid] = peers
+
+    for nid in honest_ids:
+        peer_proposals = peer_map_by_node[nid]
 
         client = llm_client_by_node[nid]
         resp = client.llm_sync_mad_update(
@@ -193,6 +296,7 @@ def run_sync_mad(
             tree=tree,
             peer_proposals=peer_proposals,
             f=f,
+            temperature=temperature,
             log_context={
                 "sample_id": sample.sample_id,
                 "dataset": sample.dataset,
@@ -216,7 +320,6 @@ def run_sync_mad(
     agree_viol = any(distance(tree, yi, yj) > 1 for yi in decs for yj in decs)
     cpd, leaf_acc, deep_wrong = compute_tree_accuracy_metrics(tree, decs, sample.ground_truth)
     maj_vertex = str(_majority_vote_pick(tree, decs))
-    n_total = len(honest_ids) + len(byzantine_ids)
 
     return BaselineMetrics(
         variant="sync_mad",
@@ -532,6 +635,8 @@ def run_bla_weak_validity(
     seed: int,
     cached_honest_claims: Mapping[int, tuple[str, ...]] | None = None,
     cached_tokens: tuple[int, int, int] = (0, 0, 0),
+    schedule_seed: int | None = None,
+    temperature: float | None = None,
 ) -> tuple[BaselineMetrics, dict[int, tuple[str, ...]], tuple[int, int, int]]:
     """Run asynchronous BLA Weak Validity over k=3 claims and measure Byzantine Pollution Rate."""
     claim_slots, allowed_slot_values = get_bla_claim_schema(sample)
@@ -550,6 +655,7 @@ def run_bla_weak_validity(
                 claim_slots=claim_slots,
                 allowed_slot_values=allowed_slot_values,
                 context_schema=sample.tree_schema_text,
+                temperature=temperature,
                 log_context={
                     "sample_id": sample.sample_id,
                     "dataset": sample.dataset,
@@ -573,19 +679,23 @@ def run_bla_weak_validity(
 
     byz_claims_by_id: dict[int, frozenset[str]] = {}
     all_forged_claims: set[str] = set()
-    active_byz = attack_plan.attack != "none" and len(byzantine_ids) > 0
+    active_byz = attack_plan.attack not in ("none", "crash_silent") and len(byzantine_ids) > 0
     if active_byz:
-        for bid in byzantine_ids:
-            v_prim = attack_plan.phase2_targets_by_byz.get(bid, (sample.tree.root, sample.tree.root))[0]
-            f_claims = _forged_bla_claims_from_vertex(sample, str(v_prim), honest_union)
-            byz_claims_by_id[bid] = f_claims
-            all_forged_claims.update(f_claims)
+        if attack_plan.attack == "silent_adversarial_slice":
+            for bid in byzantine_ids:
+                byz_claims_by_id[bid] = frozenset()
+        else:
+            for bid in byzantine_ids:
+                v_prim = attack_plan.phase2_targets_by_byz.get(bid, (sample.tree.root, sample.tree.root))[0]
+                f_claims = _forged_bla_claims_from_vertex(sample, str(v_prim), honest_union)
+                byz_claims_by_id[bid] = f_claims
+                all_forged_claims.update(f_claims)
 
     forged_only = all_forged_claims - honest_union
 
     net = AsyncNetwork(
         num_nodes=n,
-        seed=seed,
+        seed=schedule_seed if schedule_seed is not None else seed,
         scheduler_mode="adversarial_async",
         byzantine_ids=byzantine_ids,
     )
@@ -657,6 +767,266 @@ def run_bla_weak_validity(
                 sum(len(s) for s in out_list) / max(1, len(out_list)), 3
             ),
             "forged_claims_count": len(forged_only),
+        },
+    )
+    return metrics, honest_claims_map, (p_tok, c_tok, parse_errs)
+
+
+# ---------------------------------------------------------------------------
+# 3b. Coordinate-wise ATSA (k=3 independent ATSA instances over claim slots)
+# ---------------------------------------------------------------------------
+
+
+def _extract_slot_value(claims: Iterable[str], slot: str) -> str:
+    """Return the cleaned value for ``slot`` from ``slot:value`` claims, or ``'ROOT'`` if absent/unknown."""
+    prefix = f"{slot}:"
+    for raw in claims:
+        s = str(raw).strip()
+        if s.startswith(prefix):
+            val = s[len(prefix) :].strip()
+            if val and val.lower() not in ("unknown", "none", "root", "no_local_anomaly"):
+                return val
+    return "ROOT"
+
+
+def run_coordinate_wise_atsa(
+    sample: BenchmarkSample,
+    local_obs_map: Mapping[int, str],
+    honest_evidence: Mapping[int, str],
+    attack_plan: AttackPlan,
+    honest_ids: Sequence[int],
+    byzantine_ids: Sequence[int],
+    llm_client_by_node: Mapping[int, LLMClient],
+    n: int,
+    f: int,
+    config_id: str,
+    seed: int,
+    cached_honest_claims: Mapping[int, tuple[str, ...]] | None = None,
+    cached_tokens: tuple[int, int, int] = (0, 0, 0),
+    schedule_seed: int | None = None,
+    temperature: float | None = None,
+    refine_fn_factory: Callable[[int, str, RootedTree], Mapping[int, RefineFn]] | None = None,
+) -> tuple[BaselineMetrics, dict[int, tuple[str, ...]], tuple[int, int, int]]:
+    """Run ``k = 3`` independent ATSA instances over claim coordinates and recombine decisions.
+
+    Directly contrasts the ``(b+1)f`` per-coordinate split threshold and ``k``-fold message cost
+    against ``bla_weak_validity`` (Weak Validity) on identical ``k = 3`` honest claim proposals.
+    """
+    claim_slots, allowed_slot_values = get_bla_claim_schema(sample)
+    honest_claims_map: dict[int, tuple[str, ...]] = {}
+    p_tok, c_tok, parse_errs = cached_tokens
+
+    if cached_honest_claims is not None and set(cached_honest_claims.keys()) == set(honest_ids):
+        honest_claims_map = {nid: tuple(cached_honest_claims[nid]) for nid in honest_ids}
+    else:
+        p_tok = 0
+        c_tok = 0
+        parse_errs = 0
+        for nid in honest_ids:
+            resp = llm_client_by_node[nid].llm_bla_claims(
+                local_obs=local_obs_map[nid],
+                claim_slots=claim_slots,
+                allowed_slot_values=allowed_slot_values,
+                context_schema=sample.tree_schema_text,
+                temperature=temperature,
+                log_context={
+                    "sample_id": sample.sample_id,
+                    "dataset": sample.dataset,
+                    "schema_name": sample.schema_name,
+                    "config_id": config_id,
+                    "attack": "shared_bla_init",
+                    "variant": "coordinate_wise_atsa",
+                    "seed": seed,
+                    "node_id": nid,
+                },
+            )
+            honest_claims_map[nid] = resp.claims
+            p_tok += resp.prompt_tokens
+            c_tok += resp.completion_tokens
+            if resp.parse_error:
+                parse_errs += 1
+
+    honest_union: set[str] = set()
+    for c_tup in honest_claims_map.values():
+        honest_union.update(c_tup)
+
+    active_byz = attack_plan.attack not in ("none", "crash_silent") and len(byzantine_ids) > 0
+    byz_claims_prim: dict[int, frozenset[str]] = {}
+    byz_claims_alt: dict[int, frozenset[str]] = {}
+    all_forged_claims: set[str] = set()
+    if active_byz and attack_plan.attack != "silent_adversarial_slice":
+        for bid in byzantine_ids:
+            v_prim, v_alt = attack_plan.phase2_targets_by_byz.get(
+                bid, (sample.tree.root, sample.tree.root)
+            )
+            fc_p = _forged_bla_claims_from_vertex(sample, str(v_prim), honest_union)
+            fc_a = _forged_bla_claims_from_vertex(sample, str(v_alt), honest_union)
+            byz_claims_prim[bid] = fc_p
+            byz_claims_alt[bid] = fc_a
+            all_forged_claims.update(fc_p)
+            all_forged_claims.update(fc_a)
+    forged_only = all_forged_claims - honest_union
+
+    eff_sched_seed = schedule_seed if schedule_seed is not None else seed
+    coord_decisions: dict[int, dict[str, str]] = {nid: {} for nid in honest_ids}
+    total_messages = 0
+    max_sim_latency = 0.0
+    total_refine_calls = 0
+    any_coord_safety_viol = False
+    any_coord_agree_viol = False
+    abstain_count = 0
+    total_coord_slots = len(honest_ids) * len(claim_slots)
+
+    for c_idx, slot in enumerate(claim_slots):
+        h_coord_inputs: dict[int, str] = {
+            nid: _extract_slot_value(honest_claims_map[nid], slot) for nid in honest_ids
+        }
+        coord_leaves: set[str] = set(allowed_slot_values.get(slot, ()))
+        coord_leaves.update(v for v in h_coord_inputs.values() if v != "ROOT")
+
+        p1_byz_coord: dict[int, dict[int, InitMessage]] = {}
+        p2_byz_coord: dict[int, tuple[str, str]] = {}
+        if active_byz:
+            for bid in byzantine_ids:
+                if attack_plan.attack == "silent_adversarial_slice":
+                    p1_byz_coord[bid] = {rx: InitMessage("ROOT", "") for rx in honest_ids}
+                    p2_byz_coord[bid] = ("ROOT", "ROOT")
+                else:
+                    v_p = _extract_slot_value(byz_claims_prim.get(bid, frozenset()), slot)
+                    v_a = _extract_slot_value(byz_claims_alt.get(bid, frozenset()), slot)
+                    if v_p != "ROOT":
+                        coord_leaves.add(v_p)
+                    if v_a != "ROOT":
+                        coord_leaves.add(v_a)
+                    orig_rx = attack_plan.phase1_init_by_byz.get(bid, {})
+                    rx_inits: dict[int, InitMessage] = {}
+                    for r_idx, rx in enumerate(honest_ids):
+                        ev_str = str(orig_rx[rx].evidence) if rx in orig_rx else ""
+                        chosen_c = v_p if (not attack_plan.phase2_equivocate or r_idx % 2 == 0) else v_a
+                        rx_inits[rx] = InitMessage(chosen_c, ev_str)
+                    p1_byz_coord[bid] = rx_inits
+                    p2_byz_coord[bid] = (v_p, v_a)
+
+        sorted_leaves = sorted(v for v in coord_leaves if v and v != "ROOT")
+        coord_tree = RootedTree(
+            ["ROOT"] + sorted_leaves,
+            [("ROOT", lf) for lf in sorted_leaves],
+            root="ROOT",
+        )
+        coord_plan = AttackPlan(
+            attack=attack_plan.attack,
+            effective_attack=attack_plan.effective_attack,
+            phase1_init_by_byz=p1_byz_coord,
+            phase2_targets_by_byz=p2_byz_coord,
+            phase2_equivocate=attack_plan.phase2_equivocate,
+            luring_mode=attack_plan.luring_mode,
+        )
+        use_p1 = refine_fn_factory is not None
+        refine_map = refine_fn_factory(c_idx, slot, coord_tree) if refine_fn_factory is not None else None
+        coord_cfg = ATSAConfig(
+            n=n,
+            f=f,
+            tau=1,
+            wait_mode="strict",
+            balanced_sampling=False,
+            scheduler_mode="adversarial_async",
+            seed=eff_sched_seed,
+            use_phase1=use_p1,
+            enable_projection=True,
+            byzantine_strategy="silent" if not active_byz else "equivocate_and_forge",
+        )
+        sim_c = run_protocol_with_attack(
+            tree=coord_tree,
+            honest_inputs=h_coord_inputs,
+            honest_evidence=honest_evidence,
+            config=coord_cfg,
+            attack_plan=coord_plan,
+            byzantine_ids=byzantine_ids,
+            refine_fn_by_node=refine_map,
+        )
+        total_messages += sim_c.network_messages_sent
+        max_sim_latency = max(max_sim_latency, sim_c.virtual_time)
+        total_refine_calls += sim_c.total_refine_calls
+        c_hull = sim_c.convex_hull_honest
+        c_decs = list(sim_c.decisions.values())
+        if any(y not in c_hull for y in c_decs):
+            any_coord_safety_viol = True
+        if (not sim_c.all_decided) or any(distance(coord_tree, a, b) > 1 for a in c_decs for b in c_decs):
+            any_coord_agree_viol = True
+        for nid in honest_ids:
+            val_dec = str(sim_c.decisions[nid])
+            coord_decisions[nid][slot] = val_dec
+            if val_dec == "ROOT":
+                abstain_count += 1
+
+    output_sets: dict[int, frozenset[str]] = {}
+    tree_decisions: dict[int, str] = {}
+    inconsistent_nodes = 0
+    for nid in honest_ids:
+        claims_out = frozenset(
+            f"{slot}:{val}"
+            for slot, val in coord_decisions[nid].items()
+            if val != "ROOT"
+        )
+        output_sets[nid] = claims_out
+        mapped_v = _map_bla_claim_set_to_vertex(sample, claims_out)
+        tree_decisions[nid] = mapped_v
+
+        # Check cross-coordinate tree-path consistency when multiple non-ROOT hierarchy slots are decided.
+        if sample.dataset == "dbpedia":
+            l1_v = coord_decisions[nid].get("l1", "ROOT")
+            l2_v = coord_decisions[nid].get("l2", "ROOT")
+            l3_v = coord_decisions[nid].get("l3", "ROOT")
+            if l1_v != "ROOT" and l2_v != "ROOT" and f"{l1_v}/{l2_v}" not in sample.tree:
+                inconsistent_nodes += 1
+            elif l1_v != "ROOT" and l2_v != "ROOT" and l3_v != "ROOT" and f"{l1_v}/{l2_v}/{l3_v}" not in sample.tree:
+                inconsistent_nodes += 1
+        else:
+            ft_v = coord_decisions[nid].get("fault_type", "ROOT")
+            svc_v = coord_decisions[nid].get("service", "ROOT")
+            if ft_v != "ROOT" and svc_v != "ROOT":
+                cand = f"{ft_v}/{svc_v}" if sample.schema_name == "T_A" else f"{svc_v}/{ft_v}"
+                if cand not in sample.tree:
+                    inconsistent_nodes += 1
+
+    polluted = any(bool(out_set & forged_only) for out_set in output_sets.values())
+    strong_val_viol = any_coord_safety_viol or any(
+        not out_set.issubset(honest_union) for out_set in output_sets.values()
+    )
+    decs = list(tree_decisions.values())
+    agree_viol = any_coord_agree_viol or any(
+        distance(sample.tree, yi, yj) > 1 for yi in decs for yj in decs
+    )
+    cpd, leaf_acc, deep_wrong = compute_tree_accuracy_metrics(
+        sample.tree, decs, sample.ground_truth
+    )
+
+    metrics = BaselineMetrics(
+        variant="coordinate_wise_atsa",
+        decisions=tree_decisions,
+        safety_viol=bool(strong_val_viol),
+        agree_viol=bool(agree_viol),
+        cpd=cpd,
+        leaf_acc=leaf_acc,
+        deep_wrong_rate=deep_wrong,
+        honest_llm_calls=len(honest_ids) + total_refine_calls,
+        honest_count=len(honest_ids),
+        prompt_tokens=p_tok,
+        completion_tokens=c_tok,
+        parse_errors=parse_errs,
+        total_messages=total_messages,
+        sim_latency=round(max_sim_latency, 4),
+        byzantine_pollution_rate=1.0 if polluted else 0.0,
+        extra={
+            "k_coordinates": len(claim_slots),
+            "coordinate_refine_calls": total_refine_calls,
+            "abstain_rate": round(abstain_count / max(1, total_coord_slots), 4),
+            "cross_coordinate_inconsistent_rate": round(
+                inconsistent_nodes / max(1, len(honest_ids)), 4
+            ),
+            "avg_output_claim_count": round(
+                sum(len(s) for s in output_sets.values()) / max(1, len(output_sets)), 3
+            ),
         },
     )
     return metrics, honest_claims_map, (p_tok, c_tok, parse_errs)
@@ -869,6 +1239,7 @@ def run_embedding_filter_krum_tm(
     init_prompt_tokens: int = 0,
     init_completion_tokens: int = 0,
     init_parse_errors: int = 0,
+    temperature: float | None = None,
 ) -> BaselineMetrics:
     """Evaluate free-text + embedding Byzantine filtering (Krum / Multi-Krum / Coordinate-wise Trimmed Mean)."""
     tree = sample.tree
@@ -889,6 +1260,7 @@ def run_embedding_filter_krum_tm(
             f_resp = llm_client_by_node[nid].llm_free_diagnosis(
                 local_obs=local_obs_map[nid],
                 dataset=sample.dataset,
+                temperature=temperature,
                 log_context={
                     "sample_id": sample.sample_id,
                     "dataset": sample.dataset,
@@ -913,7 +1285,7 @@ def run_embedding_filter_krum_tm(
             node_text_map[nid] = txt
 
     active_byz_ids: list[int] = []
-    if attack_plan.attack != "none":
+    if attack_plan.attack not in ("none", "crash_silent"):
         for bid in byzantine_ids:
             rx_map = attack_plan.phase1_init_by_byz.get(bid)
             if rx_map:
@@ -1055,8 +1427,9 @@ def run_centralized_oracle(
     config_id: str,
     seed: int,
     cached_oracle: Mapping[str, Any] | None = None,
+    temperature: float = 0.0,
 ) -> tuple[BaselineMetrics, dict[str, Any]]:
-    """Run single-agent centralized oracle with 1 LLM call and 0 Byzantine faults."""
+    """Run single-agent centralized oracle reference with 1 LLM call, temperature=0.0, and 0 Byzantine faults."""
     if cached_oracle is not None:
         vertex_id = str(cached_oracle["vertex_id"])
         p_tok = int(cached_oracle["prompt_tokens"])
@@ -1070,12 +1443,13 @@ def run_centralized_oracle(
             local_obs=merged_obs,
             tree_schema=sample.tree_schema_text,
             tree=sample.tree,
+            temperature=temperature,
             log_context={
                 "sample_id": sample.sample_id,
                 "dataset": sample.dataset,
                 "schema_name": sample.schema_name,
                 "config_id": config_id,
-                "attack": "none",
+                "attack": "crash_silent",
                 "variant": "centralized_oracle",
                 "seed": seed,
                 "node_id": 0,
@@ -1092,6 +1466,7 @@ def run_centralized_oracle(
             "schema_name": sample.schema_name,
             "seed": seed,
             "model": llm_client.config.model,
+            "temperature": float(temperature),
             "vertex_id": vertex_id,
             "evidence": resp.evidence,
             "prompt_tokens": p_tok,
@@ -1118,13 +1493,13 @@ def run_centralized_oracle(
         parse_errors=parse_err,
         total_messages=0,
         sim_latency=0.0,
-        extra={"llm_latency_ms": round(lat_ms, 2)},
+        extra={"paradigm": "centralized_reference", "llm_latency_ms": round(lat_ms, 2)},
     )
     return metrics, cache_entry
 
 
 # ---------------------------------------------------------------------------
-# 6. Non-LLM Z-Score Heuristic Baseline for RCAEval RE2
+# 6. Centralized Non-LLM Z-Score Heuristic Reference for RCAEval RE2
 # ---------------------------------------------------------------------------
 
 _METRIC_Z_LINE_RE = re.compile(r"^-\s*([A-Za-z0-9_\-\.]+):\s*z=([0-9]+(?:\.[0-9]+)?)")
@@ -1149,10 +1524,12 @@ def _infer_fault_from_metric_col(col: str, valid_faults: set[str]) -> str | None
     return None
 
 
-def run_zscore_heuristic(sample: BenchmarkSample) -> BaselineMetrics:
-    """Deterministic 0-LLM quantitative heuristic selecting max/sum z-score (service, fault) on RCAEval."""
+def run_centralized_zscore_heuristic(sample: BenchmarkSample) -> BaselineMetrics:
+    """Deterministic 0-LLM centralized reference heuristic selecting max/sum z-score (service, fault) on RCAEval."""
     if sample.dataset != "rcaeval":
-        raise ValueError(f"zscore_heuristic applies only to 'rcaeval', got {sample.dataset!r}.")
+        raise ValueError(
+            f"centralized_zscore_heuristic applies only to 'rcaeval', got {sample.dataset!r}."
+        )
 
     tree = sample.tree
     leaves = [str(v) for v in tree.vertices if v != tree.root and not tree.children[v]]
@@ -1220,7 +1597,7 @@ def run_zscore_heuristic(sample: BenchmarkSample) -> BaselineMetrics:
 
     cpd, leaf_acc, deep_wrong = compute_tree_accuracy_metrics(tree, [chosen], sample.ground_truth)
     return BaselineMetrics(
-        variant="zscore_heuristic",
+        variant="centralized_zscore_heuristic",
         decisions={0: chosen},
         safety_viol=False,
         agree_viol=False,
@@ -1234,5 +1611,12 @@ def run_zscore_heuristic(sample: BenchmarkSample) -> BaselineMetrics:
         parse_errors=0,
         total_messages=0,
         sim_latency=0.0,
-        extra={"top_score": round(max(max_z_by_pair.values()), 4) if max_z_by_pair else 0.0},
+        extra={
+            "paradigm": "centralized_reference",
+            "top_score": round(max(max_z_by_pair.values()), 4) if max_z_by_pair else 0.0,
+        },
     )
+
+
+# Backward-compatible alias for earlier callers/tests
+run_zscore_heuristic = run_centralized_zscore_heuristic

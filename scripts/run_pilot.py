@@ -68,6 +68,8 @@ def parse_configs_arg(raw: str) -> list[QuorumConfigSpec]:
 def parse_attacks_arg(raw: str) -> list[AttackName]:
     valid = {
         "none",
+        "crash_silent",
+        "silent_adversarial_slice",
         "out_of_hull",
         "valid_but_wrong_luring",
         "adaptive_luring",

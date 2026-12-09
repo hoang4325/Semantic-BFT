@@ -1061,6 +1061,98 @@ def test_mutation_replace_bracha_rb_with_plain_p2p_detected() -> None:
     assert mutated_violations > 0, "Mutation test failed to detect removal of Bracha RB equivocation defense!"
 
 
+def test_mutation_disable_projection_detected() -> None:
+    """Mutation test: disabling Project(T, x_hat, H_i) causes >0% Strong Tree-Convex Validity violations."""
+    rng = random.Random(202612)
+    clean_safety_viols = 0
+    mutated_safety_viols = 0
+    triggered_instances = 0
+
+    for idx in range(25):
+        tree = generate_random_tree(3, rng)
+        children_root = tree.children[tree.root]
+        if len(children_root) < 2:
+            continue
+        branch_a = children_root[0]
+        branch_b = children_root[1]
+        a_leaves = [v for v in tree.vertices if tree.is_ancestor(branch_a, v) and not tree.children[v]]
+        b_leaves = [v for v in tree.vertices if tree.is_ancestor(branch_b, v) and not tree.children[v]]
+        if not a_leaves:
+            a_leaves = [branch_a]
+        if not b_leaves:
+            b_leaves = [branch_b]
+
+        # Honest inputs live strictly inside branch_a (ROOT + branch_a leaf) so branch_b is OUTSIDE conv_T(X_H),
+        # while H_i = {ROOT, ..., a_leaf} has |H_i| >= 2 and min_depth(H_i) = 0 < tau = 2 -> guaranteed Phase 1 trigger.
+        n, f = 5, 1
+        honest_ids = (0, 1, 2, 3)
+        byz_ids = (4,)
+        a_target = a_leaves[0]
+        honest_inputs = {0: a_target, 1: a_target, 2: tree.root, 3: tree.root}
+        hull = tree_convex_hull(tree, honest_inputs.values())
+        outside_target = b_leaves[0]
+        assert outside_target not in hull
+
+        def _adversarial_outside_refine(
+            _t: RootedTree,
+            _H_i: set[Any],
+            _E_safe: list[Any],
+            _rng: random.Random,
+            _out: Any = outside_target,
+        ) -> Any:
+            return _out
+
+        cfg_clean = ATSAConfig(
+            n=n,
+            f=f,
+            tau=2,
+            wait_mode="strict",
+            scheduler_mode="adversarial_async",
+            seed=7000 + idx,
+            use_phase1=True,
+            enable_projection=True,
+            byzantine_strategy="silent",
+        )
+        res_clean = run_atsa(
+            tree=tree,
+            honest_inputs=honest_inputs,
+            config=cfg_clean,
+            byzantine_ids=byz_ids,
+            refine_fn=_adversarial_outside_refine,
+        )
+        if res_clean.total_refine_calls > 0:
+            triggered_instances += 1
+        if any(y not in hull for y in res_clean.decisions.values()):
+            clean_safety_viols += 1
+
+        cfg_mutated = ATSAConfig(
+            n=n,
+            f=f,
+            tau=2,
+            wait_mode="strict",
+            scheduler_mode="adversarial_async",
+            seed=7000 + idx,
+            use_phase1=True,
+            enable_projection=False,
+            byzantine_strategy="silent",
+        )
+        res_mutated = run_atsa(
+            tree=tree,
+            honest_inputs=honest_inputs,
+            config=cfg_mutated,
+            byzantine_ids=byz_ids,
+            refine_fn=_adversarial_outside_refine,
+        )
+        if any(y not in hull for y in res_mutated.decisions.values()):
+            mutated_safety_viols += 1
+
+    assert triggered_instances > 0
+    assert clean_safety_viols == 0
+    assert mutated_safety_viols > 0, (
+        "Mutation test failed to detect disabled Project(T, x_hat, H_i) (Safety violation expected)!"
+    )
+
+
 def test_10000_random_runs_invariants() -> None:
     """Run 10,000 adversarial randomized simulations and assert 100% invariant compliance."""
     configs = [(4, 1), (5, 1), (7, 1), (7, 2), (8, 2), (10, 2)]

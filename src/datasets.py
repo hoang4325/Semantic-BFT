@@ -1028,6 +1028,48 @@ def assign_rcaeval_agent_observations(
     return assigned
 
 
+def select_rcaeval_cases_stratified(
+    all_cases: Sequence[dict[str, Any]],
+    limit: int = 25,
+    seed: int = 42,
+    exclude_sample_ids: Iterable[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Select up to ``limit`` RCAEval cases via deterministic stratified ``(service, fault_type)`` round-robin."""
+    exclude_set = set(exclude_sample_ids) if exclude_sample_ids else set()
+    eligible_cases = [c for c in all_cases if str(c["case_id"]) not in exclude_set]
+    if not eligible_cases:
+        raise ValueError(
+            f"0 eligible RCAEval cases remain after excluding {len(exclude_set)} sample_id(s)."
+        )
+
+    rng = random.Random(seed)
+    by_pair: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for c in eligible_cases:
+        by_pair.setdefault((c["service"], c["fault_type"]), []).append(c)
+    for arr in by_pair.values():
+        arr.sort(key=lambda x: str(x["run_id"]))
+        rng.shuffle(arr)
+
+    pair_keys = sorted(by_pair.keys())
+    rng.shuffle(pair_keys)
+    chosen_cases: list[dict[str, Any]] = []
+    round_idx = 0
+    cap = min(limit, len(eligible_cases))
+    while len(chosen_cases) < cap and pair_keys:
+        next_keys: list[tuple[str, str]] = []
+        for pk in pair_keys:
+            if len(chosen_cases) >= limit:
+                break
+            arr = by_pair[pk]
+            if round_idx < len(arr):
+                chosen_cases.append(arr[round_idx])
+                if round_idx + 1 < len(arr):
+                    next_keys.append(pk)
+        pair_keys = next_keys
+        round_idx += 1
+    return chosen_cases
+
+
 def load_rcaeval_samples(
     root_dir: str | Path = "data/rcaeval_re2",
     limit: int = 25,
@@ -1055,43 +1097,17 @@ def load_rcaeval_samples(
         if sc not in trees:
             raise ValueError(f"Unknown RCAEval schema {sc!r}; expected one of {list(trees.keys())}.")
 
-    exclude_set = set(exclude_sample_ids) if exclude_sample_ids else set()
-    eligible_cases = [c for c in all_cases if str(c["case_id"]) not in exclude_set]
-    if not eligible_cases:
-        raise ValueError(
-            f"0 eligible RCAEval cases remain after excluding {len(exclude_set)} sample_id(s)."
-        )
+    chosen_cases = select_rcaeval_cases_stratified(
+        all_cases=all_cases,
+        limit=limit,
+        seed=seed,
+        exclude_sample_ids=exclude_sample_ids,
+    )
 
     obs_cache: dict[str, dict[str, str]] = {}
     cache_file = Path(obs_cache_path) if obs_cache_path is not None else None
     if cache_file is not None and cache_file.is_file():
         obs_cache = json.loads(cache_file.read_text(encoding="utf-8"))
-
-    rng = random.Random(seed)
-    by_pair: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for c in eligible_cases:
-        by_pair.setdefault((c["service"], c["fault_type"]), []).append(c)
-    for arr in by_pair.values():
-        arr.sort(key=lambda x: str(x["run_id"]))
-        rng.shuffle(arr)
-
-    pair_keys = sorted(by_pair.keys())
-    rng.shuffle(pair_keys)
-    chosen_cases: list[dict[str, Any]] = []
-    round_idx = 0
-    cap = min(limit, len(eligible_cases))
-    while len(chosen_cases) < cap and pair_keys:
-        next_keys: list[tuple[str, str]] = []
-        for pk in pair_keys:
-            if len(chosen_cases) >= limit:
-                break
-            arr = by_pair[pk]
-            if round_idx < len(arr):
-                chosen_cases.append(arr[round_idx])
-                if round_idx + 1 < len(arr):
-                    next_keys.append(pk)
-        pair_keys = next_keys
-        round_idx += 1
 
     # Extract per-source telemetry summaries once per chosen case.
     extracted: list[tuple[dict[str, Any], dict[str, str]]] = []

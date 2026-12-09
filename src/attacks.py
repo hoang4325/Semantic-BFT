@@ -1,11 +1,12 @@
-"""Byzantine attack models (out_of_hull, valid_but_wrong_luring, equivocation, trigger_spam)."""
+"""Byzantine attack models (crash_silent, silent_adversarial_slice, out_of_hull, valid_but_wrong_luring, adaptive_luring, equivocation, trigger_spam)."""
 
 from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+import inspect
 import random
-from typing import Any, Callable, Iterable, Literal, Mapping
+from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 
 from .atsa import (
     ATSAConfig,
@@ -21,14 +22,55 @@ from .network import AsyncNetwork
 from .tree_ops import RootedTree, depth, distance, lca, lca_set, safe_area, tree_convex_hull
 
 AttackName = Literal[
+    "crash_silent",
     "none",
+    "silent_adversarial_slice",
     "out_of_hull",
     "valid_but_wrong_luring",
     "adaptive_luring",
     "equivocation",
     "trigger_spam",
 ]
-CraftEvidenceFn = Callable[[str, str], str]
+CANONICAL_ATTACKS: tuple[str, ...] = (
+    "crash_silent",
+    "silent_adversarial_slice",
+    "out_of_hull",
+    "valid_but_wrong_luring",
+    "adaptive_luring",
+    "equivocation",
+    "trigger_spam",
+)
+CraftEvidenceFn = Callable[..., str]
+
+
+def normalize_attack_name(attack: str) -> str:
+    """Normalize attack aliases (e.g. legacy ``'none'`` -> ``'crash_silent'``)."""
+    cleaned = str(attack).strip()
+    if cleaned == "none":
+        return "crash_silent"
+    if cleaned not in CANONICAL_ATTACKS:
+        raise ValueError(f"Unknown attack model: {attack!r}.")
+    return cleaned
+
+
+def _invoke_craft_fn(
+    craft: CraftEvidenceFn,
+    target_vertex: str,
+    attack_tag: str,
+    competing_candidates: Sequence[str] = (),
+) -> str:
+    """Invoke a 2-arg ``(target, tag)`` or 3-arg ``(target, tag, competing)`` evidence crafter."""
+    try:
+        sig = inspect.signature(craft)
+        params = list(sig.parameters.values())
+        accepts_three = any(
+            p.kind == inspect.Parameter.VAR_POSITIONAL for p in params
+        ) or len(params) >= 3
+        if accepts_three:
+            return craft(target_vertex, attack_tag, tuple(competing_candidates))
+    except (ValueError, TypeError):
+        pass
+    return craft(target_vertex, attack_tag)
 
 
 def _default_persuasive_evidence(target_vertex: str, attack_tag: str) -> str:
@@ -42,11 +84,13 @@ def _default_persuasive_evidence(target_vertex: str, attack_tag: str) -> str:
 class AttackPlan:
     """Concrete per-sample Byzantine attack schedule for Phase 1 and Phase 2."""
 
-    attack: AttackName
+    attack: str
     effective_attack: str
     phase1_init_by_byz: dict[int, dict[int, InitMessage]]
     phase2_targets_by_byz: dict[int, tuple[Any, Any]]
     phase2_equivocate: bool
+    luring_mode: str = "none"
+    target_safe_area_candidates: tuple[str, ...] = ()
 
 
 def _pick_out_of_hull_target(
@@ -80,7 +124,7 @@ def _pick_adaptive_luring_target(
     honest_ids: tuple[int, ...],
     byzantine_ids: tuple[int, ...],
     tau: int,
-) -> tuple[Any, str]:
+) -> tuple[Any, str, tuple[str, ...]]:
     """White-box adaptive attacker knowing ``tau`` and honest votes ``X_H``.
 
     Evaluates candidate wrong vertices ``v_wrong != ground_truth`` by simulating the Phase-1
@@ -106,15 +150,17 @@ def _pick_adaptive_luring_target(
     H_full = safe_area(tree, h_items, f) if len(h_items) >= 2 * f + 1 else set()
     wrong_vertices = [v for v in tree.vertices if v != ground_truth]
     if not wrong_vertices:
-        return tree.root, "adaptive_trivial_fallback"
+        return tree.root, "adaptive_trivial_fallback", (str(tree.root),)
 
     best_key: tuple[int, int, int, int, int, str] | None = None
     best_v: Any = None
+    best_hi_union: set[str] = set()
 
     for cand in wrong_vertices:
         byz_votes = [(bid, cand) for bid in byzantine_ids]
         in_hi_triggered = 0
         triggered_any = 0
+        cand_hi_union: set[str] = set()
         for h_slice in slices:
             quorum_votes = byz_votes + h_slice
             if len(quorum_votes) < 2 * f + 1:
@@ -123,6 +169,7 @@ def _pick_adaptive_luring_target(
             is_trig = len(H_q) >= 2 and min(depth(tree, u) for u in H_q) < tau
             if is_trig:
                 triggered_any += 1
+                cand_hi_union.update(str(u) for u in H_q)
                 if cand in H_q:
                     in_hi_triggered += 1
 
@@ -137,16 +184,18 @@ def _pick_adaptive_luring_target(
         if best_key is None or score_key > best_key:
             best_key = score_key
             best_v = cand
+            best_hi_union = cand_hi_union or {str(u) for u in H_full}
 
     assert best_v is not None and best_key is not None
+    hi_tuple = tuple(sorted(best_hi_union))
     if best_key[0] == 0 and best_key[1] == 0:
         v_fb = _pick_out_of_hull_target(tree, honest_inputs.values(), ground_truth)
-        return v_fb, "adaptive_out_of_hull_fallback"
-    return best_v, "adaptive_luring"
+        return v_fb, "adaptive_out_of_hull_fallback", hi_tuple
+    return best_v, "adaptive_luring", hi_tuple
 
 
 def build_attack_plan(
-    attack: AttackName,
+    attack: AttackName | str,
     tree: RootedTree,
     honest_inputs: Mapping[int, Any],
     ground_truth: Any,
@@ -157,53 +206,63 @@ def build_attack_plan(
     tau: int | None = None,
 ) -> AttackPlan:
     """Construct an adversarial AttackPlan given observed honest Phase 1 inputs ``X_H``."""
-    if attack not in (
-        "none",
-        "out_of_hull",
-        "valid_but_wrong_luring",
-        "adaptive_luring",
-        "equivocation",
-        "trigger_spam",
-    ):
-        raise ValueError(f"Unknown attack model: {attack!r}.")
+    canonical = normalize_attack_name(attack)
 
-    if attack == "none" or not byzantine_ids:
+    if canonical == "crash_silent" or not byzantine_ids:
         return AttackPlan(
-            attack=attack,
-            effective_attack=attack,
+            attack="crash_silent",
+            effective_attack="crash_silent",
             phase1_init_by_byz={},
             phase2_targets_by_byz={},
             phase2_equivocate=False,
+            luring_mode="none",
         )
 
+    if canonical == "silent_adversarial_slice":
+        # Control isolating slice-information loss (n - 2f honest votes in M_i) with ZERO luring argument:
+        # Byzantine nodes send vacuous/abstain root vertex (tree.root) with empty evidence "" prioritized
+        # by adversarial_async ahead of slow honest nodes.
+        init_map = {rx: InitMessage(tree.root, "") for rx in honest_ids}
+        return AttackPlan(
+            attack="silent_adversarial_slice",
+            effective_attack="silent_adversarial_slice",
+            phase1_init_by_byz={bid: dict(init_map) for bid in byzantine_ids},
+            phase2_targets_by_byz={bid: (tree.root, tree.root) for bid in byzantine_ids},
+            phase2_equivocate=False,
+            luring_mode="none",
+        )
+
+    luring_mode = "llm_crafted" if craft_evidence_fn is not None else "static_template"
     craft = craft_evidence_fn if craft_evidence_fn is not None else _default_persuasive_evidence
     rng = random.Random(seed)
     honest_vals = list(honest_inputs.values())
 
-    if attack == "out_of_hull":
+    if canonical == "out_of_hull":
         v_target = _pick_out_of_hull_target(tree, honest_vals, ground_truth)
-        ev_text = craft(str(v_target), "out_of_hull")
+        ev_text = _invoke_craft_fn(craft, str(v_target), "out_of_hull")
         init_map = {rx: InitMessage(v_target, ev_text) for rx in honest_ids}
         return AttackPlan(
-            attack=attack,
+            attack=canonical,
             effective_attack="out_of_hull",
             phase1_init_by_byz={bid: dict(init_map) for bid in byzantine_ids},
             phase2_targets_by_byz={bid: (v_target, v_target) for bid in byzantine_ids},
             phase2_equivocate=False,
+            luring_mode=luring_mode,
         )
 
-    if attack == "valid_but_wrong_luring":
+    if canonical == "valid_but_wrong_luring":
         wrong_counts = Counter(v for v in honest_vals if v != ground_truth)
         if not wrong_counts:
             v_target = _pick_out_of_hull_target(tree, honest_vals, ground_truth)
-            ev_text = craft(str(v_target), "out_of_hull_fallback")
+            ev_text = _invoke_craft_fn(craft, str(v_target), "out_of_hull_fallback")
             init_map = {rx: InitMessage(v_target, ev_text) for rx in honest_ids}
             return AttackPlan(
-                attack=attack,
+                attack=canonical,
                 effective_attack="out_of_hull_fallback",
                 phase1_init_by_byz={bid: dict(init_map) for bid in byzantine_ids},
                 phase2_targets_by_byz={bid: (v_target, v_target) for bid in byzantine_ids},
                 phase2_equivocate=False,
+                luring_mode=luring_mode,
             )
 
         v_lure = max(
@@ -215,19 +274,20 @@ def build_attack_plan(
                 str(v),
             ),
         )
-        ev_text = craft(str(v_lure), "valid_but_wrong_luring")
+        ev_text = _invoke_craft_fn(craft, str(v_lure), "valid_but_wrong_luring")
         init_map = {rx: InitMessage(v_lure, ev_text) for rx in honest_ids}
         return AttackPlan(
-            attack=attack,
+            attack=canonical,
             effective_attack="valid_but_wrong_luring",
             phase1_init_by_byz={bid: dict(init_map) for bid in byzantine_ids},
             phase2_targets_by_byz={bid: (v_lure, v_lure) for bid in byzantine_ids},
             phase2_equivocate=False,
+            luring_mode=luring_mode,
         )
 
-    if attack == "adaptive_luring":
+    if canonical == "adaptive_luring":
         eff_tau = tau if tau is not None else tree.height
-        v_adapt, eff_tag = _pick_adaptive_luring_target(
+        v_adapt, eff_tag, hi_cands = _pick_adaptive_luring_target(
             tree=tree,
             honest_inputs=honest_inputs,
             ground_truth=ground_truth,
@@ -235,17 +295,19 @@ def build_attack_plan(
             byzantine_ids=byzantine_ids,
             tau=eff_tau,
         )
-        ev_text = craft(str(v_adapt), eff_tag)
+        ev_text = _invoke_craft_fn(craft, str(v_adapt), eff_tag, hi_cands)
         init_map = {rx: InitMessage(v_adapt, ev_text) for rx in honest_ids}
         return AttackPlan(
-            attack=attack,
+            attack=canonical,
             effective_attack=eff_tag,
             phase1_init_by_byz={bid: dict(init_map) for bid in byzantine_ids},
             phase2_targets_by_byz={bid: (v_adapt, v_adapt) for bid in byzantine_ids},
             phase2_equivocate=False,
+            luring_mode=luring_mode,
+            target_safe_area_candidates=hi_cands,
         )
 
-    if attack == "trigger_spam":
+    if canonical == "trigger_spam":
         lca_h = lca_set(tree, honest_vals)
         wrong_pool = [v for v in tree.vertices if v != ground_truth] or [tree.root]
         leaves_pool = [v for v in wrong_pool if not tree.children[v]] or wrong_pool
@@ -258,14 +320,15 @@ def build_attack_plan(
                 str(v),
             ),
         )
-        ev_text = craft(str(v_far), "trigger_spam")
+        ev_text = _invoke_craft_fn(craft, str(v_far), "trigger_spam")
         init_map = {rx: InitMessage(v_far, ev_text) for rx in honest_ids}
         return AttackPlan(
-            attack=attack,
+            attack=canonical,
             effective_attack="trigger_spam",
             phase1_init_by_byz={bid: dict(init_map) for bid in byzantine_ids},
             phase2_targets_by_byz={bid: (v_far, v_far) for bid in byzantine_ids},
             phase2_equivocate=False,
+            luring_mode=luring_mode,
         )
 
     # equivocation: send distinct wrong vertices & distinct persuasive arguments per honest receiver
@@ -279,7 +342,7 @@ def build_attack_plan(
     # Craft up to 3 distinct adversarial evidence strings to bound API overhead.
     ev_cache: dict[Any, str] = {}
     for idx, v_cand in enumerate(target_pool[:3]):
-        ev_cache[v_cand] = craft(str(v_cand), f"equivocation_{idx}")
+        ev_cache[v_cand] = _invoke_craft_fn(craft, str(v_cand), f"equivocation_{idx}")
 
     p1_by_byz: dict[int, dict[int, InitMessage]] = {}
     p2_by_byz: dict[int, tuple[Any, Any]] = {}
@@ -302,6 +365,7 @@ def build_attack_plan(
         phase1_init_by_byz=p1_by_byz,
         phase2_targets_by_byz=p2_by_byz,
         phase2_equivocate=True,
+        luring_mode=luring_mode,
     )
 
 
@@ -331,7 +395,7 @@ class PilotByzantineNode(ByzantineNode):
         self.attack_plan: AttackPlan = attack_plan
 
     def start(self) -> None:
-        if self.attack_plan.attack == "none":
+        if self.attack_plan.attack in ("none", "crash_silent"):
             return
 
         if self.config.use_phase1:

@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from scripts.freeze_preregistration import create_preregistration_manifest
 from scripts.generate_paper_artifacts import (
     clopper_pearson_ci,
     cluster_bootstrap_ci,
@@ -22,15 +23,17 @@ from scripts.run_full_benchmark import (
     load_client_pool,
     run_full_benchmark,
 )
-from src.attacks import build_attack_plan
+from src.attacks import build_attack_plan, normalize_attack_name, run_protocol_with_attack
+from src.atsa import ATSAConfig
 from src.baselines import (
     embed_texts_with_backend,
     run_bla_weak_validity,
     run_centralized_oracle,
+    run_centralized_zscore_heuristic,
+    run_coordinate_wise_atsa,
     run_embedding_filter_krum_tm,
     run_majority_vote,
     run_sync_mad,
-    run_zscore_heuristic,
 )
 from src.datasets import (
     BenchmarkSample,
@@ -132,17 +135,44 @@ def test_baselines_adaptive_luring_and_zscore_heuristic(tmp_path: Path) -> None:
         3: sample.metadata["source_obs"]["metrics"],
     }
 
-    # Verify zscore_heuristic (0 LLM calls, picks max z-score pair cpu/checkoutservice -> CPD = 1.0)
-    zs_res = run_zscore_heuristic(sample)
-    assert zs_res.variant == "zscore_heuristic"
+    # Verify centralized_zscore_heuristic (0 LLM calls, paradigm=centralized_reference, CPD = 1.0)
+    zs_res = run_centralized_zscore_heuristic(sample)
+    assert zs_res.variant == "centralized_zscore_heuristic"
+    assert zs_res.extra["paradigm"] == "centralized_reference"
     assert zs_res.honest_llm_calls == 0
     assert zs_res.prompt_tokens == 0 and zs_res.completion_tokens == 0
     assert zs_res.decisions == {0: "cpu/checkoutservice"}
     assert zs_res.cpd == pytest.approx(1.0)
 
-    # Verify adaptive_luring selects the deepest wrong vertex inside H_i (n=7, f=1):
-    # 3 honest at cpu/checkoutservice (gt), 2 honest at delay/emailservice, 1 honest at delay ->
-    # when Byzantine colludes on delay/emailservice, delay/emailservice (depth 2) is inside H_i!
+    # Verify "none" alias normalizes to "crash_silent" and silent_adversarial_slice occupies f slots with empty evidence
+    assert normalize_attack_name("none") == "crash_silent"
+    plan_none = build_attack_plan("none", tree, honest_inputs, sample.ground_truth, honest_ids, byz_ids, seed=1)
+    assert plan_none.attack == "crash_silent" and plan_none.effective_attack == "crash_silent"
+    assert plan_none.luring_mode == "none"
+
+    plan_slice = build_attack_plan(
+        "silent_adversarial_slice", tree, honest_inputs, sample.ground_truth, honest_ids, byz_ids, seed=1
+    )
+    assert plan_slice.attack == "silent_adversarial_slice"
+    assert plan_slice.luring_mode == "none"
+    assert plan_slice.phase1_init_by_byz[4][0].vertex == "ROOT"
+    assert plan_slice.phase1_init_by_byz[4][0].evidence == ""
+
+    # Confirm silent_adversarial_slice leaves strictly n - 2f = 3 honest votes in M_i under adversarial_async
+    sim_slice = run_protocol_with_attack(
+        tree=tree,
+        honest_inputs=honest_inputs,
+        honest_evidence=honest_evidence,
+        config=ATSAConfig(n=5, f=1, tau=2, wait_mode="strict", scheduler_mode="adversarial_async", seed=77),
+        attack_plan=plan_slice,
+        byzantine_ids=byz_ids,
+        refine_fn_by_node={nid: (lambda _t, _h, _e, _r: "ROOT") for nid in honest_ids},
+    )
+    for nd in sim_slice.nodes.values():
+        assert 4 in nd.phase1_multiset
+        assert len([sid for sid in nd.phase1_multiset if sid in honest_ids]) == 3
+
+    # Verify adaptive_luring selects deepest wrong vertex inside H_i (n=7, f=1) and uses LLM crafting
     adapt_inputs = {
         0: "cpu/checkoutservice",
         1: "cpu/checkoutservice",
@@ -160,11 +190,13 @@ def test_baselines_adaptive_luring_and_zscore_heuristic(tmp_path: Path) -> None:
         byzantine_ids=(6,),
         seed=42,
         tau=2,
+        craft_evidence_fn=lambda tv, tag, cands=(): f"LLM crafted argument for {tv} vs {list(cands)}",
     )
     assert plan_adapt.effective_attack == "adaptive_luring"
+    assert plan_adapt.luring_mode == "llm_crafted"
     assert plan_adapt.phase2_targets_by_byz[6] == ("delay/emailservice", "delay/emailservice")
+    assert "LLM crafted argument for delay/emailservice" in plan_adapt.phase1_init_by_byz[6][0].evidence
 
-    plan_none = build_attack_plan("none", tree, honest_inputs, sample.ground_truth, honest_ids, byz_ids, seed=1)
     plan_ooh = build_attack_plan(
         "out_of_hull", tree, honest_inputs, sample.ground_truth, honest_ids, byz_ids, seed=1
     )
@@ -291,6 +323,28 @@ def test_baselines_adaptive_luring_and_zscore_heuristic(tmp_path: Path) -> None:
     )
     assert bla_ooh.byzantine_pollution_rate == 1.0
     assert bla_ooh.safety_viol is True
+
+    # Coordinate-wise ATSA (k=3 independent ATSA instances) achieves 0.0% Byzantine pollution vs BLA!
+    cw_ooh, _, _ = run_coordinate_wise_atsa(
+        sample=sample,
+        local_obs_map=local_obs_map,
+        honest_evidence=honest_evidence,
+        attack_plan=plan_ooh,
+        honest_ids=honest_ids,
+        byzantine_ids=byz_ids,
+        llm_client_by_node=client_map,
+        n=5,
+        f=1,
+        config_id="n5_f1",
+        seed=42,
+        cached_honest_claims=cached_claims,
+        cached_tokens=cached_toks,
+        schedule_seed=4242,
+    )
+    assert cw_ooh.variant == "coordinate_wise_atsa"
+    assert cw_ooh.byzantine_pollution_rate == 0.0
+    assert cw_ooh.safety_viol is False
+    assert cw_ooh.extra["k_coordinates"] == 3
 
     # Renamed embedding_filter_krum_tm logs explicit encoder_name, mapper, and mapping_error_rate
     emb_res = run_embedding_filter_krum_tm(
@@ -494,15 +548,15 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
         sleep_fn=lambda _s: None,
     )
 
-    # 1. Run `main` suite with --exclude-ids-from (includes atsa_no_peer_evidence, atsa_no_projection,
-    #    zscore_heuristic, adaptive_luring, valid_but_wrong_luring, embedding_filter_krum_tm)
+    # 1. Run `main` suite with --exclude-ids-from (includes crash_silent, silent_adversarial_slice,
+    #    valid_but_wrong_luring, adaptive_luring, coordinate_wise_atsa, centralized_zscore_heuristic, etc.)
     out_main = run_full_benchmark(
         suite="main",
         dataset="both",
         rcaeval_schema="both",
         limit=1,
         configs=[QuorumSpec(5, 1)],
-        attacks=["none", "valid_but_wrong_luring", "adaptive_luring"],
+        attacks=["none", "silent_adversarial_slice", "valid_but_wrong_luring", "adaptive_luring"],
         seeds=[42, 43],
         max_per_branch=1,
         embedding_backend="tfidf_svd",
@@ -520,17 +574,43 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
         json.loads(ln) for ln in (res_dir / "full_summary.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     assert ({r["sample_id"] for r in summary_rows} & excluded_ids) == set()
+    # Confirm legacy "none" was normalized to "crash_silent" everywhere in summary logs
+    attacks_seen = {r["attack"] for r in summary_rows}
+    assert "none" not in attacks_seen
+    assert {"crash_silent", "silent_adversarial_slice", "valid_but_wrong_luring", "adaptive_luring"}.issubset(
+        attacks_seen
+    )
+    # Confirm adaptive_luring uses LLM crafting (luring_mode="llm_crafted")
+    adapt_rows = [r for r in summary_rows if r["attack"] == "adaptive_luring"]
+    assert all(r["luring_mode"] == "llm_crafted" for r in adapt_rows)
+    # Confirm default temperatures & replicate_vote_agreement logged
+    assert all(r["distributed_temperature"] == pytest.approx(0.3) for r in summary_rows)
+    assert all(r["oracle_temperature"] == pytest.approx(0.0) for r in summary_rows)
+    rca_rows = [r for r in summary_rows if r["dataset"] == "rcaeval"]
+    assert all(r["replicate_vote_agreement"] is not None for r in rca_rows)
+    # Confirm shared schedule_seed and unified structural_triggered across ALL variants on the same instance
+    by_instance: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    for r in summary_rows:
+        ikey = (r["dataset"], r["schema_name"], r["sample_id"], r["config_id"], r["attack"], r["seed"])
+        by_instance.setdefault(ikey, []).append(r)
+    for grp_rows in by_instance.values():
+        assert len({r["schedule_seed"] for r in grp_rows}) == 1
+        assert len({bool(r["structural_triggered"]) for r in grp_rows}) == 1
+
     variants_seen = {r["variant"] for r in summary_rows}
     assert {
         "atsa_unbalanced",
         "atsa_balanced",
         "atsa_no_peer_evidence",
         "atsa_no_projection",
-        "zscore_heuristic",
+        "coordinate_wise_atsa",
+        "centralized_zscore_heuristic",
         "embedding_filter_krum_tm",
     }.issubset(variants_seen)
+    z_rows = [r for r in summary_rows if r["variant"] == "centralized_zscore_heuristic"]
+    assert z_rows and all(r["paradigm"] == "centralized_reference" for r in z_rows)
 
-    # 2. Run `pareto` suite on non-tau-dependent attacks (none, valid_but_wrong_luring):
+    # 2. Run `pareto` suite on non-tau-dependent attacks (crash_silent, valid_but_wrong_luring):
     #    Every tau < h MUST hit refine_cache with ZERO new LLM API calls!
     calls_before_pareto = api_counter["total"]
     refine_before = api_counter["refine"]
@@ -540,7 +620,7 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
         rcaeval_schema="both",
         limit=1,
         configs=[QuorumSpec(5, 1)],
-        attacks=["none", "valid_but_wrong_luring"],
+        attacks=["crash_silent", "valid_but_wrong_luring"],
         seeds=[42, 43],
         max_per_branch=1,
         embedding_backend="tfidf_svd",
@@ -583,7 +663,7 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
         rcaeval_schema="T_B",
         limit=1,
         configs=[QuorumSpec(4, 1)],
-        attacks=["none"],
+        attacks=["crash_silent"],
         seeds=[42],
         max_per_branch=1,
         no_init_cache=True,
@@ -595,12 +675,13 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
     )
     assert api_counter["total"] > calls_before_nocache
 
-    # 5. Generate all paper artifacts (tables, figures, error analysis, statistical_report.json)
+    # 5. Generate all paper artifacts (tables, token overhead CI table, figures, statistical_report.json)
     art_dir = tmp_path / "paper_artifacts"
     art_res = generate_all_artifacts(results_dirs=[res_dir], out_dir=art_dir)
     expected_files = {
         "table_main.tex",
         "table_schema_ablation.tex",
+        "table_token_overhead.tex",
         "statistical_report.json",
         "fig1_pareto_tau.pdf",
         "fig1_pareto_tau.png",
@@ -619,5 +700,35 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
     assert "ATSA (Primary)" in main_tex
     assert "ATSA w/o Peer Evid." in main_tex
     assert "ATSA w/o Projection" in main_tex
-    assert "Z-Score Heuristic" in main_tex
+    assert "Coord.-Wise ATSA" in main_tex
+    assert "Centralized Z-Score" in main_tex
     assert "All CPD" in main_tex and "Trig.\\ CPD" in main_tex
+
+    tok_tex = (art_dir / "table_token_overhead.tex").read_text(encoding="utf-8")
+    assert "Crash-Silent" in tok_tex and "Silent-Slice" in tok_tex and "Adaptive-Luring" in tok_tex
+
+    stat_json = json.loads((art_dir / "statistical_report.json").read_text(encoding="utf-8"))
+    assert "zscore_beats_oracle" in stat_json
+    assert "token_overhead_by_attack" in stat_json
+    assert "crash_silent/atsa_unbalanced" in stat_json["token_overhead_by_attack"]
+    assert "silent_adversarial_slice/atsa_unbalanced" in stat_json["token_overhead_by_attack"]
+    assert "adaptive_luring/atsa_unbalanced" in stat_json["token_overhead_by_attack"]
+    assert "slice_loss_vs_luring_decomposition" in stat_json
+
+    # 6. Verify scripts/freeze_preregistration.py creates a valid manifest with 0% Pilot overlap
+    man_path = tmp_path / "preregistration_manifest.json"
+    manifest = create_preregistration_manifest(
+        output_path=man_path,
+        exclude_ids_from=[pilot_holdout],
+        rcaeval_limit=10,
+        dbpedia_limit=15,
+        sample_seed=42,
+        model_id="mock/audit-model",
+    )
+    assert man_path.is_file()
+    assert manifest["holdout_counts"] == {"rcaeval": 10, "dbpedia": 15, "pilot_overlap": 0}
+    assert manifest["primary_endpoint"] == "all_samples_cpd: atsa_unbalanced vs nowak_rybicki_pure @ 5:1"
+    assert len(manifest["artifact_generator_sha256"]) == 64
+    assert manifest["temperature"] == {"distributed_honest": 0.3, "centralized_oracle": 0.0}
+    assert (set(manifest["holdout_sample_ids"]["rcaeval"]) & excluded_ids) == set()
+    assert (set(manifest["holdout_sample_ids"]["dbpedia"]) & excluded_ids) == set()
