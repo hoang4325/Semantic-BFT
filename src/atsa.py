@@ -187,7 +187,17 @@ class ATSAConfig:
 
 
 class HonestATSANode:
-    """Honest node executing 2-phase Refine-then-Agree (or Phase-2-only baseline)."""
+    """Honest node executing 2-phase Refine-then-Agree (or Phase-2-only baseline).
+
+    Exact Non-Degradation Fallback (Phase 1):
+    - When triggered (``len(H_i) >= 2`` and ``min_depth(H_i) < tau``), the node invokes
+      ``refine_fn`` and deterministically projects ``x_prime = project(tree, x_hat, H_i)``
+      so ``x_prime in H_i <= conv_T(X_H)``.
+    - When not triggered, the node passes through ``x_prime = self.x_i`` unchanged into
+      Phase 2 without projecting onto the non-witnessed Phase 1 slice ``H_i``. This eliminates
+      premature singleton-projection collapse at tight slack (e.g., ``n = 3f + 2``) while
+      preserving Strong Tree-Convex Validity because ``x_i in X_H <= conv_T(X_H)``.
+    """
 
     def __init__(
         self,
@@ -339,7 +349,7 @@ class HonestATSANode:
             x_prime = project(self.tree, x_hat, H_i)
         else:
             self.triggered = False
-            x_prime = project(self.tree, self.x_i, H_i)
+            x_prime = self.x_i
 
         self.x_prime = x_prime
         self._enter_phase2(x_prime)

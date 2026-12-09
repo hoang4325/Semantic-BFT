@@ -20,6 +20,7 @@ from src.atsa import (
     run_atsa,
     run_nowak_rybicki_pure,
 )
+from src.attacks import build_attack_plan, run_protocol_with_attack
 from src.bracha_rb import (
     KIND_ECHO,
     KIND_READY,
@@ -612,7 +613,113 @@ def test_lemma3_deep_lca_zero_refine() -> None:
             assert res.all_decided
             for nd in res.nodes.values():
                 assert not nd.triggered
+                assert nd.x_prime == nd.x_i
                 assert nd.decision in res.convex_hull_honest
+
+
+def test_phase1_nontrigger_passthrough_matches_nr() -> None:
+    """Exact Non-Degradation Fallback: at n=8, f=2 with 3 honest at leaf, 3 at ROOT, 2 Byz at ROOT,
+    non-triggered Phase 1 passes x_i through without premature singleton-projection collapse to ROOT.
+    """
+    tree = RootedTree(
+        [
+            "ROOT",
+            "delay",
+            "cpu",
+            "delay/emailservice",
+            "delay/checkoutservice",
+            "cpu/checkoutservice",
+        ],
+        [
+            ("ROOT", "delay"),
+            ("ROOT", "cpu"),
+            ("delay", "delay/emailservice"),
+            ("delay", "delay/checkoutservice"),
+            ("cpu", "cpu/checkoutservice"),
+        ],
+        root="ROOT",
+    )
+    gt = "delay/emailservice"
+    honest_ids = (0, 1, 2, 3, 4, 5)
+    byz_ids = (6, 7)
+    honest_inputs = {
+        0: "delay/emailservice",
+        1: "ROOT",
+        2: "delay/emailservice",
+        3: "delay/emailservice",
+        4: "ROOT",
+        5: "ROOT",
+    }
+    honest_evidence = {nid: f"ev_{nid}" for nid in honest_ids}
+
+    plan = build_attack_plan(
+        attack="valid_but_wrong_luring",
+        tree=tree,
+        honest_inputs=honest_inputs,
+        ground_truth=gt,
+        honest_ids=honest_ids,
+        byzantine_ids=byz_ids,
+        seed=42,
+    )
+    # Both Byzantine nodes collude on ROOT (the wrong honest vote with max count = 3).
+    assert all(plan.phase2_targets_by_byz[bid] == ("ROOT", "ROOT") for bid in byz_ids)
+
+    cfg_atsa = ATSAConfig(
+        n=8,
+        f=2,
+        tau=2,
+        wait_mode="strict",
+        balanced_sampling=False,
+        scheduler_mode="adversarial_async",
+        seed=42,
+        use_phase1=True,
+        byzantine_strategy="equivocate_and_forge",
+    )
+    cfg_nr = ATSAConfig(
+        n=8,
+        f=2,
+        tau=2,
+        wait_mode="strict",
+        balanced_sampling=False,
+        scheduler_mode="adversarial_async",
+        seed=42,
+        use_phase1=False,
+        byzantine_strategy="equivocate_and_forge",
+    )
+
+    res_atsa = run_protocol_with_attack(
+        tree=tree,
+        honest_inputs=honest_inputs,
+        honest_evidence=honest_evidence,
+        config=cfg_atsa,
+        attack_plan=plan,
+        byzantine_ids=byz_ids,
+    )
+    res_nr = run_protocol_with_attack(
+        tree=tree,
+        honest_inputs=honest_inputs,
+        honest_evidence=honest_evidence,
+        config=cfg_nr,
+        attack_plan=plan,
+        byzantine_ids=byz_ids,
+    )
+
+    assert res_atsa.all_decided and res_nr.all_decided
+    assert res_atsa.total_refine_calls == 0
+    for nd in res_atsa.nodes.values():
+        assert nd.safe_area_phase1 == {"ROOT"}
+        assert not nd.triggered
+        assert nd.x_prime == nd.x_i
+        assert nd.x_prime in res_atsa.convex_hull_honest
+        assert nd.decision in res_atsa.convex_hull_honest
+
+    gt_d = depth(tree, gt)
+    cpd_atsa = sum(depth(tree, lca(tree, y, gt)) / gt_d for y in res_atsa.decisions.values()) / len(honest_ids)
+    cpd_nr = sum(depth(tree, lca(tree, y, gt)) / gt_d for y in res_nr.decisions.values()) / len(honest_ids)
+    assert res_atsa.decisions == res_nr.decisions
+    assert set(res_atsa.decisions.values()) == {"delay"}
+    assert cpd_nr == pytest.approx(0.5)
+    assert cpd_atsa == pytest.approx(0.5)
 
 
 def test_10000_random_runs_invariants() -> None:
@@ -704,10 +811,15 @@ def test_10000_random_runs_invariants() -> None:
             if any(distance(tree, yi, yj) > 1 for yi in decs for yj in decs):
                 agreement_violations += 1
 
-            # Check non-empty E_safe whenever triggered
+            # Check non-empty E_safe whenever triggered + Exact Non-Degradation Fallback invariants
             for nd in res.nodes.values():
-                if nd.triggered and (nd.e_safe is None or len(nd.e_safe) == 0):
-                    empty_esafe_on_trigger += 1
+                assert nd.x_prime in hull
+                if nd.triggered:
+                    assert nd.safe_area_phase1 is not None and nd.x_prime in nd.safe_area_phase1
+                    if nd.e_safe is None or len(nd.e_safe) == 0:
+                        empty_esafe_on_trigger += 1
+                else:
+                    assert nd.x_prime == nd.x_i
 
             # 4. Lemma 1: (4,1) and (7,2) with wait_mode="strict" -> |H_i| == 1, 0% trigger
             if (n, f) in ((4, 1), (7, 2)):

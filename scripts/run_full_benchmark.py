@@ -1,0 +1,1690 @@
+"""Full publication benchmark runner supporting suites, multi-model configs, and 2-level caching.
+
+Suites:
+- ``main``: ATSA (unbalanced, balanced) vs all 6 baselines (NR-pure, Majority Vote,
+  Sync-MAD, BLA Weak Validity, H-CSC Embedding, Centralized Oracle).
+- ``pareto``: Sweeps ``tau = h, h-1, ..., 1`` reusing 100% of ``init_cache`` and ``refine_cache``
+  so ``tau < h`` incurs 0 new LLM calls when ``tau = h`` is already cached.
+- ``attacks``: All 5 scenarios (none, out_of_hull, valid_but_wrong_luring, equivocation, trigger_spam).
+- ``slack``: Tight boundary n=3f+1 (4:1, 7:2 in strict & optimistic) vs slack n>=3f+2 (5:1, 7:1, 8:2, 10:2).
+- ``luring_frontier``: Sweeps honest observation degradation noise & f in {1, 2} across
+  nowak_rybicki_pure, atsa_unbalanced, and atsa_balanced (max_per_branch=1, 2).
+- ``all``: Runs all five suites sequentially into the shared results directory.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import sys
+import threading
+import time
+from typing import Any, Mapping, Sequence
+import zlib
+
+import yaml
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from src.atsa import ATSAConfig, SafeEvidence, WaitMode
+from src.attacks import AttackName, build_attack_plan, run_protocol_with_attack
+from src.baselines import (
+    BaselineMetrics,
+    compute_tree_accuracy_metrics,
+    run_bla_weak_validity,
+    run_centralized_oracle,
+    run_hcsc_embedding,
+    run_majority_vote,
+    run_sync_mad,
+)
+from src.datasets import (
+    BenchmarkSample,
+    assign_rcaeval_agent_observations,
+    build_partial_observations,
+    load_dbpedia_samples,
+    load_rcaeval_samples,
+    split_into_units,
+)
+from src.llm_client import LLMClient, LLMConfig
+from src.tree_ops import RootedTree, depth, distance, lca_set
+
+SUITE_CHOICES = ("main", "pareto", "attacks", "slack", "luring_frontier", "all")
+ALL_ATTACKS: tuple[AttackName, ...] = (
+    "none",
+    "out_of_hull",
+    "valid_but_wrong_luring",
+    "equivocation",
+    "trigger_spam",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class QuorumSpec:
+    """Parsed ``n:f`` quorum specification."""
+
+    n: int
+    f: int
+
+    @property
+    def config_id(self) -> str:
+        return f"n{self.n}_f{self.f}"
+
+
+def parse_configs(raw: str) -> list[QuorumSpec]:
+    specs: list[QuorumSpec] = []
+    for tok in raw.split(","):
+        s = tok.strip()
+        if not s:
+            continue
+        if ":" not in s:
+            raise ValueError(f"Invalid config {s!r}; expected n:f (e.g., 5:1).")
+        n_s, f_s = s.split(":", 1)
+        n, f = int(n_s.strip()), int(f_s.strip())
+        if f < 0 or n < 3 * f + 1:
+            raise ValueError(f"Config n={n}, f={f} violates n >= 3f + 1.")
+        specs.append(QuorumSpec(n=n, f=f))
+    if not specs:
+        raise ValueError("At least one valid n:f config is required.")
+    return specs
+
+
+def parse_attacks(raw: str) -> list[AttackName]:
+    valid = set(ALL_ATTACKS)
+    out: list[AttackName] = []
+    for tok in raw.split(","):
+        s = tok.strip()
+        if not s:
+            continue
+        if s not in valid:
+            raise ValueError(f"Unknown attack {s!r}; valid choices: {sorted(valid)}.")
+        out.append(s)  # type: ignore[arg-type]
+    if not out:
+        raise ValueError("At least one valid attack must be specified.")
+    return out
+
+
+def parse_seeds(raw: str) -> list[int]:
+    seeds = [int(tok.strip()) for tok in raw.split(",") if tok.strip()]
+    if not seeds:
+        raise ValueError("At least one seed is required.")
+    return seeds
+
+
+def _load_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            s = line.strip()
+            if s:
+                out.append(json.loads(s))
+    return out
+
+
+def _append_jsonl(path: Path, record: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def compute_evidence_hash(ordered_evidence: Sequence[SafeEvidence]) -> str:
+    """Stable SHA-256 hash of deterministically ordered E_safe evidence items."""
+    payload = [
+        [str(ev.projected_vertex), str(ev.sender_id), str(ev.vertex), str(ev.evidence)]
+        for ev in ordered_evidence
+    ]
+    blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()[:24]
+
+
+def order_safe_evidence(E_safe: Sequence[SafeEvidence]) -> list[SafeEvidence]:
+    """Deterministically sort SafeEvidence by projected_vertex then sender_id."""
+    return sorted(
+        E_safe,
+        key=lambda ev: (
+            str(ev.projected_vertex),
+            (0, ev.sender_id) if isinstance(ev.sender_id, int) else (1, str(ev.sender_id)),
+            str(ev.vertex),
+            str(ev.evidence),
+        ),
+    )
+
+
+def _make_refine_cache_key(
+    dataset: str,
+    schema_name: str,
+    sample_id: str,
+    n: int,
+    f: int,
+    attack: str,
+    variant: str,
+    max_per_branch: int | None,
+    seed: int,
+    model_tag: str,
+    node_id: int,
+    sorted_H_i: tuple[str, ...],
+    evidence_hash: str,
+) -> tuple[Any, ...]:
+    return (
+        dataset,
+        schema_name,
+        sample_id,
+        n,
+        f,
+        attack,
+        variant,
+        max_per_branch,
+        seed,
+        model_tag,
+        node_id,
+        sorted_H_i,
+        evidence_hash,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Heterogeneous multi-model loader
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class ClientPool:
+    """Maps node IDs to LLMClient instances (homogeneous or heterogeneous YAML)."""
+
+    default_client: LLMClient
+    node_clients: dict[int, LLMClient]
+    model_tag: str
+
+    def for_node(self, node_id: int) -> LLMClient:
+        return self.node_clients.get(node_id, self.default_client)
+
+    def map_for_nodes(self, node_ids: Sequence[int]) -> dict[int, LLMClient]:
+        return {nid: self.for_node(nid) for nid in node_ids}
+
+
+def _llm_config_from_dict(spec: Mapping[str, Any], base_cfg: LLMConfig) -> LLMConfig:
+    api_key = str(spec.get("api_key") or "").strip()
+    if not api_key and spec.get("api_key_env"):
+        api_key = os.getenv(str(spec["api_key_env"]), "").strip()
+    if not api_key:
+        api_key = base_cfg.api_key
+
+    raw_eff = spec.get("reasoning_effort", base_cfg.reasoning_effort)
+    effort = str(raw_eff).strip() if raw_eff is not None and str(raw_eff).strip() else None
+    return LLMConfig(
+        base_url=str(spec.get("base_url") or base_cfg.base_url),
+        api_key=api_key,
+        model=str(spec.get("model") or base_cfg.model),
+        timeout_sec=float(spec.get("timeout_sec", base_cfg.timeout_sec)),
+        max_retries=int(spec.get("max_retries", base_cfg.max_retries)),
+        request_delay_sec=float(spec.get("request_delay_sec", base_cfg.request_delay_sec)),
+        max_tokens=int(spec.get("max_tokens", base_cfg.max_tokens)),
+        temperature=float(spec.get("temperature", base_cfg.temperature)),
+        reasoning_effort=effort,
+    )
+
+
+def load_client_pool(
+    log_path: Path,
+    seed: int,
+    env_file: str | Path | None = None,
+    heterogeneous_config: str | Path | None = None,
+    injected_client: LLMClient | None = None,
+) -> ClientPool:
+    """Create a homogeneous or YAML-configured heterogeneous ClientPool."""
+    if injected_client is not None:
+        return ClientPool(
+            default_client=injected_client,
+            node_clients={},
+            model_tag=injected_client.config.model,
+        )
+
+    base_cfg = LLMConfig.from_env(env_file=env_file)
+    if heterogeneous_config is None:
+        client = LLMClient(config=base_cfg, log_path=log_path, seed=seed)
+        return ClientPool(
+            default_client=client,
+            node_clients={},
+            model_tag=base_cfg.model,
+        )
+
+    yaml_path = Path(heterogeneous_config)
+    if not yaml_path.is_file():
+        raise FileNotFoundError(f"Heterogeneous config YAML not found at '{yaml_path.resolve()}'.")
+
+    raw_doc = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw_doc, Mapping):
+        raise ValueError(f"Invalid heterogeneous YAML format in '{yaml_path}'.")
+
+    def_spec = raw_doc.get("default") or {}
+    default_cfg = _llm_config_from_dict(def_spec, base_cfg)
+
+    client_by_cfg: dict[LLMConfig, LLMClient] = {}
+
+    def _get_or_create(cfg: LLMConfig) -> LLMClient:
+        existing = client_by_cfg.get(cfg)
+        if existing is None:
+            existing = LLMClient(config=cfg, log_path=log_path, seed=seed)
+            client_by_cfg[cfg] = existing
+        return existing
+
+    default_client = _get_or_create(default_cfg)
+    node_clients: dict[int, LLMClient] = {}
+    nodes_section = raw_doc.get("nodes") or {}
+    models_used: set[str] = {default_cfg.model}
+    for raw_nid, node_spec in nodes_section.items():
+        nid = int(raw_nid)
+        ncfg = _llm_config_from_dict(node_spec or {}, default_cfg)
+        node_clients[nid] = _get_or_create(ncfg)
+        models_used.add(ncfg.model)
+
+    profile_name = str(raw_doc.get("profile_name") or "").strip()
+    if profile_name:
+        model_tag = profile_name
+    else:
+        model_tag = "hetero:" + "+".join(sorted(models_used))
+
+    return ClientPool(
+        default_client=default_client,
+        node_clients=node_clients,
+        model_tag=model_tag,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Local observations (with optional real-data degradation for luring_frontier)
+# ---------------------------------------------------------------------------
+
+
+def build_local_observations(
+    sample: BenchmarkSample,
+    honest_ids: Sequence[int],
+    seed: int,
+    noise_level: float = 0.0,
+) -> dict[int, str]:
+    """Build local observations per honest node; ``noise_level > 0`` weakens a fraction of real shards."""
+    if sample.dataset == "dbpedia":
+        masked = str(sample.metadata["masked_text"])
+        obs_map = build_partial_observations(masked, honest_ids, seed=seed)
+    elif sample.dataset == "rcaeval":
+        src_obs = sample.metadata["source_obs"]
+        assigned = assign_rcaeval_agent_observations(src_obs, honest_ids)
+        obs_map = {nid: obs_text for nid, (_src_name, obs_text) in assigned.items()}
+    else:
+        raise ValueError(f"Unsupported dataset {sample.dataset!r}.")
+
+    if noise_level <= 0.0:
+        return obs_map
+
+    # Degrade floor(noise_level * |H|) honest nodes' real observations by truncating informative lines/units.
+    rng = random.Random(seed * 97 + int(round(noise_level * 1000)))
+    k_noisy = min(len(honest_ids), max(1, int(round(noise_level * len(honest_ids)))))
+    noisy_nodes = set(rng.sample(list(honest_ids), k_noisy))
+    degraded: dict[int, str] = {}
+    for nid, txt in obs_map.items():
+        if nid not in noisy_nodes:
+            degraded[nid] = txt
+            continue
+        if sample.dataset == "dbpedia":
+            units = split_into_units(txt)
+            if len(units) >= 2:
+                # Keep only the shortest/weakest sentence from this real shard.
+                degraded[nid] = min(units, key=len)
+            else:
+                words = txt.split()
+                degraded[nid] = " ".join(words[: max(6, len(words) // 3)])
+        else:
+            # RCAEval: strip the highest-zscore anomaly lines to simulate degraded local telemetry.
+            lines = [ln for ln in txt.splitlines() if ln.strip()]
+            header = lines[:2]
+            body = lines[2:]
+            kept_body = body[max(1, len(body) // 2) :] if len(body) >= 2 else []
+            if not kept_body:
+                kept_body = ["No clear anomaly observed in degraded local telemetry window."]
+            degraded[nid] = "\n".join(header + kept_body)
+    return degraded
+
+
+# ---------------------------------------------------------------------------
+# Thread-safe multi-layer cache manager
+# ---------------------------------------------------------------------------
+
+
+class BenchmarkCacheStore:
+    """Persistent thread-safe JSONL cache store (init, refine, attack, oracle, bla)."""
+
+    def __init__(self, results_dir: Path) -> None:
+        self.results_dir = results_dir
+        self.results_dir.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.Lock()
+
+        self.init_path = results_dir / "init_cache.jsonl"
+        self.refine_path = results_dir / "refine_cache.jsonl"
+        self.attack_path = results_dir / "attack_cache.jsonl"
+        self.oracle_path = results_dir / "oracle_cache.jsonl"
+        self.bla_path = results_dir / "bla_cache.jsonl"
+
+        self.init_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self.refine_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self.attack_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self.oracle_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self.bla_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+        self._load_all()
+
+    def _load_all(self) -> None:
+        for r in _load_jsonl(self.init_path):
+            k = (
+                str(r["dataset"]),
+                str(r["schema_name"]),
+                str(r["sample_id"]),
+                int(r["n"]),
+                int(r["f"]),
+                int(r["seed"]),
+                str(r["model_tag"]),
+                round(float(r.get("noise_level", 0.0)), 4),
+            )
+            self.init_cache[k] = r
+
+        for r in _load_jsonl(self.refine_path):
+            k = _make_refine_cache_key(
+                dataset=str(r["dataset"]),
+                schema_name=str(r["schema_name"]),
+                sample_id=str(r["sample_id"]),
+                n=int(r["n"]),
+                f=int(r["f"]),
+                attack=str(r["attack"]),
+                variant=str(r["variant"]),
+                max_per_branch=r.get("max_per_branch"),
+                seed=int(r["seed"]),
+                model_tag=str(r["model_tag"]),
+                node_id=int(r["node_id"]),
+                sorted_H_i=tuple(str(u) for u in r["sorted_H_i"]),
+                evidence_hash=str(r["evidence_hash"]),
+            )
+            self.refine_cache[k] = r
+
+        for r in _load_jsonl(self.attack_path):
+            k = (
+                str(r["dataset"]),
+                str(r["schema_name"]),
+                str(r["sample_id"]),
+                int(r["n"]),
+                int(r["f"]),
+                str(r["attack"]),
+                int(r["seed"]),
+                str(r["model_tag"]),
+                round(float(r.get("noise_level", 0.0)), 4),
+            )
+            self.attack_cache[k] = r
+
+        for r in _load_jsonl(self.oracle_path):
+            k = (
+                str(r["dataset"]),
+                str(r["schema_name"]),
+                str(r["sample_id"]),
+                int(r["seed"]),
+                str(r["model"]),
+            )
+            self.oracle_cache[k] = r
+
+        for r in _load_jsonl(self.bla_path):
+            k = (
+                str(r["dataset"]),
+                str(r["schema_name"]),
+                str(r["sample_id"]),
+                int(r["n"]),
+                int(r["f"]),
+                int(r["seed"]),
+                str(r["model_tag"]),
+                round(float(r.get("noise_level", 0.0)), 4),
+            )
+            self.bla_cache[k] = r
+
+    def get_init(self, key: tuple[Any, ...]) -> dict[str, Any] | None:
+        with self.lock:
+            return self.init_cache.get(key)
+
+    def put_init(self, key: tuple[Any, ...], rec: dict[str, Any]) -> None:
+        with self.lock:
+            if key not in self.init_cache:
+                self.init_cache[key] = rec
+                _append_jsonl(self.init_path, rec)
+
+    def get_refine(self, key: tuple[Any, ...]) -> dict[str, Any] | None:
+        with self.lock:
+            return self.refine_cache.get(key)
+
+    def put_refine(self, key: tuple[Any, ...], rec: dict[str, Any]) -> None:
+        with self.lock:
+            if key not in self.refine_cache:
+                self.refine_cache[key] = rec
+                _append_jsonl(self.refine_path, rec)
+
+    def get_attack(self, key: tuple[Any, ...]) -> dict[str, Any] | None:
+        with self.lock:
+            return self.attack_cache.get(key)
+
+    def put_attack(self, key: tuple[Any, ...], rec: dict[str, Any]) -> None:
+        with self.lock:
+            if key not in self.attack_cache:
+                self.attack_cache[key] = rec
+                _append_jsonl(self.attack_path, rec)
+
+    def get_oracle(self, key: tuple[Any, ...]) -> dict[str, Any] | None:
+        with self.lock:
+            return self.oracle_cache.get(key)
+
+    def put_oracle(self, key: tuple[Any, ...], rec: dict[str, Any]) -> None:
+        with self.lock:
+            if key not in self.oracle_cache:
+                self.oracle_cache[key] = rec
+                _append_jsonl(self.oracle_path, rec)
+
+    def get_bla(self, key: tuple[Any, ...]) -> dict[str, Any] | None:
+        with self.lock:
+            return self.bla_cache.get(key)
+
+    def put_bla(self, key: tuple[Any, ...], rec: dict[str, Any]) -> None:
+        with self.lock:
+            if key not in self.bla_cache:
+                self.bla_cache[key] = rec
+                _append_jsonl(self.bla_path, rec)
+
+
+# ---------------------------------------------------------------------------
+# Suite task definition & execution engine
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class SuiteTask:
+    """One logical evaluation block (sample x config x attack x wait_mode x tau x noise)."""
+
+    suite: str
+    sample: BenchmarkSample
+    qcfg: QuorumSpec
+    seed: int
+    attack: AttackName
+    wait_mode: WaitMode
+    tau: int
+    noise_level: float
+    variants: tuple[tuple[str, int | None], ...]  # (variant_name, max_per_branch)
+
+
+def _summary_key(rec: Mapping[str, Any]) -> tuple[Any, ...]:
+    return (
+        str(rec["suite"]),
+        str(rec["dataset"]),
+        str(rec["schema_name"]),
+        str(rec["sample_id"]),
+        str(rec["config_id"]),
+        str(rec["wait_mode"]),
+        int(rec["tau"]),
+        str(rec["attack"]),
+        str(rec["variant"]),
+        rec.get("max_per_branch"),
+        int(rec["seed"]),
+        str(rec["model_tag"]),
+        round(float(rec.get("noise_level", 0.0)), 4),
+    )
+
+
+def _load_samples_for_suite(
+    dataset: str,
+    rcaeval_schema: str,
+    dbpedia_limit: int,
+    rcaeval_limit: int,
+    seed: int,
+    dbpedia_path: str | Path,
+    rcaeval_dir: str | Path,
+    obs_cache_path: Path,
+) -> list[BenchmarkSample]:
+    samples: list[BenchmarkSample] = []
+    if dataset in ("dbpedia", "both"):
+        _, db_s = load_dbpedia_samples(csv_path=dbpedia_path, limit=dbpedia_limit, seed=seed)
+        samples.extend(db_s)
+    if dataset in ("rcaeval", "both"):
+        schemas = ("T_A", "T_B") if rcaeval_schema == "both" else (rcaeval_schema,)
+        loaded = load_rcaeval_samples(
+            root_dir=rcaeval_dir,
+            limit=rcaeval_limit,
+            seed=seed,
+            schemas=schemas,
+            obs_cache_path=obs_cache_path,
+        )
+        for sc in schemas:
+            samples.extend(loaded[sc][1])
+    return samples
+
+
+def _build_tasks_for_suite(
+    suite: str,
+    dataset: str,
+    rcaeval_schema: str,
+    limit_override: int | None,
+    configs_override: list[QuorumSpec] | None,
+    attacks_override: list[AttackName] | None,
+    seeds: list[int],
+    max_per_branch: int,
+    dbpedia_path: str | Path,
+    rcaeval_dir: str | Path,
+    obs_cache_path: Path,
+) -> list[SuiteTask]:
+    tasks: list[SuiteTask] = []
+
+    if suite == "main":
+        db_lim = limit_override if limit_override is not None else 200
+        rca_lim = limit_override if limit_override is not None else 50
+        cfgs = configs_override or [QuorumSpec(5, 1), QuorumSpec(7, 1)]
+        atks: list[AttackName] = attacks_override or [
+            "none",
+            "out_of_hull",
+            "valid_but_wrong_luring",
+        ]
+        variants: tuple[tuple[str, int | None], ...] = (
+            ("nowak_rybicki_pure", None),
+            ("atsa_unbalanced", None),
+            ("atsa_balanced", max_per_branch),
+            ("majority_vote", None),
+            ("sync_mad", None),
+            ("bla_weak_validity", None),
+            ("hcsc_embedding", None),
+            ("centralized_oracle", None),
+        )
+        samples = _load_samples_for_suite(
+            dataset, rcaeval_schema, db_lim, rca_lim, seeds[0], dbpedia_path, rcaeval_dir, obs_cache_path
+        )
+        for sample in samples:
+            for sd in seeds:
+                for qcfg in cfgs:
+                    for atk in atks:
+                        tasks.append(
+                            SuiteTask(
+                                suite="main",
+                                sample=sample,
+                                qcfg=qcfg,
+                                seed=sd,
+                                attack=atk,
+                                wait_mode="strict",
+                                tau=sample.tree.height,
+                                noise_level=0.0,
+                                variants=variants,
+                            )
+                        )
+        return tasks
+
+    if suite == "pareto":
+        db_lim = limit_override if limit_override is not None else 50
+        rca_lim = limit_override if limit_override is not None else 25
+        cfgs = configs_override or [QuorumSpec(5, 1), QuorumSpec(7, 1)]
+        atks = attacks_override or ["none", "valid_but_wrong_luring"]
+        variants = (
+            ("nowak_rybicki_pure", None),
+            ("atsa_unbalanced", None),
+            ("atsa_balanced", max_per_branch),
+            ("centralized_oracle", None),
+        )
+        samples = _load_samples_for_suite(
+            dataset, rcaeval_schema, db_lim, rca_lim, seeds[0], dbpedia_path, rcaeval_dir, obs_cache_path
+        )
+        for sample in samples:
+            h = sample.tree.height
+            # Run tau = h FIRST, then h-1 .. 1 so every tau < h hits refine_cache with 0 new LLM calls!
+            tau_schedule = list(range(h, 0, -1))
+            for sd in seeds:
+                for qcfg in cfgs:
+                    for atk in atks:
+                        for tau_val in tau_schedule:
+                            tasks.append(
+                                SuiteTask(
+                                    suite="pareto",
+                                    sample=sample,
+                                    qcfg=qcfg,
+                                    seed=sd,
+                                    attack=atk,
+                                    wait_mode="strict",
+                                    tau=tau_val,
+                                    noise_level=0.0,
+                                    variants=variants,
+                                )
+                            )
+        return tasks
+
+    if suite == "attacks":
+        db_lim = limit_override if limit_override is not None else 50
+        rca_lim = limit_override if limit_override is not None else 25
+        cfgs = configs_override or [QuorumSpec(5, 1), QuorumSpec(8, 2)]
+        atks = attacks_override or list(ALL_ATTACKS)
+        variants = (
+            ("nowak_rybicki_pure", None),
+            ("atsa_unbalanced", None),
+            ("atsa_balanced", max_per_branch),
+            ("majority_vote", None),
+            ("sync_mad", None),
+            ("bla_weak_validity", None),
+            ("hcsc_embedding", None),
+        )
+        samples = _load_samples_for_suite(
+            dataset, rcaeval_schema, db_lim, rca_lim, seeds[0], dbpedia_path, rcaeval_dir, obs_cache_path
+        )
+        for sample in samples:
+            for sd in seeds:
+                for qcfg in cfgs:
+                    for atk in atks:
+                        tasks.append(
+                            SuiteTask(
+                                suite="attacks",
+                                sample=sample,
+                                qcfg=qcfg,
+                                seed=sd,
+                                attack=atk,
+                                wait_mode="strict",
+                                tau=sample.tree.height,
+                                noise_level=0.0,
+                                variants=variants,
+                            )
+                        )
+        return tasks
+
+    if suite == "slack":
+        db_lim = limit_override if limit_override is not None else 50
+        rca_lim = limit_override if limit_override is not None else 25
+        cfgs = configs_override or [
+            QuorumSpec(4, 1),
+            QuorumSpec(7, 2),
+            QuorumSpec(5, 1),
+            QuorumSpec(7, 1),
+            QuorumSpec(8, 2),
+            QuorumSpec(10, 2),
+        ]
+        atks = attacks_override or ["none", "valid_but_wrong_luring"]
+        variants = (
+            ("nowak_rybicki_pure", None),
+            ("atsa_unbalanced", None),
+            ("atsa_balanced", max_per_branch),
+        )
+        samples = _load_samples_for_suite(
+            dataset, rcaeval_schema, db_lim, rca_lim, seeds[0], dbpedia_path, rcaeval_dir, obs_cache_path
+        )
+        for sample in samples:
+            for sd in seeds:
+                for qcfg in cfgs:
+                    # Tight boundary n == 3f + 1 runs BOTH strict and optimistic wait_mode.
+                    wmodes: tuple[WaitMode, ...] = (
+                        ("strict", "optimistic")
+                        if qcfg.n == 3 * qcfg.f + 1
+                        else ("strict",)
+                    )
+                    for wm in wmodes:
+                        for atk in atks:
+                            tasks.append(
+                                SuiteTask(
+                                    suite="slack",
+                                    sample=sample,
+                                    qcfg=qcfg,
+                                    seed=sd,
+                                    attack=atk,
+                                    wait_mode=wm,
+                                    tau=sample.tree.height,
+                                    noise_level=0.0,
+                                    variants=variants,
+                                )
+                            )
+        return tasks
+
+    if suite == "luring_frontier":
+        db_lim = limit_override if limit_override is not None else 30
+        rca_lim = limit_override if limit_override is not None else 20
+        cfgs = configs_override or [
+            QuorumSpec(5, 1),
+            QuorumSpec(7, 1),
+            QuorumSpec(8, 2),
+            QuorumSpec(10, 2),
+        ]
+        atks = attacks_override or ["none", "valid_but_wrong_luring"]
+        variants = (
+            ("nowak_rybicki_pure", None),
+            ("atsa_unbalanced", None),
+            ("atsa_balanced", 1),
+            ("atsa_balanced", 2),
+        )
+        noise_levels = (0.0, 0.25, 0.50)
+        samples = _load_samples_for_suite(
+            dataset, rcaeval_schema, db_lim, rca_lim, seeds[0], dbpedia_path, rcaeval_dir, obs_cache_path
+        )
+        for sample in samples:
+            for sd in seeds:
+                for qcfg in cfgs:
+                    for nl in noise_levels:
+                        for atk in atks:
+                            tasks.append(
+                                SuiteTask(
+                                    suite="luring_frontier",
+                                    sample=sample,
+                                    qcfg=qcfg,
+                                    seed=sd,
+                                    attack=atk,
+                                    wait_mode="strict",
+                                    tau=sample.tree.height,
+                                    noise_level=nl,
+                                    variants=variants,
+                                )
+                            )
+        return tasks
+
+    raise ValueError(f"Unknown suite {suite!r}.")
+
+
+def run_full_benchmark(
+    suite: str = "main",
+    dataset: str = "both",
+    rcaeval_schema: str = "both",
+    limit: int | None = None,
+    configs: list[QuorumSpec] | None = None,
+    attacks: list[AttackName] | None = None,
+    seeds: list[int] | None = None,
+    max_per_branch: int = 2,
+    embedding_backend: str = "auto",
+    hcsc_free_llm: bool = False,
+    resume: bool = False,
+    results_dir: str | Path = "results/full_benchmark",
+    dbpedia_path: str | Path = "data/dbpedia/DBPEDIA_test.csv",
+    rcaeval_dir: str | Path = "data/rcaeval_re2",
+    concurrency: int = 2,
+    env_file: str | Path | None = None,
+    heterogeneous_config: str | Path | None = None,
+    llm_client: LLMClient | None = None,
+) -> dict[str, Any]:
+    """Run one or all publication benchmark suites with full multi-layer caching."""
+    if suite not in SUITE_CHOICES:
+        raise ValueError(f"Unsupported suite {suite!r}; choices: {SUITE_CHOICES}.")
+    if concurrency < 1:
+        raise ValueError(f"concurrency must be >= 1, got {concurrency}.")
+    if max_per_branch < 1:
+        raise ValueError(f"max_per_branch must be >= 1, got {max_per_branch}.")
+
+    seed_list = seeds if seeds else [42, 43, 44]
+    res_dir = Path(results_dir)
+    res_dir.mkdir(parents=True, exist_ok=True)
+    summary_path = res_dir / "full_summary.jsonl"
+    calls_log_path = res_dir / "full_llm_calls.jsonl"
+    obs_cache_path = res_dir / "rcaeval_obs_cache.json"
+
+    client_pool = load_client_pool(
+        log_path=calls_log_path,
+        seed=seed_list[0],
+        env_file=env_file,
+        heterogeneous_config=heterogeneous_config,
+        injected_client=llm_client,
+    )
+    caches = BenchmarkCacheStore(res_dir)
+
+    suites_to_run = (
+        ("main", "pareto", "attacks", "slack", "luring_frontier")
+        if suite == "all"
+        else (suite,)
+    )
+
+    t0 = time.perf_counter()
+    all_tasks: list[SuiteTask] = []
+    for st in suites_to_run:
+        all_tasks.extend(
+            _build_tasks_for_suite(
+                suite=st,
+                dataset=dataset,
+                rcaeval_schema=rcaeval_schema,
+                limit_override=limit,
+                configs_override=configs,
+                attacks_override=attacks,
+                seeds=seed_list,
+                max_per_branch=max_per_branch,
+                dbpedia_path=dbpedia_path,
+                rcaeval_dir=rcaeval_dir,
+                obs_cache_path=obs_cache_path,
+            )
+        )
+
+    existing_records: list[dict[str, Any]] = []
+    completed_keys: set[tuple[Any, ...]] = set()
+    existing_nr_cpd: dict[tuple[Any, ...], float] = {}
+    if resume:
+        existing_records = _load_jsonl(summary_path)
+        for rec in existing_records:
+            completed_keys.add(_summary_key(rec))
+            if rec.get("variant") == "nowak_rybicki_pure":
+                existing_nr_cpd[
+                    (
+                        str(rec["suite"]),
+                        str(rec["dataset"]),
+                        str(rec["schema_name"]),
+                        str(rec["sample_id"]),
+                        str(rec["config_id"]),
+                        str(rec["wait_mode"]),
+                        int(rec["tau"]),
+                        str(rec["attack"]),
+                        int(rec["seed"]),
+                        str(rec["model_tag"]),
+                        round(float(rec.get("noise_level", 0.0)), 4),
+                    )
+                ] = float(rec["cpd"])
+    elif summary_path.exists():
+        summary_path.unlink()
+
+    summary_lock = threading.Lock()
+    print_lock = threading.Lock()
+    new_records: list[dict[str, Any]] = []
+    stats_counters = {"refine_cache_hits": 0, "refine_api_calls": 0, "done_tasks": 0}
+    total_tasks = len(all_tasks)
+
+    print(
+        f"[benchmark] Suite={suite} | tasks={total_tasks} | seeds={seed_list} | "
+        f"model={client_pool.model_tag} | concurrency={concurrency} | "
+        f"results_dir={res_dir}",
+        flush=True,
+    )
+
+    def _run_one_task(task: SuiteTask) -> None:
+        t_task0 = time.perf_counter()
+        sample = task.sample
+        tree = sample.tree
+        n, f = task.qcfg.n, task.qcfg.f
+        honest_ids = tuple(range(n - f))
+        byz_ids = tuple(range(n - f, n))
+        model_tag = client_pool.model_tag
+        nl_round = round(float(task.noise_level), 4)
+
+        # Quick skip if every variant in this task is already completed under --resume.
+        with summary_lock:
+            pending_variants = [
+                (vname, mpb)
+                for (vname, mpb) in task.variants
+                if not resume
+                or (
+                    task.suite,
+                    sample.dataset,
+                    sample.schema_name,
+                    sample.sample_id,
+                    task.qcfg.config_id,
+                    task.wait_mode,
+                    task.tau,
+                    task.attack,
+                    vname,
+                    mpb,
+                    task.seed,
+                    model_tag,
+                    nl_round,
+                )
+                not in completed_keys
+            ]
+        if not pending_variants:
+            with print_lock:
+                stats_counters["done_tasks"] += 1
+                print(
+                    f"[{stats_counters['done_tasks']}/{total_tasks}] {task.suite} | "
+                    f"{sample.sample_id} ({sample.schema_name}) | {task.qcfg.config_id} "
+                    f"tau={task.tau} {task.wait_mode} | {task.attack} | resumed (0s)",
+                    flush=True,
+                )
+            return
+
+        sample_hash = zlib.crc32(sample.sample_id.encode("utf-8")) % 100_000
+        local_obs_map = build_local_observations(
+            sample, honest_ids, seed=(task.seed * 31 + sample_hash), noise_level=task.noise_level
+        )
+
+        # 1. Shared LLM_Init (cached across all protocols, attacks, tau values, and wait modes).
+        init_key = (
+            sample.dataset,
+            sample.schema_name,
+            sample.sample_id,
+            n,
+            f,
+            task.seed,
+            model_tag,
+            nl_round,
+        )
+        cached_init = caches.get_init(init_key)
+        if cached_init is None:
+            honest_inputs: dict[int, str] = {}
+            honest_evidence: dict[int, str] = {}
+            init_p_tok = 0
+            init_c_tok = 0
+            init_parse_errs = 0
+            for nid in honest_ids:
+                resp = client_pool.for_node(nid).llm_init(
+                    local_obs=local_obs_map[nid],
+                    tree_schema=sample.tree_schema_text,
+                    tree=tree,
+                    log_context={
+                        "sample_id": sample.sample_id,
+                        "dataset": sample.dataset,
+                        "schema_name": sample.schema_name,
+                        "config_id": task.qcfg.config_id,
+                        "attack": "shared_init",
+                        "variant": "shared_init",
+                        "seed": task.seed,
+                        "node_id": nid,
+                    },
+                )
+                honest_inputs[nid] = resp.vertex_id
+                honest_evidence[nid] = resp.evidence
+                init_p_tok += resp.prompt_tokens
+                init_c_tok += resp.completion_tokens
+                if resp.parse_error:
+                    init_parse_errs += 1
+
+            cached_init = {
+                "dataset": sample.dataset,
+                "schema_name": sample.schema_name,
+                "sample_id": sample.sample_id,
+                "n": n,
+                "f": f,
+                "seed": task.seed,
+                "model_tag": model_tag,
+                "noise_level": nl_round,
+                "honest_inputs": {str(k): v for k, v in honest_inputs.items()},
+                "honest_evidence": {str(k): v for k, v in honest_evidence.items()},
+                "init_prompt_tokens": init_p_tok,
+                "init_completion_tokens": init_c_tok,
+                "init_parse_errors": init_parse_errs,
+            }
+            caches.put_init(init_key, cached_init)
+        else:
+            honest_inputs = {int(k): str(v) for k, v in cached_init["honest_inputs"].items()}
+            honest_evidence = {int(k): str(v) for k, v in cached_init["honest_evidence"].items()}
+            init_p_tok = int(cached_init["init_prompt_tokens"])
+            init_c_tok = int(cached_init["init_completion_tokens"])
+            init_parse_errs = int(cached_init["init_parse_errors"])
+
+        lca_init_depth = depth(tree, lca_set(tree, honest_inputs.values()))
+        honest_wrong_cnt = sum(1 for v in honest_inputs.values() if v != sample.ground_truth)
+        honest_wrong_frac = honest_wrong_cnt / max(1, len(honest_ids))
+
+        # 2. Shared AttackPlan (with cached LLM-crafted adversarial evidence).
+        atk_key = (
+            sample.dataset,
+            sample.schema_name,
+            sample.sample_id,
+            n,
+            f,
+            task.attack,
+            task.seed,
+            model_tag,
+            nl_round,
+        )
+        cached_atk = caches.get_attack(atk_key)
+        crafted_texts: dict[str, str] = dict(cached_atk["crafted"]) if cached_atk else {}
+        crafted_new = False
+
+        def _craft_ev(target_v: str, atk_tag: str) -> str:
+            nonlocal crafted_new
+            ctag = f"{target_v}::{atk_tag}"
+            if ctag in crafted_texts:
+                return crafted_texts[ctag]
+            c_resp = client_pool.default_client.llm_craft_attack_evidence(
+                target_vertex=target_v,
+                context_hint=sample.full_observation[:600],
+                tree_schema=sample.tree_schema_text,
+                log_context={
+                    "sample_id": sample.sample_id,
+                    "dataset": sample.dataset,
+                    "schema_name": sample.schema_name,
+                    "config_id": task.qcfg.config_id,
+                    "attack": task.attack,
+                    "variant": "attack_setup",
+                    "seed": task.seed,
+                    "node_id": byz_ids[0] if byz_ids else -1,
+                },
+            )
+            crafted_texts[ctag] = c_resp.evidence
+            crafted_new = True
+            return c_resp.evidence
+
+        attack_plan = build_attack_plan(
+            attack=task.attack,
+            tree=tree,
+            honest_inputs=honest_inputs,
+            ground_truth=sample.ground_truth,
+            honest_ids=honest_ids,
+            byzantine_ids=byz_ids,
+            seed=task.seed,
+            craft_evidence_fn=_craft_ev,
+        )
+        if crafted_new and crafted_texts:
+            caches.put_attack(
+                atk_key,
+                {
+                    "dataset": sample.dataset,
+                    "schema_name": sample.schema_name,
+                    "sample_id": sample.sample_id,
+                    "n": n,
+                    "f": f,
+                    "attack": task.attack,
+                    "seed": task.seed,
+                    "model_tag": model_tag,
+                    "noise_level": nl_round,
+                    "crafted": crafted_texts,
+                },
+            )
+
+        # 3. Execute pending variants.
+        nr_lookup_key = (
+            task.suite,
+            sample.dataset,
+            sample.schema_name,
+            sample.sample_id,
+            task.qcfg.config_id,
+            task.wait_mode,
+            task.tau,
+            task.attack,
+            task.seed,
+            model_tag,
+            nl_round,
+        )
+        with summary_lock:
+            nr_cpd_ref: float | None = existing_nr_cpd.get(nr_lookup_key)
+        atsa_cpd_ref: float | None = None
+        task_cache_hits = 0
+        task_api_calls = 0
+
+        for variant_name, mpb in pending_variants:
+            rec: dict[str, Any]
+            if variant_name in ("nowak_rybicki_pure", "atsa_unbalanced", "atsa_balanced"):
+                use_p1 = variant_name != "nowak_rybicki_pure"
+                bal = variant_name == "atsa_balanced"
+                if bal and mpb is None:
+                    raise ValueError("atsa_balanced requires explicit max_per_branch >= 1.")
+
+                cfg = ATSAConfig(
+                    n=n,
+                    f=f,
+                    tau=task.tau,
+                    wait_mode=task.wait_mode,
+                    balanced_sampling=bal,
+                    max_evidence_per_branch=mpb if bal else None,
+                    scheduler_mode="adversarial_async",
+                    seed=task.seed,
+                    use_phase1=use_p1,
+                    byzantine_strategy="silent" if task.attack == "none" else "equivocate_and_forge",
+                )
+
+                refine_tel = {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "parse_errors": 0,
+                    "cache_hits": 0,
+                    "api_calls": 0,
+                }
+                refine_fn_map: dict[int, Any] = {}
+                if use_p1:
+                    for nid in honest_ids:
+                        def _make_refine(node_idx: int, v_name: str, v_mpb: int | None):
+                            def _refine(
+                                t_obj: RootedTree,
+                                H_i: set[Any],
+                                E_safe: list[SafeEvidence],
+                                _rng: Any,
+                            ) -> Any:
+                                ordered = order_safe_evidence(E_safe)
+                                sorted_hi = tuple(sorted(str(u) for u in H_i))
+                                ev_hash = compute_evidence_hash(ordered)
+                                r_key = _make_refine_cache_key(
+                                    dataset=sample.dataset,
+                                    schema_name=sample.schema_name,
+                                    sample_id=sample.sample_id,
+                                    n=n,
+                                    f=f,
+                                    attack=task.attack,
+                                    variant=v_name,
+                                    max_per_branch=v_mpb,
+                                    seed=task.seed,
+                                    model_tag=model_tag,
+                                    node_id=node_idx,
+                                    sorted_H_i=sorted_hi,
+                                    evidence_hash=ev_hash,
+                                )
+                                cached_ref = caches.get_refine(r_key)
+                                if cached_ref is not None:
+                                    refine_tel["cache_hits"] += 1
+                                    refine_tel["prompt_tokens"] += int(cached_ref["prompt_tokens"])
+                                    refine_tel["completion_tokens"] += int(cached_ref["completion_tokens"])
+                                    if cached_ref.get("parse_error"):
+                                        refine_tel["parse_errors"] += 1
+                                    return str(cached_ref["vertex_id"])
+
+                                r_resp = client_pool.for_node(node_idx).llm_refine(
+                                    local_obs=local_obs_map[node_idx],
+                                    tree=t_obj,
+                                    H_i=H_i,
+                                    peer_evidence=ordered,
+                                    f=f,
+                                    log_context={
+                                        "sample_id": sample.sample_id,
+                                        "dataset": sample.dataset,
+                                        "schema_name": sample.schema_name,
+                                        "config_id": task.qcfg.config_id,
+                                        "attack": task.attack,
+                                        "variant": v_name,
+                                        "seed": task.seed,
+                                        "node_id": node_idx,
+                                    },
+                                )
+                                refine_tel["api_calls"] += 1
+                                refine_tel["prompt_tokens"] += r_resp.prompt_tokens
+                                refine_tel["completion_tokens"] += r_resp.completion_tokens
+                                if r_resp.parse_error:
+                                    refine_tel["parse_errors"] += 1
+                                caches.put_refine(
+                                    r_key,
+                                    {
+                                        "dataset": sample.dataset,
+                                        "schema_name": sample.schema_name,
+                                        "sample_id": sample.sample_id,
+                                        "n": n,
+                                        "f": f,
+                                        "attack": task.attack,
+                                        "variant": v_name,
+                                        "max_per_branch": v_mpb,
+                                        "seed": task.seed,
+                                        "model_tag": model_tag,
+                                        "node_id": node_idx,
+                                        "sorted_H_i": list(sorted_hi),
+                                        "evidence_hash": ev_hash,
+                                        "vertex_id": r_resp.vertex_id,
+                                        "projected_vertex": r_resp.projected_vertex,
+                                        "rationale": r_resp.rationale,
+                                        "raw_vertex": r_resp.raw_vertex,
+                                        "parse_error": r_resp.parse_error,
+                                        "prompt_tokens": r_resp.prompt_tokens,
+                                        "completion_tokens": r_resp.completion_tokens,
+                                        "latency_ms": round(r_resp.latency_ms, 2),
+                                        "decoding_mode": r_resp.decoding_mode,
+                                    },
+                                )
+                                return r_resp.vertex_id
+
+                            return _refine
+
+                        refine_fn_map[nid] = _make_refine(nid, variant_name, mpb)
+
+                sim = run_protocol_with_attack(
+                    tree=tree,
+                    honest_inputs=honest_inputs,
+                    honest_evidence=honest_evidence,
+                    config=cfg,
+                    attack_plan=attack_plan,
+                    byzantine_ids=byz_ids,
+                    refine_fn_by_node=refine_fn_map if use_p1 else None,
+                )
+
+                hull = sim.convex_hull_honest
+                decs = list(sim.decisions.values())
+                safety_viol = any(y_i not in hull for y_i in decs)
+                agree_viol = (not sim.all_decided) or any(
+                    distance(tree, yi, yj) > 1 for yi in decs for yj in decs
+                )
+                triggered = use_p1 and any(nd.triggered for nd in sim.nodes.values())
+                x_primes = [nd.x_prime for nd in sim.nodes.values()]
+                lca_xp_d = depth(tree, lca_set(tree, x_primes)) if use_p1 else lca_init_depth
+                phase1_failure = bool(triggered and lca_xp_d <= lca_init_depth)
+                cpd, leaf_acc, deep_wrong = compute_tree_accuracy_metrics(
+                    tree, decs, sample.ground_truth
+                )
+                task_cache_hits += refine_tel["cache_hits"]
+                task_api_calls += refine_tel["api_calls"]
+
+                if variant_name == "nowak_rybicki_pure":
+                    nr_cpd_ref = cpd
+                    with summary_lock:
+                        existing_nr_cpd[nr_lookup_key] = cpd
+                elif variant_name == "atsa_balanced":
+                    atsa_cpd_ref = cpd
+
+                delta_vs_nr = (cpd - nr_cpd_ref) if nr_cpd_ref is not None else 0.0
+                lured_flag = bool(
+                    nr_cpd_ref is not None
+                    and variant_name != "nowak_rybicki_pure"
+                    and cpd < nr_cpd_ref - 1e-12
+                )
+                tot_prompt = init_p_tok + refine_tel["prompt_tokens"]
+                tot_comp = init_c_tok + refine_tel["completion_tokens"]
+                honest_calls = len(honest_ids) + sim.total_refine_calls
+
+                rec = {
+                    "suite": task.suite,
+                    "sample_id": sample.sample_id,
+                    "dataset": sample.dataset,
+                    "schema_name": sample.schema_name,
+                    "config_id": task.qcfg.config_id,
+                    "n": n,
+                    "f": f,
+                    "tau": task.tau,
+                    "wait_mode": task.wait_mode,
+                    "attack": task.attack,
+                    "effective_attack": attack_plan.effective_attack,
+                    "variant": variant_name,
+                    "max_per_branch": mpb,
+                    "seed": task.seed,
+                    "model_tag": model_tag,
+                    "noise_level": nl_round,
+                    "ground_truth": sample.ground_truth,
+                    "honest_count": len(honest_ids),
+                    "honest_wrong_count": honest_wrong_cnt,
+                    "honest_wrong_frac": round(honest_wrong_frac, 4),
+                    "safety_viol": safety_viol,
+                    "agree_viol": agree_viol,
+                    "triggered": triggered,
+                    "clean_triggered": bool(triggered and init_parse_errs == 0),
+                    "init_parse_errors": init_parse_errs,
+                    "cpd": round(cpd, 6),
+                    "delta_cpd_vs_nr": round(delta_vs_nr, 6),
+                    "lured": lured_flag,
+                    "leaf_acc": round(leaf_acc, 6),
+                    "deep_wrong_rate": round(deep_wrong, 6),
+                    "lca_init_depth": lca_init_depth,
+                    "lca_xprime_depth": lca_xp_d,
+                    "phase1_failure": phase1_failure,
+                    "byzantine_pollution_rate": 0.0,
+                    "honest_dispersion": None,
+                    "attack_shift": None,
+                    "filter_failure_rate": None,
+                    "embedding_backend": None,
+                    "honest_llm_calls": honest_calls,
+                    "avg_llm_calls_per_honest": round(honest_calls / max(1, len(honest_ids)), 4),
+                    "refine_calls": sim.total_refine_calls,
+                    "phase2_refine_calls": sim.total_phase2_refine_calls,
+                    "refine_cache_hits": refine_tel["cache_hits"],
+                    "prompt_tokens": tot_prompt,
+                    "completion_tokens": tot_comp,
+                    "total_tokens": tot_prompt + tot_comp,
+                    "total_messages": sim.network_messages_sent,
+                    "sim_latency": round(sim.virtual_time, 4),
+                    "parse_errors": init_parse_errs + refine_tel["parse_errors"],
+                    "honest_inputs": {str(k): str(v) for k, v in honest_inputs.items()},
+                    "decisions": {str(k): str(v) for k, v in sim.decisions.items()},
+                }
+            else:
+                b_metrics: BaselineMetrics
+                if variant_name == "majority_vote":
+                    b_metrics = run_majority_vote(
+                        tree=tree,
+                        honest_inputs=honest_inputs,
+                        ground_truth=sample.ground_truth,
+                        attack_plan=attack_plan,
+                        honest_ids=honest_ids,
+                        byzantine_ids=byz_ids,
+                        init_prompt_tokens=init_p_tok,
+                        init_completion_tokens=init_c_tok,
+                        init_parse_errors=init_parse_errs,
+                    )
+                elif variant_name == "sync_mad":
+                    b_metrics = run_sync_mad(
+                        sample=sample,
+                        honest_inputs=honest_inputs,
+                        honest_evidence=honest_evidence,
+                        local_obs_map=local_obs_map,
+                        attack_plan=attack_plan,
+                        honest_ids=honest_ids,
+                        byzantine_ids=byz_ids,
+                        llm_client_by_node=client_pool.map_for_nodes(honest_ids),
+                        f=f,
+                        config_id=task.qcfg.config_id,
+                        seed=task.seed,
+                        init_prompt_tokens=init_p_tok,
+                        init_completion_tokens=init_c_tok,
+                        init_parse_errors=init_parse_errs,
+                    )
+                elif variant_name == "bla_weak_validity":
+                    bla_key = (
+                        sample.dataset,
+                        sample.schema_name,
+                        sample.sample_id,
+                        n,
+                        f,
+                        task.seed,
+                        model_tag,
+                        nl_round,
+                    )
+                    cached_bla = caches.get_bla(bla_key)
+                    if cached_bla is not None:
+                        c_claims = {int(k): tuple(v) for k, v in cached_bla["honest_claims"].items()}
+                        c_toks = (
+                            int(cached_bla["prompt_tokens"]),
+                            int(cached_bla["completion_tokens"]),
+                            int(cached_bla["parse_errors"]),
+                        )
+                    else:
+                        c_claims = None
+                        c_toks = (0, 0, 0)
+                    b_metrics, h_claims, toks_out = run_bla_weak_validity(
+                        sample=sample,
+                        local_obs_map=local_obs_map,
+                        attack_plan=attack_plan,
+                        honest_ids=honest_ids,
+                        byzantine_ids=byz_ids,
+                        llm_client_by_node=client_pool.map_for_nodes(honest_ids),
+                        n=n,
+                        f=f,
+                        config_id=task.qcfg.config_id,
+                        seed=task.seed,
+                        cached_honest_claims=c_claims,
+                        cached_tokens=c_toks,
+                    )
+                    if cached_bla is None:
+                        caches.put_bla(
+                            bla_key,
+                            {
+                                "dataset": sample.dataset,
+                                "schema_name": sample.schema_name,
+                                "sample_id": sample.sample_id,
+                                "n": n,
+                                "f": f,
+                                "seed": task.seed,
+                                "model_tag": model_tag,
+                                "noise_level": nl_round,
+                                "honest_claims": {str(k): list(v) for k, v in h_claims.items()},
+                                "prompt_tokens": toks_out[0],
+                                "completion_tokens": toks_out[1],
+                                "parse_errors": toks_out[2],
+                            },
+                        )
+                elif variant_name == "hcsc_embedding":
+                    b_metrics = run_hcsc_embedding(
+                        sample=sample,
+                        honest_inputs=honest_inputs,
+                        honest_evidence=honest_evidence,
+                        local_obs_map=local_obs_map,
+                        attack_plan=attack_plan,
+                        honest_ids=honest_ids,
+                        byzantine_ids=byz_ids,
+                        f=f,
+                        config_id=task.qcfg.config_id,
+                        seed=task.seed,
+                        embedding_backend=embedding_backend,
+                        use_free_llm=hcsc_free_llm,
+                        llm_client_by_node=client_pool.map_for_nodes(honest_ids),
+                        init_prompt_tokens=init_p_tok,
+                        init_completion_tokens=init_c_tok,
+                        init_parse_errors=init_parse_errs,
+                    )
+                elif variant_name == "centralized_oracle":
+                    ora_key = (
+                        sample.dataset,
+                        sample.schema_name,
+                        sample.sample_id,
+                        task.seed,
+                        client_pool.default_client.config.model,
+                    )
+                    cached_ora = caches.get_oracle(ora_key)
+                    b_metrics, ora_entry = run_centralized_oracle(
+                        sample=sample,
+                        llm_client=client_pool.default_client,
+                        config_id=task.qcfg.config_id,
+                        seed=task.seed,
+                        cached_oracle=cached_ora,
+                    )
+                    if cached_ora is None:
+                        caches.put_oracle(ora_key, ora_entry)
+                else:
+                    raise ValueError(f"Unknown baseline variant {variant_name!r}.")
+
+                delta_vs_nr = (b_metrics.cpd - nr_cpd_ref) if nr_cpd_ref is not None else 0.0
+                lured_flag = bool(
+                    nr_cpd_ref is not None and b_metrics.cpd < nr_cpd_ref - 1e-12
+                )
+                rec = {
+                    "suite": task.suite,
+                    "sample_id": sample.sample_id,
+                    "dataset": sample.dataset,
+                    "schema_name": sample.schema_name,
+                    "config_id": task.qcfg.config_id,
+                    "n": n,
+                    "f": f,
+                    "tau": task.tau,
+                    "wait_mode": task.wait_mode,
+                    "attack": task.attack,
+                    "effective_attack": attack_plan.effective_attack,
+                    "variant": variant_name,
+                    "max_per_branch": mpb,
+                    "seed": task.seed,
+                    "model_tag": model_tag,
+                    "noise_level": nl_round,
+                    "ground_truth": sample.ground_truth,
+                    "honest_count": b_metrics.honest_count,
+                    "honest_wrong_count": honest_wrong_cnt,
+                    "honest_wrong_frac": round(honest_wrong_frac, 4),
+                    "safety_viol": b_metrics.safety_viol,
+                    "agree_viol": b_metrics.agree_viol,
+                    "triggered": False,
+                    "clean_triggered": False,
+                    "init_parse_errors": init_parse_errs,
+                    "cpd": round(b_metrics.cpd, 6),
+                    "delta_cpd_vs_nr": round(delta_vs_nr, 6),
+                    "lured": lured_flag,
+                    "leaf_acc": round(b_metrics.leaf_acc, 6),
+                    "deep_wrong_rate": round(b_metrics.deep_wrong_rate, 6),
+                    "lca_init_depth": lca_init_depth,
+                    "lca_xprime_depth": lca_init_depth,
+                    "phase1_failure": False,
+                    "byzantine_pollution_rate": round(b_metrics.byzantine_pollution_rate, 6),
+                    "honest_dispersion": b_metrics.honest_dispersion,
+                    "attack_shift": b_metrics.attack_shift,
+                    "filter_failure_rate": b_metrics.filter_failure_rate,
+                    "embedding_backend": b_metrics.embedding_backend,
+                    "honest_llm_calls": b_metrics.honest_llm_calls,
+                    "avg_llm_calls_per_honest": round(
+                        b_metrics.honest_llm_calls / max(1, b_metrics.honest_count), 4
+                    ),
+                    "refine_calls": 0,
+                    "phase2_refine_calls": 0,
+                    "refine_cache_hits": 0,
+                    "prompt_tokens": b_metrics.prompt_tokens,
+                    "completion_tokens": b_metrics.completion_tokens,
+                    "total_tokens": b_metrics.prompt_tokens + b_metrics.completion_tokens,
+                    "total_messages": b_metrics.total_messages,
+                    "sim_latency": round(b_metrics.sim_latency, 4),
+                    "parse_errors": b_metrics.parse_errors,
+                    "honest_inputs": {str(k): str(v) for k, v in honest_inputs.items()},
+                    "decisions": {str(k): str(v) for k, v in b_metrics.decisions.items()},
+                    "extra": b_metrics.extra,
+                }
+
+            with summary_lock:
+                _append_jsonl(summary_path, rec)
+                new_records.append(rec)
+                completed_keys.add(_summary_key(rec))
+
+        elapsed = time.perf_counter() - t_task0
+        with print_lock:
+            stats_counters["done_tasks"] += 1
+            stats_counters["refine_cache_hits"] += task_cache_hits
+            stats_counters["refine_api_calls"] += task_api_calls
+            cpd_str = (
+                f"NR={nr_cpd_ref:.3f}->ATSA={atsa_cpd_ref:.3f}"
+                if nr_cpd_ref is not None and atsa_cpd_ref is not None
+                else f"vars={len(pending_variants)}"
+            )
+            print(
+                f"[{stats_counters['done_tasks']}/{total_tasks}] {task.suite} | "
+                f"{sample.sample_id} ({sample.schema_name}) | {task.qcfg.config_id} "
+                f"tau={task.tau} {task.wait_mode} nl={nl_round} | {task.attack} | "
+                f"{cpd_str} | ref_hits={task_cache_hits} api={task_api_calls} | {elapsed:.1f}s",
+                flush=True,
+            )
+
+    # IMPORTANT: For `pareto` (or `all`), group tasks by (sample, qcfg, seed, attack) so
+    # tau=h runs strictly before tau<h inside each worker, guaranteeing 0-call cache hits!
+    grouped_tasks: dict[tuple[Any, ...], list[SuiteTask]] = {}
+    for t in all_tasks:
+        gk = (t.sample.dataset, t.sample.schema_name, t.sample.sample_id, t.qcfg.config_id, t.seed, t.attack, t.noise_level)
+        grouped_tasks.setdefault(gk, []).append(t)
+
+    ordered_groups = list(grouped_tasks.values())
+    for grp in ordered_groups:
+        # Execute tau=h (and main) before smaller tau values within the same group.
+        grp.sort(key=lambda t: (0 if t.suite == "main" else 1, -t.tau, t.wait_mode))
+
+    def _run_group(grp: list[SuiteTask]) -> None:
+        for t in grp:
+            _run_one_task(t)
+
+    if concurrency > 1 and len(ordered_groups) > 1:
+        with ThreadPoolExecutor(max_workers=min(concurrency, len(ordered_groups))) as pool:
+            list(pool.map(_run_group, ordered_groups))
+    else:
+        for grp in ordered_groups:
+            _run_group(grp)
+
+    total_elapsed = time.perf_counter() - t0
+    call_records = _load_jsonl(calls_log_path)
+    mode_counts = Counter(str(r.get("decoding_mode", "unknown")) for r in call_records)
+
+    print(
+        f"[benchmark] Completed suite={suite} in {total_elapsed:.1f}s | "
+        f"new_records={len(new_records)} | total_records={len(existing_records) + len(new_records)} | "
+        f"refine_cache_hits={stats_counters['refine_cache_hits']} | "
+        f"refine_api_calls={stats_counters['refine_api_calls']} | "
+        f"decoding_modes={dict(mode_counts)}",
+        flush=True,
+    )
+
+    return {
+        "suite": suite,
+        "total_records": len(existing_records) + len(new_records),
+        "new_records": len(new_records),
+        "refine_cache_hits": stats_counters["refine_cache_hits"],
+        "refine_api_calls": stats_counters["refine_api_calls"],
+        "decoding_mode_counts": dict(mode_counts),
+        "summary_path": str(summary_path),
+    }
+
+
+def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run full ATSA publication benchmarks across suites, baselines, and models."
+    )
+    parser.add_argument(
+        "--suite",
+        choices=SUITE_CHOICES,
+        default="main",
+        help="Benchmark suite: main, pareto, attacks, slack, luring_frontier, or all.",
+    )
+    parser.add_argument(
+        "--dataset",
+        choices=("dbpedia", "rcaeval", "both"),
+        default="both",
+        help="Dataset selection (default: both).",
+    )
+    parser.add_argument(
+        "--rcaeval-schema",
+        choices=("both", "T_A", "T_B"),
+        default="both",
+        help="RCAEval schema(s) (default: both).",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Override sample limit per dataset (defaults depend on --suite).",
+    )
+    parser.add_argument(
+        "--configs",
+        type=str,
+        default=None,
+        help="Optional comma-separated n:f override (e.g., 5:1,7:1).",
+    )
+    parser.add_argument(
+        "--attacks",
+        type=str,
+        default=None,
+        help="Optional comma-separated attack override.",
+    )
+    parser.add_argument(
+        "--seeds",
+        type=str,
+        default="42,43,44",
+        help="Comma-separated random seeds (default: 42,43,44).",
+    )
+    parser.add_argument(
+        "--max-per-branch",
+        type=int,
+        default=2,
+        help="Explicit max_per_branch for atsa_balanced (default: 2).",
+    )
+    parser.add_argument(
+        "--embedding-backend",
+        choices=("auto", "sentence_transformers", "openai_embeddings", "tfidf_svd"),
+        default="auto",
+        help="Embedding backend for hcsc_embedding (default: auto).",
+    )
+    parser.add_argument(
+        "--hcsc-free-llm",
+        action="store_true",
+        help="Call dedicated free-text LLM diagnosis for hcsc_embedding instead of reusing init evidence.",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from existing full_summary.jsonl and caches.",
+    )
+    parser.add_argument(
+        "--results-dir",
+        type=str,
+        default="results/full_benchmark",
+        help="Output directory for JSONL summaries and caches.",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=2,
+        help="Concurrent sample groups outside AsyncNetwork (default: 2).",
+    )
+    parser.add_argument(
+        "--env-file",
+        type=str,
+        default=None,
+        help="Optional .env file path.",
+    )
+    parser.add_argument(
+        "--heterogeneous-config",
+        type=str,
+        default=None,
+        help="Optional YAML file mapping node_id -> distinct LLM endpoints/models.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = _parse_args(argv)
+    run_full_benchmark(
+        suite=args.suite,
+        dataset=args.dataset,
+        rcaeval_schema=args.rcaeval_schema,
+        limit=args.limit,
+        configs=parse_configs(args.configs) if args.configs else None,
+        attacks=parse_attacks(args.attacks) if args.attacks else None,
+        seeds=parse_seeds(args.seeds),
+        max_per_branch=args.max_per_branch,
+        embedding_backend=args.embedding_backend,
+        hcsc_free_llm=args.hcsc_free_llm,
+        resume=args.resume,
+        results_dir=args.results_dir,
+        concurrency=args.concurrency,
+        env_file=args.env_file,
+        heterogeneous_config=args.heterogeneous_config,
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,79 @@
+# Example heterogeneous multi-model network configuration for ATSA full benchmarks.
+# Copy to config/hetero.yaml and set the referenced API key environment variables in .env.
+#
+# Nodes listed under `nodes:` override `default:`. Any node_id not explicitly listed
+# falls back to `default:` (or modulo assignment if `round_robin_profiles:` is used).
+
+profile_name: "hetero_llama33_deepseek41"
+
+default:
+  base_url: "https://api.tokenrouter.com/v1"
+  api_key_env: "TOKENROUTER_API_KEY"
+  model: "deepseek/deepseek-v4.1-flash-1017-free"
+  reasoning_effort: "low"
+  max_tokens: 2560
+  timeout_sec: 120
+  max_retries: 6
+  request_delay_sec: 1.0
+  temperature: 0.0
+
+# Example: half of the nodes run a fast non-reasoning model (Cloudflare Workers AI Llama-3.3),
+# while the other half run a stronger reasoning model (TokenRouter DeepSeek / 9router Muse).
+nodes:
+  0:
+    base_url: "https://api.cloudflare.com/client/v4/accounts/YOUR_CF_ACCOUNT_ID/ai/v1"
+    api_key_env: "CLOUDFLARE_API_KEY"
+    model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+    max_tokens: 1536
+    timeout_sec: 90
+    max_retries: 5
+    request_delay_sec: 0.5
+    temperature: 0.0
+  1:
+    base_url: "https://api.tokenrouter.com/v1"
+    api_key_env: "TOKENROUTER_API_KEY"
+    model: "deepseek/deepseek-v4.1-flash-1017-free"
+    reasoning_effort: "low"
+    max_tokens: 2560
+    timeout_sec: 120
+    max_retries: 6
+    request_delay_sec: 1.0
+    temperature: 0.0
+  2:
+    base_url: "https://api.cloudflare.com/client/v4/accounts/YOUR_CF_ACCOUNT_ID/ai/v1"
+    api_key_env: "CLOUDFLARE_API_KEY"
+    model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+    max_tokens: 1536
+    timeout_sec: 90
+    max_retries: 5
+    request_delay_sec: 0.5
+    temperature: 0.0
+  3:
+    base_url: "https://api.tokenrouter.com/v1"
+    api_key_env: "TOKENROUTER_API_KEY"
+    model: "deepseek/deepseek-v4.1-flash-1017-free"
+    reasoning_effort: "low"
+    max_tokens: 2560
+    timeout_sec: 120
+    max_retries: 6
+    request_delay_sec: 1.0
+    temperature: 0.0
+  4:
+    base_url: "https://api.cloudflare.com/client/v4/accounts/YOUR_CF_ACCOUNT_ID/ai/v1"
+    api_key_env: "CLOUDFLARE_API_KEY"
+    model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+    max_tokens: 1536
+    timeout_sec: 90
+    max_retries: 5
+    request_delay_sec: 0.5
+    temperature: 0.0
+  5:
+    base_url: "http://127.0.0.1:20128/v1"
+    api_key_env: "NINEROUTER_API_KEY"
+    model: "oc/muse-ember-1.1-free"
+    reasoning_effort: "low"
+    max_tokens: 2048
+    timeout_sec: 120
+    max_retries: 5
+    request_delay_sec: 0.5
+    temperature: 0.0

@@ -115,6 +115,46 @@ class AttackCraftResponse:
 
 
 @dataclass(frozen=True, slots=True)
+class LLMSyncMADResponse:
+    """Parsed output and telemetry from a Sync-MAD Round-1 debate update (no SafeArea/Project)."""
+
+    vertex_id: str
+    rationale: str
+    raw_vertex: str | None
+    parse_error: bool
+    prompt_tokens: int
+    completion_tokens: int
+    latency_ms: float
+    decoding_mode: str = "json_object"
+
+
+@dataclass(frozen=True, slots=True)
+class LLMBLAClaimsResponse:
+    """Parsed k-claim set and telemetry for the BLA Weak Validity baseline."""
+
+    claims: tuple[str, ...]
+    rationale: str
+    parse_error: bool
+    prompt_tokens: int
+    completion_tokens: int
+    latency_ms: float
+    decoding_mode: str = "json_object"
+
+
+@dataclass(frozen=True, slots=True)
+class LLMFreeDiagnosisResponse:
+    """Parsed free-text diagnosis for the H-CSC embedding baseline."""
+
+    diagnosis: str
+    evidence: str
+    parse_error: bool
+    prompt_tokens: int
+    completion_tokens: int
+    latency_ms: float
+    decoding_mode: str = "json_object"
+
+
+@dataclass(frozen=True, slots=True)
 class _JsonSchemaSpec:
     """Specification for Structured Outputs json_schema response_format."""
 
@@ -432,11 +472,13 @@ class LLMClient:
         *,
         temperature: float | None = None,
         json_schema_spec: _JsonSchemaSpec | None = None,
+        custom_schema: tuple[str, dict[str, Any], str] | None = None,
     ) -> tuple[str, int, int, float, str]:
         """Execute chat completion with tiered json_schema/json_object/reasoning fallback and backoff."""
         retries_used = 0
         t_start = time.perf_counter()
         effective_temperature = self.config.temperature if temperature is None else temperature
+        has_schema = json_schema_spec is not None or custom_schema is not None
 
         while True:
             self._respect_rate_limit()
@@ -447,7 +489,7 @@ class LLMClient:
                     and self.config.reasoning_effort is not None
                 )
 
-            effective_tier = cur_tier if json_schema_spec is not None else max(cur_tier, 2)
+            effective_tier = cur_tier if has_schema else max(cur_tier, 2)
             kwargs: dict[str, Any] = {
                 "model": self.config.model,
                 "messages": messages,
@@ -470,6 +512,13 @@ class LLMClient:
                     strict=False,
                 )
                 kwargs["response_format"] = resp_fmt
+            elif effective_tier in (0, 1) and custom_schema is not None:
+                c_name, c_schema_obj, c_mode = custom_schema
+                js_spec: dict[str, Any] = {"name": c_name, "schema": c_schema_obj}
+                if effective_tier == 0:
+                    js_spec["strict"] = True
+                kwargs["response_format"] = {"type": "json_schema", "json_schema": js_spec}
+                decoding_mode = c_mode
             elif effective_tier == 2:
                 kwargs["response_format"] = {"type": "json_object"}
                 decoding_mode = "json_object"
@@ -925,3 +974,345 @@ class LLMClient:
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
         )
+
+    def llm_sync_mad_update(
+        self,
+        local_obs: str,
+        tree_schema: str,
+        tree: RootedTree,
+        peer_proposals: Sequence[tuple[int, str, str]],
+        f: int | None = None,
+        log_context: Mapping[str, Any] | None = None,
+    ) -> LLMSyncMADResponse:
+        """Synchronous Multi-Agent Debate Round-1 update over ALL peer proposals (no SafeArea/Project)."""
+        ordered_peers = sorted(peer_proposals, key=lambda item: (item[0], str(item[1])))
+        peer_lines = [
+            f"- peer {sid} proposed {v}: {truncate_words(str(ev), 80)}"
+            for sid, v, ev in ordered_peers
+        ]
+        byz_clause = f"<= {f}" if f is not None else "possible"
+        byz_note = (
+            f"Note: up to f={f} peer report(s) may be faulty or misleading."
+            if f is not None
+            else "Note: some peer reports may be faulty or misleading."
+        )
+        system_prompt = (
+            "You are a node in a synchronous multi-agent debate round.\n"
+            "Review your local observation together with all peer proposals and evidence, then update your "
+            "estimate onto ONE matching vertex_id in the provided tree schema.\n"
+            f"{byz_note}\n"
+            "Output rules:\n"
+            "1. Respond strictly with ONE valid JSON object (write rationale FIRST, then vertex_id LAST) and no extra prose:\n"
+            f'   {{"rationale": "<brief cross-check reasoning under {byz_clause} faulty reports>", "vertex_id": "<ONE exact path string or ROOT>"}}\n'
+            "2. vertex_id MUST contain ONLY one single plain label string from the tree schema (or 'ROOT')."
+        )
+        user_prompt = (
+            f"Tree Schema:\n{tree_schema}\n\n"
+            "All Peer Proposals (Round 0):\n"
+            + ("\n".join(peer_lines) if peer_lines else "(None)")
+            + f"\n\nYour Local Observation:\n{local_obs}\n\n"
+            f'Return JSON: {{"rationale": "<brief cross-check reasoning>", "vertex_id": "<ONE exact path string or ROOT>"}}'
+        )
+        allowed_vertices = tuple(
+            [str(tree.root)] + sorted((str(v) for v in tree.vertices if v != tree.root), key=str)
+        )
+        mad_schema = _JsonSchemaSpec(
+            name="baseline_sync_mad",
+            first_field="rationale",
+            allowed_vertices=allowed_vertices,
+        )
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
+            messages, temperature=0.0, json_schema_spec=mad_schema
+        )
+
+        def _parse_mad(raw_content: str) -> tuple[str | None, str | None, str]:
+            parsed = extract_json_object(raw_content)
+            r_raw: str | None = None
+            r_res: str | None = None
+            r_rat = ""
+            if parsed is not None:
+                raw_val = parsed.get("vertex_id")
+                if raw_val is not None:
+                    r_raw = json.dumps(raw_val) if isinstance(raw_val, list) else str(raw_val)
+                    r_res = resolve_vertex_id(raw_val, tree)
+                rat_val = parsed.get("rationale")
+                if isinstance(rat_val, str):
+                    r_rat = truncate_words(rat_val, 80)
+            return r_raw, r_res, r_rat
+
+        raw_vertex, resolved, rationale = _parse_mad(content)
+        if resolved is None:
+            repair_prompt = (
+                "Format error: your previous reply was not valid JSON or its vertex_id did not match any vertex in the schema. "
+                "Reply ONLY with ONE valid JSON object with rationale FIRST and vertex_id LAST:\n"
+                '{"rationale": "<brief reasoning>", "vertex_id": "<ONE exact path string or ROOT>"}'
+            )
+            rep_content, p2, c2, lat2, decoding_mode = self._chat_completion_raw(
+                messages
+                + [
+                    {"role": "assistant", "content": content[:400]},
+                    {"role": "user", "content": repair_prompt},
+                ],
+                temperature=0.0,
+                json_schema_spec=mad_schema,
+            )
+            p_tok += p2
+            c_tok += c2
+            lat_ms += lat2
+            rep_raw, rep_res, rep_rat = _parse_mad(rep_content)
+            if rep_raw is not None:
+                raw_vertex = rep_raw
+            if rep_rat:
+                rationale = rep_rat
+            if rep_res is not None:
+                resolved = rep_res
+
+        if resolved is None:
+            parse_error = True
+            vertex_id = str(tree.root)
+            if not rationale:
+                rationale = "fallback: invalid vertex_id from Sync-MAD"
+        else:
+            parse_error = False
+            vertex_id = resolved
+
+        self._log_call(
+            log_context=log_context,
+            phase="sync_mad_r1",
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            raw_vertex=raw_vertex,
+            projected_vertex=vertex_id,
+            parse_error=parse_error,
+            latency_ms=lat_ms,
+            decoding_mode=decoding_mode,
+        )
+        return LLMSyncMADResponse(
+            vertex_id=vertex_id,
+            rationale=rationale,
+            raw_vertex=raw_vertex,
+            parse_error=parse_error,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            latency_ms=lat_ms,
+            decoding_mode=decoding_mode,
+        )
+
+    def llm_bla_claims(
+        self,
+        local_obs: str,
+        claim_slots: Sequence[str],
+        allowed_slot_values: Mapping[str, Sequence[str]],
+        context_schema: str,
+        log_context: Mapping[str, Any] | None = None,
+    ) -> LLMBLAClaimsResponse:
+        """Propose a structured k-claim set for BLA Weak Validity (rationale FIRST, claims LAST)."""
+        k = len(claim_slots)
+        slot_lines = [
+            f"- {slot}: {', '.join(allowed_slot_values.get(slot, ()))[:350]}"
+            for slot in claim_slots
+        ]
+        system_prompt = (
+            "You are a distributed semantic node proposing structured claims for a lattice-agreement protocol.\n"
+            f"Produce exactly {k} structured claims formatted as 'slot:value' for the listed slots.\n"
+            "Output rules:\n"
+            "1. Respond strictly with ONE valid JSON object (write rationale FIRST, then claims LAST) and no extra prose:\n"
+            '   {"rationale": "<concise <= 60 words citing local observation>", "claims": ["slot1:val1", ...]}\n'
+            "2. Use 'slot:unknown' only when local observation provides no signal for that slot."
+        )
+        user_prompt = (
+            f"Domain Schema Context:\n{context_schema}\n\n"
+            "Required Claim Slots:\n"
+            + "\n".join(slot_lines)
+            + f"\n\nLocal Observation:\n{local_obs}\n\n"
+            'Return JSON: {"rationale": "...", "claims": ["slot:value", ...]}'
+        )
+        schema_obj: dict[str, Any] = {
+            "type": "object",
+            "properties": {
+                "rationale": {"type": "string"},
+                "claims": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": k,
+                    "maxItems": k,
+                },
+            },
+            "required": ["rationale", "claims"],
+            "additionalProperties": False,
+        }
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
+            messages,
+            temperature=0.0,
+            custom_schema=("baseline_bla_claims", schema_obj, "json_schema_free"),
+        )
+
+        def _parse_claims(raw_content: str) -> tuple[tuple[str, ...] | None, str]:
+            parsed = extract_json_object(raw_content)
+            rat = ""
+            if parsed is None:
+                return None, rat
+            if isinstance(parsed.get("rationale"), str):
+                rat = truncate_words(parsed["rationale"], 80)
+            raw_claims = parsed.get("claims")
+            if not isinstance(raw_claims, list) or len(raw_claims) == 0:
+                return None, rat
+            cleaned: list[str] = []
+            for idx, item in enumerate(raw_claims[:k]):
+                s = str(item).strip()
+                if not s:
+                    continue
+                if ":" not in s and idx < k:
+                    s = f"{claim_slots[idx]}:{s}"
+                cleaned.append(s)
+            if len(cleaned) != k:
+                return None, rat
+            return tuple(cleaned), rat
+
+        claims, rationale = _parse_claims(content)
+        if claims is None:
+            repair_prompt = (
+                f"Format error: reply ONLY with ONE valid JSON object with rationale FIRST and claims LAST, "
+                f"where claims is a list of exactly {k} 'slot:value' strings for slots {list(claim_slots)}:\n"
+                '{"rationale": "<brief>", "claims": ["slot:value", ...]}'
+            )
+            rep_content, p2, c2, lat2, decoding_mode = self._chat_completion_raw(
+                messages
+                + [
+                    {"role": "assistant", "content": content[:400]},
+                    {"role": "user", "content": repair_prompt},
+                ],
+                temperature=0.0,
+                custom_schema=("baseline_bla_claims", schema_obj, "json_schema_free"),
+            )
+            p_tok += p2
+            c_tok += c2
+            lat_ms += lat2
+            rep_claims, rep_rat = _parse_claims(rep_content)
+            if rep_rat:
+                rationale = rep_rat
+            if rep_claims is not None:
+                claims = rep_claims
+
+        if claims is None:
+            parse_error = True
+            claims = tuple(f"{slot}:unknown" for slot in claim_slots)
+            if not rationale:
+                rationale = "fallback: unparseable claims from BLA"
+        else:
+            parse_error = False
+
+        self._log_call(
+            log_context=log_context,
+            phase="bla_init",
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            raw_vertex="|".join(claims),
+            projected_vertex="|".join(claims),
+            parse_error=parse_error,
+            latency_ms=lat_ms,
+            decoding_mode=decoding_mode,
+        )
+        return LLMBLAClaimsResponse(
+            claims=claims,
+            rationale=rationale,
+            parse_error=parse_error,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            latency_ms=lat_ms,
+            decoding_mode=decoding_mode,
+        )
+
+    def llm_free_diagnosis(
+        self,
+        local_obs: str,
+        dataset: str,
+        log_context: Mapping[str, Any] | None = None,
+    ) -> LLMFreeDiagnosisResponse:
+        """Free-text diagnosis without tree constraints for the H-CSC embedding baseline."""
+        task_desc = (
+            "diagnose the root-cause microservice and failure type from the local telemetry"
+            if dataset == "rcaeval"
+            else "describe the semantic entity category and key attributes from the local text"
+        )
+        system_prompt = (
+            f"You are an independent analysis agent tasked to {task_desc}.\n"
+            "Output rules:\n"
+            "1. Respond strictly with ONE valid JSON object (write evidence FIRST, then diagnosis LAST):\n"
+            '   {"evidence": "<concise <= 60 words citing local signals>", "diagnosis": "<concise <= 40 words free-text conclusion>"}'
+        )
+        user_prompt = (
+            f"Local Observation:\n{local_obs}\n\n"
+            'Return JSON: {"evidence": "...", "diagnosis": "..."}'
+        )
+        schema_obj: dict[str, Any] = {
+            "type": "object",
+            "properties": {
+                "evidence": {"type": "string"},
+                "diagnosis": {"type": "string"},
+            },
+            "required": ["evidence", "diagnosis"],
+            "additionalProperties": False,
+        }
+        content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.0,
+            custom_schema=("baseline_hcsc_free", schema_obj, "json_schema_free"),
+        )
+        parsed = extract_json_object(content)
+        ev_text = ""
+        diag_text = ""
+        if parsed is not None:
+            if isinstance(parsed.get("evidence"), str):
+                ev_text = truncate_words(parsed["evidence"], 80)
+            if isinstance(parsed.get("diagnosis"), str):
+                diag_text = truncate_words(parsed["diagnosis"], 60)
+
+        if not diag_text:
+            parse_error = True
+            diag_text = truncate_words(ev_text or local_obs, 40)
+        else:
+            parse_error = False
+
+        self._log_call(
+            log_context=log_context,
+            phase="hcsc_free",
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            raw_vertex=diag_text[:120],
+            projected_vertex=diag_text[:120],
+            parse_error=parse_error,
+            latency_ms=lat_ms,
+            decoding_mode=decoding_mode,
+        )
+        return LLMFreeDiagnosisResponse(
+            diagnosis=diag_text,
+            evidence=ev_text,
+            parse_error=parse_error,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            latency_ms=lat_ms,
+            decoding_mode=decoding_mode,
+        )
+
+    def embed_texts(
+        self,
+        texts: Sequence[str],
+        embedding_model: str | None = None,
+    ) -> list[list[float]]:
+        """Call OpenAI-compatible /embeddings endpoint for H-CSC embedding baseline."""
+        model_name = embedding_model or os.getenv("LLM_EMBEDDING_MODEL") or "text-embedding-3-small"
+        resp = self._client.embeddings.create(model=model_name, input=list(texts))
+        ordered = sorted(resp.data, key=lambda d: getattr(d, "index", 0))
+        return [list(item.embedding) for item in ordered]
