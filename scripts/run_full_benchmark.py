@@ -2152,7 +2152,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--exclude-ids-from",
         nargs="+",
         default=None,
-        help="One or more Pilot JSONL paths or directories whose sample_ids MUST be excluded (0% holdout leak).",
+        help="One or more Pilot JSONL paths or directories whose sample_ids MUST be excluded (zero holdout leak).",
     )
     parser.add_argument(
         "--no-init-cache",

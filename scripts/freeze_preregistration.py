@@ -45,7 +45,7 @@ def _git_info(repo_root: Path) -> tuple[str, bool]:
         )
         commit = res.stdout.strip()
         st = subprocess.run(
-            ["git", "status", "--porcelain"],
+            ["git", "status", "--porcelain", "--untracked-files=no"],
             cwd=str(repo_root),
             capture_output=True,
             text=True,
@@ -58,11 +58,15 @@ def _git_info(repo_root: Path) -> tuple[str, bool]:
 
 
 def discover_pilot_summary_files(results_root: Path) -> list[Path]:
-    """Find all existing Pilot/smoke summary JSONL files under ``results/``."""
+    """Find all existing Pilot/smoke summary JSONL files under ``results/`` (excluding ``holdout_*`` dirs)."""
     if not results_root.exists():
         return []
     found = sorted(results_root.rglob("*summary*.jsonl"))
-    return [p for p in found if p.is_file()]
+    return [
+        p
+        for p in found
+        if p.is_file() and not any(part.startswith("holdout_") for part in p.parts)
+    ]
 
 
 def create_preregistration_manifest(
@@ -74,6 +78,10 @@ def create_preregistration_manifest(
     distributed_temperature: float = 0.3,
     oracle_temperature: float = 0.0,
     model_id: str | None = None,
+    co_primary_open_models: Sequence[str] = (
+        "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        "deepseek/deepseek-v4.1-flash-1017-free",
+    ),
     env_file: str | Path | None = None,
     rcaeval_dir: str | Path = "data/rcaeval_re2",
     dbpedia_path: str | Path = "data/dbpedia/DBPEDIA_test.csv",
@@ -143,6 +151,7 @@ def create_preregistration_manifest(
         "git_commit_hash": git_commit,
         "git_working_tree_dirty": git_dirty,
         "model_id": resolved_model,
+        "co_primary_open_models": list(co_primary_open_models),
         "temperature": {
             "distributed_honest": float(distributed_temperature),
             "centralized_oracle": float(oracle_temperature),
@@ -240,6 +249,15 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional explicit LLM model ID override (otherwise read from env/.env).",
     )
     parser.add_argument(
+        "--co-primary-open-models",
+        nargs="+",
+        default=[
+            "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+            "deepseek/deepseek-v4.1-flash-1017-free",
+        ],
+        help="Preregistered open-weights co-primary model ID(s) for cross-family replication.",
+    )
+    parser.add_argument(
         "--env-file",
         type=str,
         default=None,
@@ -259,6 +277,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         distributed_temperature=args.distributed_temperature,
         oracle_temperature=args.oracle_temperature,
         model_id=args.model_id,
+        co_primary_open_models=args.co_primary_open_models,
         env_file=args.env_file,
     )
 
