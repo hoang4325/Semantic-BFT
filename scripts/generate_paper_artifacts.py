@@ -1,13 +1,15 @@
-"""Aggregate multi-seed/multi-model ATSA benchmark logs and generate paper tables & figures.
+"""Aggregate multi-seed/multi-model ATSA benchmark logs with rigorous cluster/exact statistics.
 
-Outputs written to ``--out-dir`` (default ``paper_artifacts/``):
-1. ``table_main.tex``: Booktabs LaTeX main comparison table (mean +- std + paired p-values).
-2. ``table_schema_ablation.tex``: Booktabs LaTeX table for "Schema as a Fault-Tolerance Parameter".
-3. ``fig1_pareto_tau.pdf`` & ``.png``: Pareto curve of CPD vs Total Tokens across tau.
-4. ``fig2_luring_frontier.pdf`` & ``.png``: Failure frontier (CPD & Luring Rate) by noise / wrong honest count & f.
-5. ``fig3_schema_ablation.pdf`` & ``.png``: Two-panel (a) T_A vs T_B and (b) ATSA vs BLA vs H-CSC.
-6. ``fig4_slack_comparison.pdf`` & ``.png``: Tight boundary n=3f+1 (strict vs optimistic) vs slack n>=3f+2.
-7. ``error_analysis_candidates.jsonl``: Top 30 curated cases (10 rescues, 10 P1 failures, 10 contrastive).
+Statistical guarantees implemented:
+1. Parallel reporting of **All Samples** AND **Triggered Subset** for ``CPD``, ``Delta_CPD_vs_NR``,
+   and ``Leaf_Acc``.
+2. **Cluster Bootstrap** (10,000 resamples clustered by ``(dataset, sample_id)``) for 95% CIs on
+   ``CPD`` and ``Delta_CPD_vs_NR`` (preventing pseudo-replication across configs/schemas/seeds).
+3. Exact 95% **Clopper-Pearson** binomial confidence intervals for proportions including ``0/N``
+   rates (``Luring_Rate_%``, ``Safety_Viol_%``, ``Agree_Viol_%``).
+4. **Holm-Bonferroni** step-down multiple-testing adjustment across hypothesis tests.
+5. Explicit separation of **Primary ATSA** (``atsa_unbalanced``) from Phase-1 ablations
+   (``atsa_balanced``, ``atsa_no_peer_evidence``, ``atsa_no_projection``) and external baselines.
 """
 
 from __future__ import annotations
@@ -17,7 +19,6 @@ from collections import defaultdict
 import json
 import math
 from pathlib import Path
-import random
 from typing import Any, Mapping, Sequence
 
 import matplotlib
@@ -27,39 +28,50 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy import stats
 
-VARIANT_ORDER = (
-    "atsa_unbalanced",
+PRIMARY_VARIANTS = ("atsa_unbalanced",)
+ABLATION_VARIANTS = (
     "atsa_balanced",
+    "atsa_no_peer_evidence",
+    "atsa_no_projection",
+)
+BASELINE_VARIANTS = (
     "nowak_rybicki_pure",
     "majority_vote",
     "sync_mad",
     "bla_weak_validity",
-    "hcsc_embedding",
+    "embedding_filter_krum_tm",
+    "zscore_heuristic",
     "centralized_oracle",
 )
+VARIANT_ORDER = PRIMARY_VARIANTS + ABLATION_VARIANTS + BASELINE_VARIANTS
 
 VARIANT_DISPLAY = {
-    "atsa_unbalanced": "ATSA (Unbalanced)",
-    "atsa_balanced": "ATSA (Balanced)",
+    "atsa_unbalanced": "ATSA (Primary)",
+    "atsa_balanced": "ATSA-Balanced (Token Compress.)",
+    "atsa_no_peer_evidence": "ATSA w/o Peer Evid. (Self-Refine)",
+    "atsa_no_projection": "ATSA w/o Projection",
     "nowak_rybicki_pure": "Nowak--Rybicki Pure",
     "majority_vote": "Majority Vote",
     "sync_mad": "Sync-MAD",
     "bla_weak_validity": "BLA (Weak Validity)",
-    "hcsc_embedding": "H-CSC (Embedding)",
+    "embedding_filter_krum_tm": "Emb.-Filter (Krum / TM)",
+    "zscore_heuristic": "Z-Score Heuristic (0-LLM)",
     "centralized_oracle": "Centralized Oracle",
 }
 
-# Okabe-Ito colorblind-safe palette
 PALETTE = {
     "atsa_unbalanced": "#0072B2",
     "atsa_balanced": "#009E73",
     "atsa_balanced_1": "#009E73",
     "atsa_balanced_2": "#56B4E9",
+    "atsa_no_peer_evidence": "#999999",
+    "atsa_no_projection": "#F0E442",
     "nowak_rybicki_pure": "#D55E00",
     "majority_vote": "#CC79A7",
     "sync_mad": "#E69F00",
     "bla_weak_validity": "#E69F00",
-    "hcsc_embedding": "#CC79A7",
+    "embedding_filter_krum_tm": "#CC79A7",
+    "zscore_heuristic": "#7F7F7F",
     "centralized_oracle": "#333333",
 }
 
@@ -85,7 +97,7 @@ def _configure_matplotlib() -> None:
 
 
 def load_benchmark_records(results_dirs: Sequence[str | Path]) -> list[dict[str, Any]]:
-    """Load and merge ``full_summary.jsonl`` (or ``pilot_summary.jsonl``) from one or more directories."""
+    """Load and merge ``full_summary.jsonl`` (or ``pilot_summary.jsonl``) from one or more paths."""
     records: list[dict[str, Any]] = []
     for raw_dir in results_dirs:
         p = Path(raw_dir)
@@ -110,6 +122,9 @@ def load_benchmark_records(results_dirs: Sequence[str | Path]) -> list[dict[str,
                     if not s:
                         continue
                     rec = json.loads(s)
+                    # Normalize legacy hcsc_embedding -> embedding_filter_krum_tm
+                    if rec.get("variant") == "hcsc_embedding":
+                        rec["variant"] = "embedding_filter_krum_tm"
                     rec.setdefault("suite", "main")
                     rec.setdefault("wait_mode", "strict")
                     rec.setdefault("noise_level", 0.0)
@@ -117,41 +132,104 @@ def load_benchmark_records(results_dirs: Sequence[str | Path]) -> list[dict[str,
                     rec.setdefault("leaf_acc", 1.0 if float(rec.get("cpd", 0.0)) >= 0.9999 else 0.0)
                     rec.setdefault("deep_wrong_rate", 0.0)
                     rec.setdefault("byzantine_pollution_rate", 0.0)
-                    rec.setdefault("total_tokens", int(rec.get("prompt_tokens", 0)) + int(rec.get("completion_tokens", 0)))
+                    rec.setdefault(
+                        "total_tokens",
+                        int(rec.get("prompt_tokens", 0)) + int(rec.get("completion_tokens", 0)),
+                    )
                     rec.setdefault("source_dir", str(p))
                     records.append(rec)
     return records
 
 
-def paired_significance_tests(
-    diffs: Sequence[float],
-    n_bootstrap: int = 2000,
+# ---------------------------------------------------------------------------
+# Rigorous statistical inference helpers
+# ---------------------------------------------------------------------------
+
+
+def clopper_pearson_ci(k: int, n: int, alpha: float = 0.05) -> tuple[float, float]:
+    """Exact 95% Clopper-Pearson binomial confidence interval (returns fractions in ``[0, 1]``).
+
+    Handles ``0/N`` and ``N/N`` boundary proportions cleanly via the Beta inverse CDF.
+    """
+    if n <= 0:
+        return 0.0, 1.0
+    k_clamped = max(0, min(int(k), int(n)))
+    low = 0.0 if k_clamped == 0 else float(stats.beta.ppf(alpha / 2.0, k_clamped, n - k_clamped + 1))
+    high = (
+        1.0
+        if k_clamped == n
+        else float(stats.beta.ppf(1.0 - alpha / 2.0, k_clamped + 1, n - k_clamped))
+    )
+    return low, high
+
+
+def holm_bonferroni_adjust(p_values: Mapping[str, float]) -> dict[str, float]:
+    """Holm-Bonferroni step-down multiple-comparison adjustment with monotonicity enforcement."""
+    if not p_values:
+        return {}
+    ordered = sorted(p_values.items(), key=lambda kv: (float(kv[1]), kv[0]))
+    m = len(ordered)
+    adjusted: dict[str, float] = {}
+    running_max = 0.0
+    for idx, (key, raw_p) in enumerate(ordered):
+        mult = m - idx
+        adj = min(1.0, max(0.0, float(raw_p)) * mult)
+        running_max = max(running_max, adj)
+        adjusted[key] = running_max
+    return adjusted
+
+
+def cluster_bootstrap_ci(
+    cluster_to_values: Mapping[Any, Sequence[float]],
+    n_bootstrap: int = 10_000,
     seed: int = 42,
 ) -> dict[str, float]:
-    """Compute paired bootstrap two-sided p-value, 95% CI, and Wilcoxon signed-rank p-value."""
-    arr = np.asarray(list(diffs), dtype=np.float64)
-    if arr.size == 0:
+    """Cluster bootstrap (10,000 resamples) over independent ``sample_id`` clusters.
+
+    Aggregates within-cluster means first so correlated observations across tree schemas,
+    quorum configs, or seeds on the same ``sample_id`` are never treated as independent i.i.d. draws.
+    """
+    cluster_keys = sorted(cluster_to_values.keys(), key=str)
+    cluster_means = np.asarray(
+        [float(np.mean(cluster_to_values[k])) for k in cluster_keys if len(cluster_to_values[k]) > 0],
+        dtype=np.float64,
+    )
+    g = int(cluster_means.size)
+    if g == 0:
         return {
-            "n_pairs": 0,
-            "mean_diff": 0.0,
+            "n_clusters": 0,
+            "mean": 0.0,
+            "std": 0.0,
             "ci_low": 0.0,
             "ci_high": 0.0,
             "bootstrap_p": 1.0,
             "wilcoxon_p": 1.0,
         }
 
-    mean_diff = float(np.mean(arr))
+    point_mean = float(np.mean(cluster_means))
+    cluster_std = float(np.std(cluster_means, ddof=1)) if g > 1 else 0.0
+
+    if g == 1:
+        return {
+            "n_clusters": 1,
+            "mean": point_mean,
+            "std": 0.0,
+            "ci_low": point_mean,
+            "ci_high": point_mean,
+            "bootstrap_p": 1.0,
+            "wilcoxon_p": 1.0,
+        }
+
     rng = np.random.default_rng(seed)
-    idx = rng.integers(0, arr.size, size=(n_bootstrap, arr.size))
-    boot_means = np.mean(arr[idx], axis=1)
+    idx = rng.integers(0, g, size=(n_bootstrap, g))
+    boot_means = np.mean(cluster_means[idx], axis=1)
     ci_low = float(np.percentile(boot_means, 2.5))
     ci_high = float(np.percentile(boot_means, 97.5))
-    # Two-sided bootstrap p-value around null hypothesis mean_diff == 0
     p_pos = float(np.mean(boot_means <= 0.0))
     p_neg = float(np.mean(boot_means >= 0.0))
     boot_p = min(1.0, 2.0 * min(p_pos, p_neg))
 
-    non_zero = arr[np.abs(arr) > 1e-12]
+    non_zero = cluster_means[np.abs(cluster_means) > 1e-12]
     if non_zero.size >= 1:
         try:
             _, wilc_p = stats.wilcoxon(non_zero, zero_method="wilcox", alternative="two-sided")
@@ -162,12 +240,31 @@ def paired_significance_tests(
         wilc_p = 1.0
 
     return {
-        "n_pairs": int(arr.size),
-        "mean_diff": mean_diff,
+        "n_clusters": g,
+        "mean": point_mean,
+        "std": cluster_std,
         "ci_low": ci_low,
         "ci_high": ci_high,
         "bootstrap_p": boot_p,
         "wilcoxon_p": wilc_p,
+    }
+
+
+def paired_significance_tests(
+    diffs: Sequence[float],
+    n_bootstrap: int = 10_000,
+    seed: int = 42,
+) -> dict[str, float]:
+    """Convenience wrapper treating each diff entry as its own cluster."""
+    cmap = {i: [float(v)] for i, v in enumerate(diffs)}
+    res = cluster_bootstrap_ci(cmap, n_bootstrap=n_bootstrap, seed=seed)
+    return {
+        "n_pairs": int(res["n_clusters"]),
+        "mean_diff": res["mean"],
+        "ci_low": res["ci_low"],
+        "ci_high": res["ci_high"],
+        "bootstrap_p": res["bootstrap_p"],
+        "wilcoxon_p": res["wilcoxon_p"],
     }
 
 
@@ -187,6 +284,10 @@ def _pair_key(rec: Mapping[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def _cluster_id(rec: Mapping[str, Any]) -> tuple[str, str]:
+    return (str(rec["dataset"]), str(rec["sample_id"]))
+
+
 def _mean_std(vals: Sequence[float]) -> tuple[float, float]:
     if not vals:
         return 0.0, 0.0
@@ -203,23 +304,107 @@ def _latex_escape(text: str) -> str:
     )
 
 
-def _sig_stars(p_val: float, delta: float) -> str:
+def _sig_stars(adj_p: float, delta: float) -> str:
     if delta <= 0.0:
         return ""
-    if p_val < 0.01:
+    if adj_p < 0.01:
         return "^{**}"
-    if p_val < 0.05:
+    if adj_p < 0.05:
         return "^{*}"
     return ""
 
 
+def _summarize_variant_subset(
+    v_recs: list[dict[str, Any]],
+    nr_by_key: Mapping[tuple[Any, ...], float],
+    seed: int = 42,
+) -> dict[str, Any]:
+    if not v_recs:
+        return {
+            "n_runs": 0,
+            "n_clusters": 0,
+            "cpd_ci": cluster_bootstrap_ci({}, seed=seed),
+            "delta_ci": cluster_bootstrap_ci({}, seed=seed),
+            "leaf_pct": 0.0,
+            "deep_wrong_pct": 0.0,
+            "safety_k": 0,
+            "safety_pct": 0.0,
+            "safety_cp": (0.0, 1.0),
+            "agree_k": 0,
+            "agree_pct": 0.0,
+            "agree_cp": (0.0, 1.0),
+            "lured_k": 0,
+            "lured_n": 0,
+            "luring_pct": 0.0,
+            "luring_cp": (0.0, 1.0),
+            "avg_calls": 0.0,
+            "tot_tokens": 0,
+        }
+
+    n_r = len(v_recs)
+    cpd_by_cluster: dict[tuple[str, str], list[float]] = defaultdict(list)
+    delta_by_cluster: dict[tuple[str, str], list[float]] = defaultdict(list)
+    lured_k = 0
+    lured_n = 0
+
+    for r in v_recs:
+        cid = _cluster_id(r)
+        c_val = float(r["cpd"])
+        cpd_by_cluster[cid].append(c_val)
+        pk = _pair_key(r)
+        if pk in nr_by_key:
+            nr_val = nr_by_key[pk]
+            delta_by_cluster[cid].append(c_val - nr_val)
+            lured_n += 1
+            if r.get("variant") != "nowak_rybicki_pure" and c_val < nr_val - 1e-12:
+                lured_k += 1
+
+    cpd_ci = cluster_bootstrap_ci(cpd_by_cluster, n_bootstrap=10_000, seed=seed)
+    delta_ci = cluster_bootstrap_ci(delta_by_cluster, n_bootstrap=10_000, seed=seed + 1)
+
+    safety_k = sum(1 for r in v_recs if r.get("safety_viol"))
+    agree_k = sum(1 for r in v_recs if r.get("agree_viol"))
+    leaf_pct = 100.0 * float(np.mean([float(r.get("leaf_acc", 0.0)) for r in v_recs]))
+    dw_pct = 100.0 * float(np.mean([float(r.get("deep_wrong_rate", 0.0)) for r in v_recs]))
+    avg_calls = float(
+        np.mean(
+            [
+                float(r.get("honest_llm_calls", 0)) / max(1, int(r.get("honest_count", 1)))
+                for r in v_recs
+            ]
+        )
+    )
+    tot_tokens = int(sum(int(r.get("total_tokens", 0)) for r in v_recs))
+
+    return {
+        "n_runs": n_r,
+        "n_clusters": int(cpd_ci["n_clusters"]),
+        "cpd_ci": cpd_ci,
+        "delta_ci": delta_ci,
+        "leaf_pct": leaf_pct,
+        "deep_wrong_pct": dw_pct,
+        "safety_k": safety_k,
+        "safety_pct": 100.0 * safety_k / n_r,
+        "safety_cp": clopper_pearson_ci(safety_k, n_r),
+        "agree_k": agree_k,
+        "agree_pct": 100.0 * agree_k / n_r,
+        "agree_cp": clopper_pearson_ci(agree_k, n_r),
+        "lured_k": lured_k,
+        "lured_n": lured_n,
+        "luring_pct": (100.0 * lured_k / lured_n) if lured_n > 0 else 0.0,
+        "luring_cp": clopper_pearson_ci(lured_k, lured_n) if lured_n > 0 else (0.0, 1.0),
+        "avg_calls": avg_calls,
+        "tot_tokens": tot_tokens,
+    }
+
+
 # ---------------------------------------------------------------------------
-# 1. table_main.tex
+# 1. table_main.tex (Parallel All Samples & Triggered Subset + Cluster CI + CP + Holm)
 # ---------------------------------------------------------------------------
 
 
 def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[str, Any]:
-    """Generate booktabs LaTeX main comparison table across all baselines & ATSA."""
+    """Generate booktabs LaTeX main comparison table with All & Triggered subsets and Holm-Bonferroni."""
     main_recs = [r for r in records if r.get("suite") == "main"]
     if not main_recs:
         main_recs = list(records)
@@ -230,82 +415,150 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
         for r in main_recs
         if r.get("variant") == "nowak_rybicki_pure"
     }
+    # Triggered pair keys: any ATSA variant triggered on that exact paired instance
+    triggered_pair_keys = {
+        _pair_key(r)
+        for r in main_recs
+        if str(r.get("variant", "")).startswith("atsa_") and r.get("triggered")
+    }
+
+    # First pass: compute all stats and collect raw p-values for Holm-Bonferroni adjustment
+    computed: dict[tuple[str, str], dict[str, Any]] = {}
+    raw_p_family: dict[str, float] = {}
+
+    for ds in datasets_present:
+        ds_recs = [r for r in main_recs if str(r["dataset"]) == ds]
+        for var in VARIANT_ORDER:
+            v_all = [r for r in ds_recs if r["variant"] == var]
+            if not v_all:
+                continue
+            v_trig = [r for r in v_all if _pair_key(r) in triggered_pair_keys]
+            st_all = _summarize_variant_subset(v_all, nr_by_key)
+            st_trig = _summarize_variant_subset(v_trig, nr_by_key)
+            computed[(ds, var)] = {"all": st_all, "trig": st_trig}
+
+            if var in PRIMARY_VARIANTS + ABLATION_VARIANTS:
+                d_all = st_all["delta_ci"]
+                p_raw_all = (
+                    max(d_all["bootstrap_p"], d_all["wilcoxon_p"])
+                    if d_all["n_clusters"] >= 5
+                    else d_all["bootstrap_p"]
+                )
+                raw_p_family[f"{ds}/{var}/all"] = p_raw_all
+
+                if st_trig["n_runs"] > 0:
+                    d_tr = st_trig["delta_ci"]
+                    p_raw_tr = (
+                        max(d_tr["bootstrap_p"], d_tr["wilcoxon_p"])
+                        if d_tr["n_clusters"] >= 5
+                        else d_tr["bootstrap_p"]
+                    )
+                    raw_p_family[f"{ds}/{var}/trig"] = p_raw_tr
+
+    holm_adjusted = holm_bonferroni_adjust(raw_p_family)
 
     lines: list[str] = [
         r"\begin{table*}[t]",
         r"\centering",
-        r"\small",
-        r"\caption{Main benchmark comparison across safety, agreement, semantic accuracy (CPD $\text{mean} \pm \text{std}$), leaf accuracy, deep-wrong rate, LLM call budget, and total tokens. Stars denote paired significance vs.\ Nowak--Rybicki Pure ($^{*} p<0.05$, $^{**} p<0.01$, paired bootstrap / Wilcoxon).}",
+        r"\scriptsize",
+        r"\caption{Main benchmark results reporting \textbf{All Samples} and \textbf{Triggered Subset} in parallel. Primary ATSA is separated from Phase-1 ablations and external baselines. 95\% CIs on CPD / $\Delta$CPD use 10,000-resample Cluster Bootstrap by \texttt{sample\_id}; Luring Rate reports exact 95\% Clopper--Pearson CIs; significance stars vs.\ Nowak--Rybicki Pure are Holm--Bonferroni adjusted ($^{*} p_{\text{Holm}}<0.05$, $^{**} p_{\text{Holm}}<0.01$).}",
         r"\label{tab:main_results}",
-        r"\begin{tabular}{llccccccc}",
+        r"\begin{tabular}{llcccccccc}",
         r"\toprule",
-        r"Dataset & Method & Safety Viol. (\%) & Agree Viol. (\%) & CPD ($\uparrow$) & Leaf Acc. (\%) & Deep Wrong (\%) & LLM Calls & Total Tokens \\",
+        r"Dataset & Method & Safety/Agree (\%) & All CPD [95\% CI] & All $\Delta$CPD & All Leaf (\%) & Trig.\ CPD [95\% CI] & Trig.\ $\Delta$CPD / Leaf & Luring [95\% CP] & Calls \\",
         r"\midrule",
     ]
 
-    sig_summary: dict[str, Any] = {}
     for d_idx, ds in enumerate(datasets_present):
-        ds_recs = [r for r in main_recs if str(r["dataset"]) == ds]
         ds_label = "DBpedia" if ds == "dbpedia" else ("RCAEval RE2" if ds == "rcaeval" else _latex_escape(ds))
-        variants_here = [v for v in VARIANT_ORDER if any(r["variant"] == v for r in ds_recs)]
+        groups_ordered = [
+            ("primary", [v for v in PRIMARY_VARIANTS if (ds, v) in computed]),
+            ("ablations", [v for v in ABLATION_VARIANTS if (ds, v) in computed]),
+            ("baselines", [v for v in BASELINE_VARIANTS if (ds, v) in computed]),
+        ]
+        non_empty_groups = [(gname, gvars) for gname, gvars in groups_ordered if gvars]
 
-        for v_idx, var in enumerate(variants_here):
-            v_recs = [r for r in ds_recs if r["variant"] == var]
-            if not v_recs:
-                continue
-            n_r = len(v_recs)
-            safety_pct = 100.0 * sum(1 for r in v_recs if r.get("safety_viol")) / n_r
-            agree_pct = 100.0 * sum(1 for r in v_recs if r.get("agree_viol")) / n_r
+        first_in_ds = True
+        for g_idx, (_gname, gvars) in enumerate(non_empty_groups):
+            for var in gvars:
+                entry = computed[(ds, var)]
+                st_a = entry["all"]
+                st_t = entry["trig"]
 
-            # Compute mean +- std across seeds when multiple seeds exist, else across runs.
-            by_seed: dict[int, list[float]] = defaultdict(list)
-            for r in v_recs:
-                by_seed[int(r["seed"])].append(float(r["cpd"]))
-            if len(by_seed) >= 2:
-                seed_means = [float(np.mean(vs)) for vs in by_seed.values()]
-                cpd_mean, cpd_std = _mean_std(seed_means)
-            else:
-                cpd_mean, cpd_std = _mean_std([float(r["cpd"]) for r in v_recs])
+                ca = st_a["cpd_ci"]
+                da = st_a["delta_ci"]
+                adj_p_a = holm_adjusted.get(f"{ds}/{var}/all", 1.0)
+                stars_a = _sig_stars(adj_p_a, da["mean"]) if var in PRIMARY_VARIANTS + ABLATION_VARIANTS else ""
 
-            leaf_pct = 100.0 * float(np.mean([float(r.get("leaf_acc", 0.0)) for r in v_recs]))
-            dw_pct = 100.0 * float(np.mean([float(r.get("deep_wrong_rate", 0.0)) for r in v_recs]))
-            avg_calls = float(
-                np.mean(
-                    [
-                        float(r.get("honest_llm_calls", 0)) / max(1, int(r.get("honest_count", 1)))
-                        for r in v_recs
-                    ]
+                all_cpd_str = f"${ca['mean']:.3f}$ $[{ca['ci_low']:.3f},{ca['ci_high']:.3f}]$"
+                all_delta_str = (
+                    "--"
+                    if var in ("nowak_rybicki_pure", "centralized_oracle")
+                    else f"${da['mean']:+.3f}{stars_a}$"
                 )
-            )
-            tot_tokens = int(sum(int(r.get("total_tokens", 0)) for r in v_recs))
 
-            stars = ""
-            if var in ("atsa_unbalanced", "atsa_balanced"):
-                diffs = [
-                    float(r["cpd"]) - nr_by_key[_pair_key(r)]
-                    for r in v_recs
-                    if _pair_key(r) in nr_by_key
-                ]
-                sig = paired_significance_tests(diffs)
-                sig_summary[f"{ds}/{var}"] = sig
-                p_eff = max(sig["bootstrap_p"], sig["wilcoxon_p"]) if sig["n_pairs"] >= 5 else sig["bootstrap_p"]
-                stars = _sig_stars(p_eff, sig["mean_diff"])
+                if st_t["n_runs"] > 0 and var != "centralized_oracle":
+                    ct = st_t["cpd_ci"]
+                    dt = st_t["delta_ci"]
+                    adj_p_t = holm_adjusted.get(f"{ds}/{var}/trig", 1.0)
+                    stars_t = _sig_stars(adj_p_t, dt["mean"]) if var in PRIMARY_VARIANTS + ABLATION_VARIANTS else ""
+                    trig_cpd_str = f"${ct['mean']:.3f}$ $[{ct['ci_low']:.3f},{ct['ci_high']:.3f}]$"
+                    trig_dl_str = (
+                        f"$+0.000$ / {st_t['leaf_pct']:.1f}\\%"
+                        if var == "nowak_rybicki_pure"
+                        else f"${dt['mean']:+.3f}{stars_t}$ / {st_t['leaf_pct']:.1f}\\%"
+                    )
+                else:
+                    trig_cpd_str = "--"
+                    trig_dl_str = "--"
 
-            ds_cell = ds_label if v_idx == 0 else ""
-            method_cell = VARIANT_DISPLAY.get(var, _latex_escape(var))
-            if var.startswith("atsa_"):
-                method_cell = r"\textbf{" + method_cell + "}"
-            lines.append(
-                f"{ds_cell} & {method_cell} & {safety_pct:.1f} & {agree_pct:.1f} & "
-                f"${cpd_mean:.3f} \\pm {cpd_std:.3f}{stars}$ & {leaf_pct:.1f} & {dw_pct:.1f} & "
-                f"{avg_calls:.2f} & {tot_tokens:,} \\\\"
-            )
+                if var in ("nowak_rybicki_pure", "centralized_oracle", "zscore_heuristic"):
+                    lure_str = "--"
+                else:
+                    cp_l, cp_h = st_a["luring_cp"]
+                    lure_str = f"{st_a['luring_pct']:.1f}\\% $[{100*cp_l:.1f},{100*cp_h:.1f}]$"
+
+                ds_cell = ds_label if first_in_ds else ""
+                first_in_ds = False
+                m_cell = VARIANT_DISPLAY.get(var, _latex_escape(var))
+                if var in PRIMARY_VARIANTS:
+                    m_cell = r"\textbf{" + m_cell + "}"
+
+                lines.append(
+                    f"{ds_cell} & {m_cell} & {st_a['safety_pct']:.1f} / {st_a['agree_pct']:.1f} & "
+                    f"{all_cpd_str} & {all_delta_str} & {st_a['leaf_pct']:.1f} & "
+                    f"{trig_cpd_str} & {trig_dl_str} & {lure_str} & {st_a['avg_calls']:.2f} \\\\"
+                )
+            if g_idx < len(non_empty_groups) - 1:
+                lines.append(r"\cmidrule(lr){2-10}")
+
         if d_idx < len(datasets_present) - 1:
             lines.append(r"\midrule")
 
     lines.extend([r"\bottomrule", r"\end{tabular}", r"\end{table*}", ""])
     out_path.write_text("\n".join(lines), encoding="utf-8")
-    return sig_summary
+
+    return {
+        "raw_p_values": raw_p_family,
+        "holm_bonferroni_p_values": holm_adjusted,
+        "per_dataset_variant": {
+            f"{ds}/{var}": {
+                "all_n_runs": val["all"]["n_runs"],
+                "all_n_clusters": val["all"]["n_clusters"],
+                "all_cpd_cluster_ci": val["all"]["cpd_ci"],
+                "all_delta_cluster_ci": val["all"]["delta_ci"],
+                "all_leaf_pct": val["all"]["leaf_pct"],
+                "all_safety_clopper_pearson_pct": [100 * x for x in val["all"]["safety_cp"]],
+                "all_luring_clopper_pearson_pct": [100 * x for x in val["all"]["luring_cp"]],
+                "triggered_n_runs": val["trig"]["n_runs"],
+                "triggered_n_clusters": val["trig"]["n_clusters"],
+                "triggered_cpd_cluster_ci": val["trig"]["cpd_ci"],
+                "triggered_delta_cluster_ci": val["trig"]["delta_ci"],
+                "triggered_leaf_pct": val["trig"]["leaf_pct"],
+            }
+            for (ds, var), val in computed.items()
+        },
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -315,19 +568,29 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
 
 def generate_table_schema_ablation(records: list[dict[str, Any]], out_path: Path) -> None:
     """Generate booktabs LaTeX table for 'Schema as a Fault-Tolerance Parameter'."""
+    nr_by_key = {
+        _pair_key(r): float(r["cpd"])
+        for r in records
+        if r.get("variant") == "nowak_rybicki_pure"
+    }
+    triggered_pair_keys = {
+        _pair_key(r)
+        for r in records
+        if str(r.get("variant", "")).startswith("atsa_") and r.get("triggered")
+    }
+
     lines: list[str] = [
         r"\begin{table*}[t]",
         r"\centering",
-        r"\small",
-        r"\caption{Schema as a fault-tolerance parameter. Top: dual RCAEval RE2 tree parameterizations ($T_A$: Fault$\rightarrow$Service vs.\ $T_B$: Service$\rightarrow$Fault). Bottom: schema expressiveness vs.\ strong validity comparing ATSA Tree against BLA Weak Validity ($k=3$ claims) and H-CSC Embedding filtering.}",
+        r"\scriptsize",
+        r"\caption{Schema as a fault-tolerance parameter (reporting All Samples and Triggered Subset). Top: dual RCAEval RE2 tree schemas ($T_A$: Fault$\rightarrow$Service vs.\ $T_B$: Service$\rightarrow$Fault). Bottom: schema expressiveness vs.\ strong validity comparing ATSA Tree against BLA Weak Validity ($k=3$ claims) and Embedding-Filter (Krum/TM).}",
         r"\label{tab:schema_ablation}",
         r"\begin{tabular}{llccccc}",
         r"\toprule",
-        r"Panel / Schema & Method / Attack & Safety Viol. (\%) & Pollution / Filter Fail (\%) & CPD ($\uparrow$) & Leaf Acc. (\%) & Aux. Metric \\",
+        r"Panel / Schema & Method / Attack & Safety Viol.\ [95\% CP] & Pollution / Filter Fail & All CPD / Leaf & Trig.\ CPD / $\Delta$CPD & Encoder / Aux. \\",
         r"\midrule",
     ]
 
-    # Top panel: T_A vs T_B on RCAEval RE2
     rca_recs = [
         r
         for r in records
@@ -337,7 +600,7 @@ def generate_table_schema_ablation(records: list[dict[str, Any]], out_path: Path
     ]
     for sc in ("T_A", "T_B"):
         sc_label = r"$T_A$ (Fault$\rightarrow$Svc)" if sc == "T_A" else r"$T_B$ (Svc$\rightarrow$Fault)"
-        for atk in ("none", "valid_but_wrong_luring"):
+        for atk in ("none", "valid_but_wrong_luring", "adaptive_luring"):
             for var in ("nowak_rybicki_pure", "atsa_unbalanced", "atsa_balanced"):
                 sub = [
                     r
@@ -346,56 +609,70 @@ def generate_table_schema_ablation(records: list[dict[str, Any]], out_path: Path
                 ]
                 if not sub:
                     continue
-                n_r = len(sub)
-                sv = 100.0 * sum(1 for r in sub if r.get("safety_viol")) / n_r
-                cpd_m, cpd_s = _mean_std([float(r["cpd"]) for r in sub])
-                la = 100.0 * float(np.mean([float(r.get("leaf_acc", 0.0)) for r in sub]))
-                trig = 100.0 * sum(1 for r in sub if r.get("triggered")) / n_r
-                atk_lbl = "None" if atk == "none" else "Luring"
+                sub_trig = [r for r in sub if _pair_key(r) in triggered_pair_keys]
+                st_a = _summarize_variant_subset(sub, nr_by_key)
+                st_t = _summarize_variant_subset(sub_trig, nr_by_key)
+                sv_l, sv_h = st_a["safety_cp"]
+                trig_rate = 100.0 * sum(1 for r in sub if r.get("triggered")) / len(sub)
+                atk_lbl = {"none": "None", "valid_but_wrong_luring": "Luring", "adaptive_luring": "Adaptive"}[atk]
+                trig_cell = (
+                    f"${st_t['cpd_ci']['mean']:.3f}$ (${st_t['delta_ci']['mean']:+.3f}$)"
+                    if st_t["n_runs"] > 0
+                    else "--"
+                )
                 lines.append(
-                    f"{sc_label} & {VARIANT_DISPLAY[var]} ({atk_lbl}) & {sv:.1f} & -- & "
-                    f"${cpd_m:.3f} \\pm {cpd_s:.3f}$ & {la:.1f} & Trig={trig:.1f}\\% \\\\"
+                    f"{sc_label} & {VARIANT_DISPLAY[var]} ({atk_lbl}) & "
+                    f"{st_a['safety_pct']:.1f}\\% $[{100*sv_l:.1f},{100*sv_h:.1f}]$ & -- & "
+                    f"${st_a['cpd_ci']['mean']:.3f}$ / {st_a['leaf_pct']:.1f}\\% & {trig_cell} & "
+                    f"Trig={trig_rate:.1f}\\% \\\\"
                 )
 
     lines.append(r"\midrule")
 
-    # Bottom panel: ATSA Tree vs BLA Weak Validity vs H-CSC Embedding (under adversarial attacks)
-    adv_recs = [r for r in records if str(r.get("attack")) != "none"]
-    if not adv_recs:
-        adv_recs = list(records)
+    adv_recs = [r for r in records if str(r.get("attack")) != "none"] or list(records)
     for var, schema_lbl in (
-        ("atsa_balanced", r"Tree (ATSA Balanced)"),
-        ("atsa_unbalanced", r"Tree (ATSA Unbalanced)"),
+        ("atsa_unbalanced", r"Tree (ATSA Primary)"),
+        ("atsa_balanced", r"Tree (ATSA-Balanced)"),
+        ("atsa_no_projection", r"Tree w/o Projection"),
         ("bla_weak_validity", r"Set Lattice (BLA, $k=3$)"),
-        ("hcsc_embedding", r"Free-Text $\mathbb{R}^m$ (H-CSC)"),
+        ("embedding_filter_krum_tm", r"Free-Text $\mathbb{R}^m$ (Krum/TM)"),
     ):
         sub = [r for r in adv_recs if r.get("variant") == var]
         if not sub:
             continue
-        n_r = len(sub)
-        sv = 100.0 * sum(1 for r in sub if r.get("safety_viol")) / n_r
-        cpd_m, cpd_s = _mean_std([float(r["cpd"]) for r in sub])
-        la = 100.0 * float(np.mean([float(r.get("leaf_acc", 0.0)) for r in sub]))
+        sub_trig = [r for r in sub if _pair_key(r) in triggered_pair_keys]
+        st_a = _summarize_variant_subset(sub, nr_by_key)
+        st_t = _summarize_variant_subset(sub_trig, nr_by_key)
+        sv_l, sv_h = st_a["safety_cp"]
 
         if var == "bla_weak_validity":
             poll = 100.0 * float(np.mean([float(r.get("byzantine_pollution_rate", 0.0)) for r in sub]))
-            fail_str = f"{poll:.1f} (Poll.)"
-            aux_str = r"Weak Validity"
-        elif var == "hcsc_embedding":
-            ff = 100.0 * float(
-                np.mean([float(r.get("filter_failure_rate") or 0.0) for r in sub])
-            )
-            hd = float(np.mean([float(r.get("honest_dispersion") or 0.0) for r in sub]))
-            ash = float(np.mean([float(r.get("attack_shift") or 0.0) for r in sub]))
-            fail_str = f"{ff:.1f} (Filter)"
-            aux_str = f"Disp={hd:.2f}, Shift={ash:.2f}"
+            fail_str = f"{poll:.1f}\\% (Poll.)"
+            aux_str = "Weak Validity"
+        elif var == "embedding_filter_krum_tm":
+            ff = 100.0 * float(np.mean([float(r.get("filter_failure_rate") or 0.0) for r in sub]))
+            enc = next((str(r.get("embedding_backend")) for r in sub if r.get("embedding_backend")), "auto")
+            enc_short = _latex_escape(enc.split(":", 1)[-1][:22])
+            map_errs = [
+                float((r.get("extra") or {}).get("mapping_error_rate", 0.0))
+                for r in sub
+            ]
+            me_pct = 100.0 * float(np.mean(map_errs)) if map_errs else 0.0
+            fail_str = f"{ff:.1f}\\% (Filter)"
+            aux_str = f"{enc_short} (MapErr={me_pct:.1f}\\%)"
         else:
-            fail_str = "0.0"
-            aux_str = "Strong Validity"
+            fail_str = "0.0\\%"
+            aux_str = "Strong Validity" if var != "atsa_no_projection" else "No Project()"
 
+        trig_cell = (
+            f"${st_t['cpd_ci']['mean']:.3f}$ (${st_t['delta_ci']['mean']:+.3f}$)"
+            if st_t["n_runs"] > 0
+            else "--"
+        )
         lines.append(
-            f"{schema_lbl} & All Adversarial ($N={n_r}$) & {sv:.1f} & {fail_str} & "
-            f"${cpd_m:.3f} \\pm {cpd_s:.3f}$ & {la:.1f} & {aux_str} \\\\"
+            f"{schema_lbl} & All Adversarial ($N={len(sub)}$) & "
+            f"{st_a['safety_pct']:.1f}\\% $[{100*sv_l:.1f},{100*sv_h:.1f}]$ & {fail_str} & "
+            f"${st_a['cpd_ci']['mean']:.3f}$ / {st_a['leaf_pct']:.1f}\\% & {trig_cell} & {aux_str} \\\\"
         )
 
     lines.extend([r"\bottomrule", r"\end{tabular}", r"\end{table*}", ""])
@@ -408,17 +685,14 @@ def generate_table_schema_ablation(records: list[dict[str, Any]], out_path: Path
 
 
 def generate_fig1_pareto_tau(records: list[dict[str, Any]], out_dir: Path) -> None:
-    pareto_recs = [r for r in records if r.get("suite") == "pareto"]
-    if not pareto_recs:
-        pareto_recs = list(records)
-
+    pareto_recs = [r for r in records if r.get("suite") == "pareto"] or list(records)
     datasets = sorted({str(r["dataset"]) for r in pareto_recs}) or ["all"]
     fig, axes = plt.subplots(1, len(datasets), figsize=(5.4 * len(datasets), 4.0), squeeze=False)
 
     for idx, ds in enumerate(datasets):
         ax = axes[0][idx]
         sub = [r for r in pareto_recs if str(r["dataset"]) == ds] if ds != "all" else pareto_recs
-        taus = sorted({int(r.get("tau", 1)) for r in sub if r["variant"].startswith("atsa_")})
+        taus = sorted({int(r.get("tau", 1)) for r in sub if str(r["variant"]).startswith("atsa_")})
 
         for var, marker in (("atsa_unbalanced", "o"), ("atsa_balanced", "s")):
             xs: list[float] = []
@@ -455,27 +729,21 @@ def generate_fig1_pareto_tau(records: list[dict[str, Any]], out_dir: Path) -> No
                         fontsize=8,
                     )
 
-        nr_recs = [r for r in sub if r["variant"] == "nowak_rybicki_pure"]
-        if nr_recs:
-            nr_cpd = float(np.mean([float(r["cpd"]) for r in nr_recs]))
-            ax.axhline(
-                nr_cpd,
-                linestyle="--",
-                linewidth=1.6,
-                color=PALETTE["nowak_rybicki_pure"],
-                label=f"NR-Pure ({nr_cpd:.3f})",
-            )
-
-        ora_recs = [r for r in sub if r["variant"] == "centralized_oracle"]
-        if ora_recs:
-            ora_cpd = float(np.mean([float(r["cpd"]) for r in ora_recs]))
-            ax.axhline(
-                ora_cpd,
-                linestyle=":",
-                linewidth=1.8,
-                color=PALETTE["centralized_oracle"],
-                label=f"Centralized Oracle ({ora_cpd:.3f})",
-            )
+        for ref_var, ls, lbl_prefix in (
+            ("nowak_rybicki_pure", "--", "NR-Pure"),
+            ("zscore_heuristic", "-.", "Z-Score Heuristic"),
+            ("centralized_oracle", ":", "Centralized Oracle"),
+        ):
+            ref_recs = [r for r in sub if r["variant"] == ref_var]
+            if ref_recs:
+                ref_cpd = float(np.mean([float(r["cpd"]) for r in ref_recs]))
+                ax.axhline(
+                    ref_cpd,
+                    linestyle=ls,
+                    linewidth=1.6,
+                    color=PALETTE[ref_var],
+                    label=f"{lbl_prefix} ({ref_cpd:.3f})",
+                )
 
         ds_title = "DBpedia (3-Level)" if ds == "dbpedia" else ("RCAEval RE2" if ds == "rcaeval" else ds)
         ax.set_title(f"Pareto Frontier: {ds_title}")
@@ -499,10 +767,13 @@ def generate_fig2_luring_frontier(records: list[dict[str, Any]], out_dir: Path) 
     lf_recs = [
         r
         for r in records
-        if r.get("suite") == "luring_frontier" and str(r.get("attack")) == "valid_but_wrong_luring"
+        if r.get("suite") == "luring_frontier"
+        and str(r.get("attack")) in ("valid_but_wrong_luring", "adaptive_luring")
     ]
     if not lf_recs:
-        lf_recs = [r for r in records if str(r.get("attack")) == "valid_but_wrong_luring"]
+        lf_recs = [
+            r for r in records if str(r.get("attack")) in ("valid_but_wrong_luring", "adaptive_luring")
+        ]
     if not lf_recs:
         lf_recs = list(records)
 
@@ -518,21 +789,22 @@ def generate_fig2_luring_frontier(records: list[dict[str, Any]], out_dir: Path) 
     if use_noise_axis:
         x_buckets = noise_vals
         x_label = "Honest Observation Degradation Level"
+
         def _bucket(r: Mapping[str, Any]) -> float:
             return round(float(r.get("noise_level", 0.0)), 4)
     else:
         x_buckets = sorted({int(r.get("honest_wrong_count", 0)) for r in lf_recs}) or [0]
         x_label = "Initial Wrong Honest Nodes in $X_H$"
+
         def _bucket(r: Mapping[str, Any]) -> float:
             return float(int(r.get("honest_wrong_count", 0)))
 
     f_vals = sorted({int(r.get("f", 1)) for r in lf_recs}) or [1]
-    fig, axes = plt.subplots(1, 2, figsize=(10.6, 4.1))
-    ax_cpd, ax_lure = axes
+    fig, (ax_cpd, ax_lure) = plt.subplots(1, 2, figsize=(10.6, 4.1))
 
     series_specs = [
         ("nowak_rybicki_pure", None, "NR-Pure", "^", "--", PALETTE["nowak_rybicki_pure"]),
-        ("atsa_unbalanced", None, "ATSA Unbal.", "o", "-", PALETTE["atsa_unbalanced"]),
+        ("atsa_unbalanced", None, "ATSA Primary", "o", "-", PALETTE["atsa_unbalanced"]),
         ("atsa_balanced", 1, "ATSA Bal. (k=1)", "s", "-", PALETTE["atsa_balanced_1"]),
         ("atsa_balanced", 2, "ATSA Bal. (k=2)", "D", "-.", PALETTE["atsa_balanced_2"]),
     ]
@@ -609,14 +881,13 @@ def generate_fig2_luring_frontier(records: list[dict[str, Any]], out_dir: Path) 
 
 
 # ---------------------------------------------------------------------------
-# 5. Fig 3: Schema Ablation (2 panels: T_A vs T_B, ATSA vs BLA vs H-CSC)
+# 5. Fig 3: Schema Ablation (2 panels: T_A vs T_B, ATSA vs BLA vs Emb.-Filter)
 # ---------------------------------------------------------------------------
 
 
 def generate_fig3_schema_ablation(records: list[dict[str, Any]], out_dir: Path) -> None:
-    fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(11.2, 4.2))
+    fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(11.4, 4.2))
 
-    # Panel (a): T_A vs T_B on RCAEval RE2 (none & valid_but_wrong_luring)
     rca_recs = [r for r in records if str(r.get("dataset")) == "rcaeval"]
     groups = [
         ("T_A", "none", r"$T_A$ (None)"),
@@ -657,12 +928,12 @@ def generate_fig3_schema_ablation(records: list[dict[str, Any]], out_dir: Path) 
     ax_a.set_title(r"(a) Dual Tree Schemas ($T_A$ vs.\ $T_B$) on RCAEval RE2")
     ax_a.legend(loc="best", frameon=True)
 
-    # Panel (b): Safety Viol & Pollution/Filter Failure across ATSA Tree vs BLA vs H-CSC
     adv = [r for r in records if str(r.get("attack")) != "none"] or list(records)
     panel_b_specs = [
-        ("atsa_balanced", "ATSA Tree"),
+        ("atsa_unbalanced", "ATSA Tree"),
+        ("atsa_no_projection", "w/o Project()"),
         ("bla_weak_validity", "BLA (k=3)"),
-        ("hcsc_embedding", "H-CSC (Emb.)"),
+        ("embedding_filter_krum_tm", "Emb. Krum/TM"),
     ]
     x_b = np.arange(len(panel_b_specs))
     sv_vals: list[float] = []
@@ -678,7 +949,7 @@ def generate_fig3_schema_ablation(records: list[dict[str, Any]], out_dir: Path) 
             pf_vals.append(
                 100.0 * float(np.mean([float(r.get("byzantine_pollution_rate", 0.0)) for r in sub]))
             )
-        elif var == "hcsc_embedding":
+        elif var == "embedding_filter_krum_tm":
             pf_vals.append(
                 100.0 * float(np.mean([float(r.get("filter_failure_rate") or 0.0) for r in sub]))
             )
@@ -704,14 +975,14 @@ def generate_fig3_schema_ablation(records: list[dict[str, Any]], out_dir: Path) 
             f"{h_val:.1f}%",
             ha="center",
             va="bottom",
-            fontsize=8,
+            fontsize=7.5,
         )
 
     ax_b.set_xticks(x_b)
-    ax_b.set_xticklabels([s[1] for s in panel_b_specs])
+    ax_b.set_xticklabels([s[1] for s in panel_b_specs], fontsize=8.5)
     ax_b.set_ylim(0.0, 115.0)
     ax_b.set_ylabel("Failure / Violation Rate (%)")
-    ax_b.set_title("(b) Schema Expressiveness vs. Strong Validity")
+    ax_b.set_title("(b) Schema & Projection vs. Strong Validity")
     ax_b.legend(loc="upper left", frameon=True)
 
     fig.tight_layout()
@@ -726,9 +997,7 @@ def generate_fig3_schema_ablation(records: list[dict[str, Any]], out_dir: Path) 
 
 
 def generate_fig4_slack_comparison(records: list[dict[str, Any]], out_dir: Path) -> None:
-    slack_recs = [r for r in records if r.get("suite") == "slack"]
-    if not slack_recs:
-        slack_recs = list(records)
+    slack_recs = [r for r in records if r.get("suite") == "slack"] or list(records)
 
     desired_slots = [
         ("n4_f1", "strict", "4:1\n(strict)"),
@@ -751,7 +1020,11 @@ def generate_fig4_slack_comparison(records: list[dict[str, Any]], out_dir: Path)
     if not present_slots:
         present_slots = sorted(
             {
-                (str(r.get("config_id")), str(r.get("wait_mode", "strict")), f"{r.get('config_id')}\n({r.get('wait_mode', 'strict')})")
+                (
+                    str(r.get("config_id")),
+                    str(r.get("wait_mode", "strict")),
+                    f"{r.get('config_id')}\n({r.get('wait_mode', 'strict')})",
+                )
                 for r in slack_recs
             }
         )
@@ -759,7 +1032,6 @@ def generate_fig4_slack_comparison(records: list[dict[str, Any]], out_dir: Path)
     fig, (ax_trig, ax_cpd) = plt.subplots(1, 2, figsize=(11.6, 4.2))
     x = np.arange(len(present_slots))
 
-    # Panel (a): Phase 1 Trigger Rate (%) for ATSA
     trig_vals: list[float] = []
     clean_trig_vals: list[float] = []
     for cfg_id, wm, _lbl in present_slots:
@@ -791,7 +1063,6 @@ def generate_fig4_slack_comparison(records: list[dict[str, Any]], out_dir: Path)
     ax_trig.set_title(r"(a) Phase-1 Trigger Rate: $n=3f+1$ vs.\ $n \geq 3f+2$")
     ax_trig.legend(loc="best", frameon=True)
 
-    # Panel (b): Mean CPD across configs for NR-pure vs ATSA
     w_c = 0.26
     for i, var in enumerate(("nowak_rybicki_pure", "atsa_unbalanced", "atsa_balanced")):
         means: list[float] = []
@@ -846,11 +1117,13 @@ def generate_error_analysis_candidates(
     mad_by_key = {
         _pair_key(r): r for r in records if r.get("variant") == "sync_mad"
     }
+    self_by_key = {
+        _pair_key(r): r for r in records if r.get("variant") == "atsa_no_peer_evidence"
+    }
     atsa_recs = [
-        r for r in records if r.get("variant") in ("atsa_balanced", "atsa_unbalanced")
+        r for r in records if r.get("variant") in ("atsa_unbalanced", "atsa_balanced")
     ]
 
-    # Bucket 1: Top 10 deepest Phase 1 rescues (largest positive CPD(ATSA) - CPD(NR))
     rescue_pool: list[tuple[float, dict[str, Any]]] = []
     for r in atsa_recs:
         pk = _pair_key(r)
@@ -859,6 +1132,7 @@ def generate_error_analysis_candidates(
             continue
         gain = float(r["cpd"]) - float(nr["cpd"])
         if gain > 1e-6:
+            sr = self_by_key.get(pk)
             rescue_pool.append(
                 (
                     gain,
@@ -874,6 +1148,7 @@ def generate_error_analysis_candidates(
                         "seed": r["seed"],
                         "ground_truth": r.get("ground_truth"),
                         "nr_cpd": nr["cpd"],
+                        "self_refine_cpd": sr["cpd"] if sr else None,
                         "atsa_cpd": r["cpd"],
                         "lca_init_depth": r.get("lca_init_depth"),
                         "lca_xprime_depth": r.get("lca_xprime_depth"),
@@ -894,7 +1169,6 @@ def generate_error_analysis_candidates(
         if len(top_rescues) >= 10:
             break
 
-    # Bucket 2: Top 10 Phase 1 failures (triggered but fell back to LCA / phase1_failure=True)
     fail_pool: list[tuple[float, dict[str, Any]]] = []
     for r in atsa_recs:
         if r.get("triggered") and r.get("phase1_failure"):
@@ -935,10 +1209,7 @@ def generate_error_analysis_candidates(
         if len(top_failures) >= 10:
             break
 
-    # Bucket 3: Top 10 contrastive cases (T_A vs T_B gap OR Sync-MAD safety/luring failure vs safe ATSA)
     contrast_pool: list[tuple[float, dict[str, Any]]] = []
-
-    # 3a. Sync-MAD unsafe/lured while ATSA stayed safe
     for r in atsa_recs:
         pk = _pair_key(r)
         mad = mad_by_key.get(pk)
@@ -972,13 +1243,12 @@ def generate_error_analysis_candidates(
                 )
             )
 
-    # 3b. RCAEval T_A vs T_B schema gap on the same incident
     by_incident: dict[tuple[Any, ...], dict[str, dict[str, Any]]] = defaultdict(dict)
     for r in atsa_recs:
         if r.get("dataset") == "rcaeval" and r.get("schema_name") in ("T_A", "T_B"):
             ik = (r["sample_id"], r["config_id"], r["attack"], r["variant"], r["seed"])
             by_incident[ik][str(r["schema_name"])] = r
-    for ik, sc_map in by_incident.items():
+    for _ik, sc_map in by_incident.items():
         if "T_A" in sc_map and "T_B" in sc_map:
             ra, rb = sc_map["T_A"], sc_map["T_B"]
             gap = abs(float(rb["cpd"]) - float(ra["cpd"]))
@@ -1031,7 +1301,7 @@ def generate_all_artifacts(
     results_dirs: Sequence[str | Path],
     out_dir: str | Path = "paper_artifacts",
 ) -> dict[str, Any]:
-    """Generate all 2 LaTeX tables, 4 figure pairs (PDF+PNG), and error analysis JSONL."""
+    """Generate LaTeX tables, figures, error analysis JSONL, and statistical_report.json."""
     _configure_matplotlib()
     records = load_benchmark_records(results_dirs)
     if not records:
@@ -1050,10 +1320,31 @@ def generate_all_artifacts(
         records, out_path / "error_analysis_candidates.jsonl"
     )
 
+    atsa_p1 = [r for r in records if str(r.get("variant", "")).startswith("atsa_")]
+    lemma3_elig = [r for r in atsa_p1 if r.get("lca_honest_ge_tau")]
+    lemma3_viol = sum(1 for r in lemma3_elig if r.get("triggered"))
+    lemma3_spam_viol = sum(
+        1 for r in lemma3_elig if r.get("attack") == "trigger_spam" and r.get("triggered")
+    )
+
+    stat_report = {
+        "records_loaded": len(records),
+        "lemma3_falsifiable_check": {
+            "eligible_lca_ge_tau_runs": len(lemma3_elig),
+            "triggers_when_lca_ge_tau": lemma3_viol,
+            "triggers_when_lca_ge_tau_trigger_spam": lemma3_spam_viol,
+        },
+        **sig_summary,
+    }
+    (out_path / "statistical_report.json").write_text(
+        json.dumps(stat_report, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+
     generated_files = sorted(str(p.name) for p in out_path.iterdir() if p.is_file())
     print(
         f"[artifacts] Generated {len(generated_files)} files in '{out_path.resolve()}' "
-        f"from {len(records)} records ({len(candidates)} error-analysis candidates).",
+        f"from {len(records)} records ({len(candidates)} error-analysis candidates; "
+        f"triggers_when_lca_ge_tau={lemma3_viol}).",
         flush=True,
     )
     return {
@@ -1061,13 +1352,14 @@ def generate_all_artifacts(
         "out_dir": str(out_path),
         "files": generated_files,
         "significance": sig_summary,
+        "lemma3_check": stat_report["lemma3_falsifiable_check"],
         "error_analysis_count": len(candidates),
     }
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Generate publication LaTeX tables, high-res PDF/PNG figures, and error analysis JSONL."
+        description="Generate publication LaTeX tables, high-res PDF/PNG figures, and cluster/exact statistics."
     )
     parser.add_argument(
         "--results-dirs",
@@ -1079,7 +1371,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--out-dir",
         type=str,
         default="paper_artifacts",
-        help="Output directory for LaTeX tables, figures, and error analysis candidates.",
+        help="Output directory for LaTeX tables, figures, and statistical report.",
     )
     return parser.parse_args(argv)
 

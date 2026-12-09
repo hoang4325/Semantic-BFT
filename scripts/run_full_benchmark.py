@@ -1,15 +1,14 @@
-"""Full publication benchmark runner supporting suites, multi-model configs, and 2-level caching.
+"""Full publication benchmark runner supporting suites, ablations, holdout exclusion, and 2-level caching.
 
-Suites:
-- ``main``: ATSA (unbalanced, balanced) vs all 6 baselines (NR-pure, Majority Vote,
-  Sync-MAD, BLA Weak Validity, H-CSC Embedding, Centralized Oracle).
-- ``pareto``: Sweeps ``tau = h, h-1, ..., 1`` reusing 100% of ``init_cache`` and ``refine_cache``
-  so ``tau < h`` incurs 0 new LLM calls when ``tau = h`` is already cached.
-- ``attacks``: All 5 scenarios (none, out_of_hull, valid_but_wrong_luring, equivocation, trigger_spam).
-- ``slack``: Tight boundary n=3f+1 (4:1, 7:2 in strict & optimistic) vs slack n>=3f+2 (5:1, 7:1, 8:2, 10:2).
-- ``luring_frontier``: Sweeps honest observation degradation noise & f in {1, 2} across
-  nowak_rybicki_pure, atsa_unbalanced, and atsa_balanced (max_per_branch=1, 2).
-- ``all``: Runs all five suites sequentially into the shared results directory.
+Seed semantics (documented in CLI & startup logs):
+- ``--sample-seed`` (defaults to ``seeds[0]``): fixes dataset stratified sampling so every seed in
+  ``--seeds`` evaluates the exact same holdout benchmark instances (paired multi-seed design).
+- Each ``seed`` in ``--seeds``: controls (a) DBpedia partial-observation shard permutation,
+  (b) ``AsyncNetwork`` virtual-clock message delivery delays and ``adversarial_async`` asymmetric
+  quorum slices, (c) ``filter_safe_evidence`` balanced tie-breaking RNG, and (d) Byzantine
+  equivocation target shuffling.
+- ``--no-init-cache``: bypasses reading LLM caches (``init_cache``, ``refine_cache``, ``bla_cache``,
+  ``oracle_cache``) so each seed performs independent live LLM calls to measure inference variance.
 """
 
 from __future__ import annotations
@@ -26,7 +25,7 @@ import random
 import sys
 import threading
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 import zlib
 
 import yaml
@@ -42,15 +41,17 @@ from src.baselines import (
     compute_tree_accuracy_metrics,
     run_bla_weak_validity,
     run_centralized_oracle,
-    run_hcsc_embedding,
+    run_embedding_filter_krum_tm,
     run_majority_vote,
     run_sync_mad,
+    run_zscore_heuristic,
 )
 from src.datasets import (
     BenchmarkSample,
     assign_rcaeval_agent_observations,
     build_partial_observations,
     load_dbpedia_samples,
+    load_excluded_sample_ids,
     load_rcaeval_samples,
     split_into_units,
 )
@@ -62,8 +63,16 @@ ALL_ATTACKS: tuple[AttackName, ...] = (
     "none",
     "out_of_hull",
     "valid_but_wrong_luring",
+    "adaptive_luring",
     "equivocation",
     "trigger_spam",
+)
+ATSA_FAMILY_VARIANTS = (
+    "nowak_rybicki_pure",
+    "atsa_unbalanced",
+    "atsa_balanced",
+    "atsa_no_peer_evidence",
+    "atsa_no_projection",
 )
 
 
@@ -312,7 +321,7 @@ def build_local_observations(
     seed: int,
     noise_level: float = 0.0,
 ) -> dict[int, str]:
-    """Build local observations per honest node; ``noise_level > 0`` weakens a fraction of real shards."""
+    """Build local observations for the ``|H| = n - f`` honest nodes (identical across ``none`` & attacks)."""
     if sample.dataset == "dbpedia":
         masked = str(sample.metadata["masked_text"])
         obs_map = build_partial_observations(masked, honest_ids, seed=seed)
@@ -326,7 +335,6 @@ def build_local_observations(
     if noise_level <= 0.0:
         return obs_map
 
-    # Degrade floor(noise_level * |H|) honest nodes' real observations by truncating informative lines/units.
     rng = random.Random(seed * 97 + int(round(noise_level * 1000)))
     k_noisy = min(len(honest_ids), max(1, int(round(noise_level * len(honest_ids)))))
     noisy_nodes = set(rng.sample(list(honest_ids), k_noisy))
@@ -338,13 +346,11 @@ def build_local_observations(
         if sample.dataset == "dbpedia":
             units = split_into_units(txt)
             if len(units) >= 2:
-                # Keep only the shortest/weakest sentence from this real shard.
                 degraded[nid] = min(units, key=len)
             else:
                 words = txt.split()
                 degraded[nid] = " ".join(words[: max(6, len(words) // 3)])
         else:
-            # RCAEval: strip the highest-zscore anomaly lines to simulate degraded local telemetry.
             lines = [ln for ln in txt.splitlines() if ln.strip()]
             header = lines[:2]
             body = lines[2:]
@@ -363,9 +369,10 @@ def build_local_observations(
 class BenchmarkCacheStore:
     """Persistent thread-safe JSONL cache store (init, refine, attack, oracle, bla)."""
 
-    def __init__(self, results_dir: Path) -> None:
+    def __init__(self, results_dir: Path, enabled: bool = True) -> None:
         self.results_dir = results_dir
         self.results_dir.mkdir(parents=True, exist_ok=True)
+        self.enabled = enabled
         self.lock = threading.Lock()
 
         self.init_path = results_dir / "init_cache.jsonl"
@@ -380,7 +387,8 @@ class BenchmarkCacheStore:
         self.oracle_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
         self.bla_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
 
-        self._load_all()
+        if self.enabled:
+            self._load_all()
 
     def _load_all(self) -> None:
         for r in _load_jsonl(self.init_path):
@@ -452,50 +460,70 @@ class BenchmarkCacheStore:
             self.bla_cache[k] = r
 
     def get_init(self, key: tuple[Any, ...]) -> dict[str, Any] | None:
+        if not self.enabled:
+            return None
         with self.lock:
             return self.init_cache.get(key)
 
     def put_init(self, key: tuple[Any, ...], rec: dict[str, Any]) -> None:
+        if not self.enabled:
+            return
         with self.lock:
             if key not in self.init_cache:
                 self.init_cache[key] = rec
                 _append_jsonl(self.init_path, rec)
 
     def get_refine(self, key: tuple[Any, ...]) -> dict[str, Any] | None:
+        if not self.enabled:
+            return None
         with self.lock:
             return self.refine_cache.get(key)
 
     def put_refine(self, key: tuple[Any, ...], rec: dict[str, Any]) -> None:
+        if not self.enabled:
+            return
         with self.lock:
             if key not in self.refine_cache:
                 self.refine_cache[key] = rec
                 _append_jsonl(self.refine_path, rec)
 
     def get_attack(self, key: tuple[Any, ...]) -> dict[str, Any] | None:
+        if not self.enabled:
+            return None
         with self.lock:
             return self.attack_cache.get(key)
 
     def put_attack(self, key: tuple[Any, ...], rec: dict[str, Any]) -> None:
+        if not self.enabled:
+            return
         with self.lock:
             if key not in self.attack_cache:
                 self.attack_cache[key] = rec
                 _append_jsonl(self.attack_path, rec)
 
     def get_oracle(self, key: tuple[Any, ...]) -> dict[str, Any] | None:
+        if not self.enabled:
+            return None
         with self.lock:
             return self.oracle_cache.get(key)
 
     def put_oracle(self, key: tuple[Any, ...], rec: dict[str, Any]) -> None:
+        if not self.enabled:
+            return
         with self.lock:
             if key not in self.oracle_cache:
                 self.oracle_cache[key] = rec
                 _append_jsonl(self.oracle_path, rec)
 
     def get_bla(self, key: tuple[Any, ...]) -> dict[str, Any] | None:
+        if not self.enabled:
+            return None
         with self.lock:
             return self.bla_cache.get(key)
 
     def put_bla(self, key: tuple[Any, ...], rec: dict[str, Any]) -> None:
+        if not self.enabled:
+            return
         with self.lock:
             if key not in self.bla_cache:
                 self.bla_cache[key] = rec
@@ -523,6 +551,9 @@ class SuiteTask:
 
 
 def _summary_key(rec: Mapping[str, Any]) -> tuple[Any, ...]:
+    var_norm = str(rec["variant"])
+    if var_norm == "hcsc_embedding":
+        var_norm = "embedding_filter_krum_tm"
     return (
         str(rec["suite"]),
         str(rec["dataset"]),
@@ -532,7 +563,7 @@ def _summary_key(rec: Mapping[str, Any]) -> tuple[Any, ...]:
         str(rec["wait_mode"]),
         int(rec["tau"]),
         str(rec["attack"]),
-        str(rec["variant"]),
+        var_norm,
         rec.get("max_per_branch"),
         int(rec["seed"]),
         str(rec["model_tag"]),
@@ -545,27 +576,45 @@ def _load_samples_for_suite(
     rcaeval_schema: str,
     dbpedia_limit: int,
     rcaeval_limit: int,
-    seed: int,
+    sample_seed: int,
     dbpedia_path: str | Path,
     rcaeval_dir: str | Path,
     obs_cache_path: Path,
+    exclude_sample_ids: set[str],
 ) -> list[BenchmarkSample]:
     samples: list[BenchmarkSample] = []
     if dataset in ("dbpedia", "both"):
-        _, db_s = load_dbpedia_samples(csv_path=dbpedia_path, limit=dbpedia_limit, seed=seed)
+        _, db_s = load_dbpedia_samples(
+            csv_path=dbpedia_path,
+            limit=dbpedia_limit,
+            seed=sample_seed,
+            exclude_sample_ids=exclude_sample_ids,
+        )
         samples.extend(db_s)
     if dataset in ("rcaeval", "both"):
         schemas = ("T_A", "T_B") if rcaeval_schema == "both" else (rcaeval_schema,)
         loaded = load_rcaeval_samples(
             root_dir=rcaeval_dir,
             limit=rcaeval_limit,
-            seed=seed,
+            seed=sample_seed,
             schemas=schemas,
             obs_cache_path=obs_cache_path,
+            exclude_sample_ids=exclude_sample_ids,
         )
         for sc in schemas:
             samples.extend(loaded[sc][1])
     return samples
+
+
+def _variants_for_sample(
+    base_variants: Sequence[tuple[str, int | None]],
+    sample: BenchmarkSample,
+    include_zscore_on_rcaeval: bool = False,
+) -> tuple[tuple[str, int | None], ...]:
+    out = list(base_variants)
+    if include_zscore_on_rcaeval and sample.dataset == "rcaeval":
+        out.append(("zscore_heuristic", None))
+    return tuple(out)
 
 
 def _build_tasks_for_suite(
@@ -576,10 +625,12 @@ def _build_tasks_for_suite(
     configs_override: list[QuorumSpec] | None,
     attacks_override: list[AttackName] | None,
     seeds: list[int],
+    sample_seed: int,
     max_per_branch: int,
     dbpedia_path: str | Path,
     rcaeval_dir: str | Path,
     obs_cache_path: Path,
+    exclude_sample_ids: set[str],
 ) -> list[SuiteTask]:
     tasks: list[SuiteTask] = []
 
@@ -591,21 +642,33 @@ def _build_tasks_for_suite(
             "none",
             "out_of_hull",
             "valid_but_wrong_luring",
+            "adaptive_luring",
         ]
-        variants: tuple[tuple[str, int | None], ...] = (
+        base_variants: tuple[tuple[str, int | None], ...] = (
             ("nowak_rybicki_pure", None),
             ("atsa_unbalanced", None),
             ("atsa_balanced", max_per_branch),
+            ("atsa_no_peer_evidence", None),
+            ("atsa_no_projection", None),
             ("majority_vote", None),
             ("sync_mad", None),
             ("bla_weak_validity", None),
-            ("hcsc_embedding", None),
+            ("embedding_filter_krum_tm", None),
             ("centralized_oracle", None),
         )
         samples = _load_samples_for_suite(
-            dataset, rcaeval_schema, db_lim, rca_lim, seeds[0], dbpedia_path, rcaeval_dir, obs_cache_path
+            dataset,
+            rcaeval_schema,
+            db_lim,
+            rca_lim,
+            sample_seed,
+            dbpedia_path,
+            rcaeval_dir,
+            obs_cache_path,
+            exclude_sample_ids,
         )
         for sample in samples:
+            v_tuple = _variants_for_sample(base_variants, sample, include_zscore_on_rcaeval=True)
             for sd in seeds:
                 for qcfg in cfgs:
                     for atk in atks:
@@ -619,7 +682,7 @@ def _build_tasks_for_suite(
                                 wait_mode="strict",
                                 tau=sample.tree.height,
                                 noise_level=0.0,
-                                variants=variants,
+                                variants=v_tuple,
                             )
                         )
         return tasks
@@ -629,18 +692,26 @@ def _build_tasks_for_suite(
         rca_lim = limit_override if limit_override is not None else 25
         cfgs = configs_override or [QuorumSpec(5, 1), QuorumSpec(7, 1)]
         atks = attacks_override or ["none", "valid_but_wrong_luring"]
-        variants = (
+        base_variants = (
             ("nowak_rybicki_pure", None),
             ("atsa_unbalanced", None),
             ("atsa_balanced", max_per_branch),
             ("centralized_oracle", None),
         )
         samples = _load_samples_for_suite(
-            dataset, rcaeval_schema, db_lim, rca_lim, seeds[0], dbpedia_path, rcaeval_dir, obs_cache_path
+            dataset,
+            rcaeval_schema,
+            db_lim,
+            rca_lim,
+            sample_seed,
+            dbpedia_path,
+            rcaeval_dir,
+            obs_cache_path,
+            exclude_sample_ids,
         )
         for sample in samples:
             h = sample.tree.height
-            # Run tau = h FIRST, then h-1 .. 1 so every tau < h hits refine_cache with 0 new LLM calls!
+            v_tuple = _variants_for_sample(base_variants, sample, include_zscore_on_rcaeval=True)
             tau_schedule = list(range(h, 0, -1))
             for sd in seeds:
                 for qcfg in cfgs:
@@ -656,7 +727,7 @@ def _build_tasks_for_suite(
                                     wait_mode="strict",
                                     tau=tau_val,
                                     noise_level=0.0,
-                                    variants=variants,
+                                    variants=v_tuple,
                                 )
                             )
         return tasks
@@ -666,17 +737,27 @@ def _build_tasks_for_suite(
         rca_lim = limit_override if limit_override is not None else 25
         cfgs = configs_override or [QuorumSpec(5, 1), QuorumSpec(8, 2)]
         atks = attacks_override or list(ALL_ATTACKS)
-        variants = (
+        base_variants = (
             ("nowak_rybicki_pure", None),
             ("atsa_unbalanced", None),
             ("atsa_balanced", max_per_branch),
+            ("atsa_no_peer_evidence", None),
+            ("atsa_no_projection", None),
             ("majority_vote", None),
             ("sync_mad", None),
             ("bla_weak_validity", None),
-            ("hcsc_embedding", None),
+            ("embedding_filter_krum_tm", None),
         )
         samples = _load_samples_for_suite(
-            dataset, rcaeval_schema, db_lim, rca_lim, seeds[0], dbpedia_path, rcaeval_dir, obs_cache_path
+            dataset,
+            rcaeval_schema,
+            db_lim,
+            rca_lim,
+            sample_seed,
+            dbpedia_path,
+            rcaeval_dir,
+            obs_cache_path,
+            exclude_sample_ids,
         )
         for sample in samples:
             for sd in seeds:
@@ -692,7 +773,7 @@ def _build_tasks_for_suite(
                                 wait_mode="strict",
                                 tau=sample.tree.height,
                                 noise_level=0.0,
-                                variants=variants,
+                                variants=base_variants,
                             )
                         )
         return tasks
@@ -708,19 +789,26 @@ def _build_tasks_for_suite(
             QuorumSpec(8, 2),
             QuorumSpec(10, 2),
         ]
-        atks = attacks_override or ["none", "valid_but_wrong_luring"]
-        variants = (
+        atks = attacks_override or ["none", "valid_but_wrong_luring", "adaptive_luring"]
+        base_variants = (
             ("nowak_rybicki_pure", None),
             ("atsa_unbalanced", None),
             ("atsa_balanced", max_per_branch),
         )
         samples = _load_samples_for_suite(
-            dataset, rcaeval_schema, db_lim, rca_lim, seeds[0], dbpedia_path, rcaeval_dir, obs_cache_path
+            dataset,
+            rcaeval_schema,
+            db_lim,
+            rca_lim,
+            sample_seed,
+            dbpedia_path,
+            rcaeval_dir,
+            obs_cache_path,
+            exclude_sample_ids,
         )
         for sample in samples:
             for sd in seeds:
                 for qcfg in cfgs:
-                    # Tight boundary n == 3f + 1 runs BOTH strict and optimistic wait_mode.
                     wmodes: tuple[WaitMode, ...] = (
                         ("strict", "optimistic")
                         if qcfg.n == 3 * qcfg.f + 1
@@ -738,7 +826,7 @@ def _build_tasks_for_suite(
                                     wait_mode=wm,
                                     tau=sample.tree.height,
                                     noise_level=0.0,
-                                    variants=variants,
+                                    variants=base_variants,
                                 )
                             )
         return tasks
@@ -752,8 +840,8 @@ def _build_tasks_for_suite(
             QuorumSpec(8, 2),
             QuorumSpec(10, 2),
         ]
-        atks = attacks_override or ["none", "valid_but_wrong_luring"]
-        variants = (
+        atks = attacks_override or ["none", "valid_but_wrong_luring", "adaptive_luring"]
+        base_variants = (
             ("nowak_rybicki_pure", None),
             ("atsa_unbalanced", None),
             ("atsa_balanced", 1),
@@ -761,7 +849,15 @@ def _build_tasks_for_suite(
         )
         noise_levels = (0.0, 0.25, 0.50)
         samples = _load_samples_for_suite(
-            dataset, rcaeval_schema, db_lim, rca_lim, seeds[0], dbpedia_path, rcaeval_dir, obs_cache_path
+            dataset,
+            rcaeval_schema,
+            db_lim,
+            rca_lim,
+            sample_seed,
+            dbpedia_path,
+            rcaeval_dir,
+            obs_cache_path,
+            exclude_sample_ids,
         )
         for sample in samples:
             for sd in seeds:
@@ -778,7 +874,7 @@ def _build_tasks_for_suite(
                                     wait_mode="strict",
                                     tau=sample.tree.height,
                                     noise_level=nl,
-                                    variants=variants,
+                                    variants=base_variants,
                                 )
                             )
         return tasks
@@ -794,9 +890,12 @@ def run_full_benchmark(
     configs: list[QuorumSpec] | None = None,
     attacks: list[AttackName] | None = None,
     seeds: list[int] | None = None,
+    sample_seed: int | None = None,
     max_per_branch: int = 2,
     embedding_backend: str = "auto",
     hcsc_free_llm: bool = False,
+    exclude_ids_from: Iterable[str | Path] | None = None,
+    no_init_cache: bool = False,
     resume: bool = False,
     results_dir: str | Path = "results/full_benchmark",
     dbpedia_path: str | Path = "data/dbpedia/DBPEDIA_test.csv",
@@ -806,7 +905,7 @@ def run_full_benchmark(
     heterogeneous_config: str | Path | None = None,
     llm_client: LLMClient | None = None,
 ) -> dict[str, Any]:
-    """Run one or all publication benchmark suites with full multi-layer caching."""
+    """Run one or all publication benchmark suites with holdout exclusion and falsifiable checks."""
     if suite not in SUITE_CHOICES:
         raise ValueError(f"Unsupported suite {suite!r}; choices: {SUITE_CHOICES}.")
     if concurrency < 1:
@@ -815,6 +914,9 @@ def run_full_benchmark(
         raise ValueError(f"max_per_branch must be >= 1, got {max_per_branch}.")
 
     seed_list = seeds if seeds else [42, 43, 44]
+    eff_sample_seed = sample_seed if sample_seed is not None else seed_list[0]
+    excluded_ids = load_excluded_sample_ids(exclude_ids_from) if exclude_ids_from else set()
+
     res_dir = Path(results_dir)
     res_dir.mkdir(parents=True, exist_ok=True)
     summary_path = res_dir / "full_summary.jsonl"
@@ -828,7 +930,7 @@ def run_full_benchmark(
         heterogeneous_config=heterogeneous_config,
         injected_client=llm_client,
     )
-    caches = BenchmarkCacheStore(res_dir)
+    caches = BenchmarkCacheStore(res_dir, enabled=(not no_init_cache))
 
     suites_to_run = (
         ("main", "pareto", "attacks", "slack", "luring_frontier")
@@ -848,12 +950,20 @@ def run_full_benchmark(
                 configs_override=configs,
                 attacks_override=attacks,
                 seeds=seed_list,
+                sample_seed=eff_sample_seed,
                 max_per_branch=max_per_branch,
                 dbpedia_path=dbpedia_path,
                 rcaeval_dir=rcaeval_dir,
                 obs_cache_path=obs_cache_path,
+                exclude_sample_ids=excluded_ids,
             )
         )
+
+    # Hard verification: zero overlap between loaded benchmark samples and excluded Pilot IDs.
+    loaded_ids = {t.sample.sample_id for t in all_tasks}
+    leaked_ids = loaded_ids & excluded_ids
+    if leaked_ids:
+        raise AssertionError(f"Pilot holdout leak detected for sample_id(s): {sorted(leaked_ids)}")
 
     existing_records: list[dict[str, Any]] = []
     completed_keys: set[tuple[Any, ...]] = set()
@@ -888,9 +998,10 @@ def run_full_benchmark(
     total_tasks = len(all_tasks)
 
     print(
-        f"[benchmark] Suite={suite} | tasks={total_tasks} | seeds={seed_list} | "
-        f"model={client_pool.model_tag} | concurrency={concurrency} | "
-        f"results_dir={res_dir}",
+        f"[benchmark] Suite={suite} | tasks={total_tasks} | sample_seed={eff_sample_seed} "
+        f"(stratified corpus) | protocol_seeds={seed_list} (shards+async+equivocation) | "
+        f"no_init_cache={no_init_cache} | excluded_pilot_ids={len(excluded_ids)} | "
+        f"model={client_pool.model_tag} | concurrency={concurrency} | results_dir={res_dir}",
         flush=True,
     )
 
@@ -904,7 +1015,6 @@ def run_full_benchmark(
         model_tag = client_pool.model_tag
         nl_round = round(float(task.noise_level), 4)
 
-        # Quick skip if every variant in this task is already completed under --resume.
         with summary_lock:
             pending_variants = [
                 (vname, mpb)
@@ -943,7 +1053,8 @@ def run_full_benchmark(
             sample, honest_ids, seed=(task.seed * 31 + sample_hash), noise_level=task.noise_level
         )
 
-        # 1. Shared LLM_Init (cached across all protocols, attacks, tau values, and wait modes).
+        # 1. Shared LLM_Init (or fresh live calls when --no-init-cache is set).
+        needs_llm_init = any(vname != "zscore_heuristic" and vname != "centralized_oracle" for vname, _ in pending_variants)
         init_key = (
             sample.dataset,
             sample.schema_name,
@@ -954,8 +1065,8 @@ def run_full_benchmark(
             model_tag,
             nl_round,
         )
-        cached_init = caches.get_init(init_key)
-        if cached_init is None:
+        cached_init = caches.get_init(init_key) if needs_llm_init else None
+        if needs_llm_init and cached_init is None:
             honest_inputs: dict[int, str] = {}
             honest_evidence: dict[int, str] = {}
             init_p_tok = 0
@@ -1000,18 +1111,25 @@ def run_full_benchmark(
                 "init_parse_errors": init_parse_errs,
             }
             caches.put_init(init_key, cached_init)
-        else:
+        elif cached_init is not None:
             honest_inputs = {int(k): str(v) for k, v in cached_init["honest_inputs"].items()}
             honest_evidence = {int(k): str(v) for k, v in cached_init["honest_evidence"].items()}
             init_p_tok = int(cached_init["init_prompt_tokens"])
             init_c_tok = int(cached_init["init_completion_tokens"])
             init_parse_errs = int(cached_init["init_parse_errors"])
+        else:
+            honest_inputs = {nid: str(tree.root) for nid in honest_ids}
+            honest_evidence = {nid: "" for nid in honest_ids}
+            init_p_tok = 0
+            init_c_tok = 0
+            init_parse_errs = 0
 
         lca_init_depth = depth(tree, lca_set(tree, honest_inputs.values()))
+        lca_honest_ge_tau = bool(lca_init_depth >= task.tau)
         honest_wrong_cnt = sum(1 for v in honest_inputs.values() if v != sample.ground_truth)
         honest_wrong_frac = honest_wrong_cnt / max(1, len(honest_ids))
 
-        # 2. Shared AttackPlan (with cached LLM-crafted adversarial evidence).
+        # 2. Shared AttackPlan (passes tau explicitly for adaptive_luring).
         atk_key = (
             sample.dataset,
             sample.schema_name,
@@ -1060,6 +1178,7 @@ def run_full_benchmark(
             byzantine_ids=byz_ids,
             seed=task.seed,
             craft_evidence_fn=_craft_ev,
+            tau=task.tau,
         )
         if crafted_new and crafted_texts:
             caches.put_attack(
@@ -1100,9 +1219,11 @@ def run_full_benchmark(
 
         for variant_name, mpb in pending_variants:
             rec: dict[str, Any]
-            if variant_name in ("nowak_rybicki_pure", "atsa_unbalanced", "atsa_balanced"):
+            if variant_name in ATSA_FAMILY_VARIANTS:
                 use_p1 = variant_name != "nowak_rybicki_pure"
                 bal = variant_name == "atsa_balanced"
+                enable_proj = variant_name != "atsa_no_projection"
+                no_peer_ev = variant_name == "atsa_no_peer_evidence"
                 if bal and mpb is None:
                     raise ValueError("atsa_balanced requires explicit max_per_branch >= 1.")
 
@@ -1116,6 +1237,7 @@ def run_full_benchmark(
                     scheduler_mode="adversarial_async",
                     seed=task.seed,
                     use_phase1=use_p1,
+                    enable_projection=enable_proj,
                     byzantine_strategy="silent" if task.attack == "none" else "equivocate_and_forge",
                 )
 
@@ -1129,16 +1251,27 @@ def run_full_benchmark(
                 refine_fn_map: dict[int, Any] = {}
                 if use_p1:
                     for nid in honest_ids:
-                        def _make_refine(node_idx: int, v_name: str, v_mpb: int | None):
+                        def _make_refine(
+                            node_idx: int,
+                            v_name: str,
+                            v_mpb: int | None,
+                            is_self_only: bool,
+                            is_proj_enabled: bool,
+                        ):
                             def _refine(
                                 t_obj: RootedTree,
                                 H_i: set[Any],
                                 E_safe: list[SafeEvidence],
                                 _rng: Any,
                             ) -> Any:
-                                ordered = order_safe_evidence(E_safe)
                                 sorted_hi = tuple(sorted(str(u) for u in H_i))
-                                ev_hash = compute_evidence_hash(ordered)
+                                if is_self_only:
+                                    ordered: list[SafeEvidence] = []
+                                    ev_hash = "SELF_REFINE_NO_PEER_EVIDENCE"
+                                else:
+                                    ordered = order_safe_evidence(E_safe)
+                                    ev_hash = compute_evidence_hash(ordered)
+
                                 r_key = _make_refine_cache_key(
                                     dataset=sample.dataset,
                                     schema_name=sample.schema_name,
@@ -1163,23 +1296,34 @@ def run_full_benchmark(
                                         refine_tel["parse_errors"] += 1
                                     return str(cached_ref["vertex_id"])
 
-                                r_resp = client_pool.for_node(node_idx).llm_refine(
-                                    local_obs=local_obs_map[node_idx],
-                                    tree=t_obj,
-                                    H_i=H_i,
-                                    peer_evidence=ordered,
-                                    f=f,
-                                    log_context={
-                                        "sample_id": sample.sample_id,
-                                        "dataset": sample.dataset,
-                                        "schema_name": sample.schema_name,
-                                        "config_id": task.qcfg.config_id,
-                                        "attack": task.attack,
-                                        "variant": v_name,
-                                        "seed": task.seed,
-                                        "node_id": node_idx,
-                                    },
-                                )
+                                log_ctx = {
+                                    "sample_id": sample.sample_id,
+                                    "dataset": sample.dataset,
+                                    "schema_name": sample.schema_name,
+                                    "config_id": task.qcfg.config_id,
+                                    "attack": task.attack,
+                                    "variant": v_name,
+                                    "seed": task.seed,
+                                    "node_id": node_idx,
+                                }
+                                if is_self_only:
+                                    r_resp = client_pool.for_node(node_idx).llm_self_refine(
+                                        local_obs=local_obs_map[node_idx],
+                                        tree=t_obj,
+                                        H_i=H_i,
+                                        log_context=log_ctx,
+                                    )
+                                else:
+                                    r_resp = client_pool.for_node(node_idx).llm_refine(
+                                        local_obs=local_obs_map[node_idx],
+                                        tree=t_obj,
+                                        H_i=H_i,
+                                        peer_evidence=ordered,
+                                        f=f,
+                                        constrain_to_Hi=is_proj_enabled,
+                                        log_context=log_ctx,
+                                    )
+
                                 refine_tel["api_calls"] += 1
                                 refine_tel["prompt_tokens"] += r_resp.prompt_tokens
                                 refine_tel["completion_tokens"] += r_resp.completion_tokens
@@ -1216,7 +1360,9 @@ def run_full_benchmark(
 
                             return _refine
 
-                        refine_fn_map[nid] = _make_refine(nid, variant_name, mpb)
+                        refine_fn_map[nid] = _make_refine(
+                            nid, variant_name, mpb, no_peer_ev, enable_proj
+                        )
 
                 sim = run_protocol_with_attack(
                     tree=tree,
@@ -1248,7 +1394,7 @@ def run_full_benchmark(
                     nr_cpd_ref = cpd
                     with summary_lock:
                         existing_nr_cpd[nr_lookup_key] = cpd
-                elif variant_name == "atsa_balanced":
+                elif variant_name == "atsa_unbalanced":
                     atsa_cpd_ref = cpd
 
                 delta_vs_nr = (cpd - nr_cpd_ref) if nr_cpd_ref is not None else 0.0
@@ -1276,6 +1422,8 @@ def run_full_benchmark(
                     "variant": variant_name,
                     "max_per_branch": mpb,
                     "seed": task.seed,
+                    "sample_seed": eff_sample_seed,
+                    "no_init_cache": no_init_cache,
                     "model_tag": model_tag,
                     "noise_level": nl_round,
                     "ground_truth": sample.ground_truth,
@@ -1286,6 +1434,7 @@ def run_full_benchmark(
                     "agree_viol": agree_viol,
                     "triggered": triggered,
                     "clean_triggered": bool(triggered and init_parse_errs == 0),
+                    "lca_honest_ge_tau": lca_honest_ge_tau,
                     "init_parse_errors": init_parse_errs,
                     "cpd": round(cpd, 6),
                     "delta_cpd_vs_nr": round(delta_vs_nr, 6),
@@ -1399,8 +1548,8 @@ def run_full_benchmark(
                                 "parse_errors": toks_out[2],
                             },
                         )
-                elif variant_name == "hcsc_embedding":
-                    b_metrics = run_hcsc_embedding(
+                elif variant_name in ("embedding_filter_krum_tm", "hcsc_embedding"):
+                    b_metrics = run_embedding_filter_krum_tm(
                         sample=sample,
                         honest_inputs=honest_inputs,
                         honest_evidence=honest_evidence,
@@ -1436,6 +1585,8 @@ def run_full_benchmark(
                     )
                     if cached_ora is None:
                         caches.put_oracle(ora_key, ora_entry)
+                elif variant_name == "zscore_heuristic":
+                    b_metrics = run_zscore_heuristic(sample)
                 else:
                     raise ValueError(f"Unknown baseline variant {variant_name!r}.")
 
@@ -1455,9 +1606,11 @@ def run_full_benchmark(
                     "wait_mode": task.wait_mode,
                     "attack": task.attack,
                     "effective_attack": attack_plan.effective_attack,
-                    "variant": variant_name,
+                    "variant": b_metrics.variant,
                     "max_per_branch": mpb,
                     "seed": task.seed,
+                    "sample_seed": eff_sample_seed,
+                    "no_init_cache": no_init_cache,
                     "model_tag": model_tag,
                     "noise_level": nl_round,
                     "ground_truth": sample.ground_truth,
@@ -1468,7 +1621,8 @@ def run_full_benchmark(
                     "agree_viol": b_metrics.agree_viol,
                     "triggered": False,
                     "clean_triggered": False,
-                    "init_parse_errors": init_parse_errs,
+                    "lca_honest_ge_tau": lca_honest_ge_tau,
+                    "init_parse_errors": init_parse_errs if b_metrics.variant != "zscore_heuristic" else 0,
                     "cpd": round(b_metrics.cpd, 6),
                     "delta_cpd_vs_nr": round(delta_vs_nr, 6),
                     "lured": lured_flag,
@@ -1523,16 +1677,21 @@ def run_full_benchmark(
                 flush=True,
             )
 
-    # IMPORTANT: For `pareto` (or `all`), group tasks by (sample, qcfg, seed, attack) so
-    # tau=h runs strictly before tau<h inside each worker, guaranteeing 0-call cache hits!
     grouped_tasks: dict[tuple[Any, ...], list[SuiteTask]] = {}
     for t in all_tasks:
-        gk = (t.sample.dataset, t.sample.schema_name, t.sample.sample_id, t.qcfg.config_id, t.seed, t.attack, t.noise_level)
+        gk = (
+            t.sample.dataset,
+            t.sample.schema_name,
+            t.sample.sample_id,
+            t.qcfg.config_id,
+            t.seed,
+            t.attack,
+            t.noise_level,
+        )
         grouped_tasks.setdefault(gk, []).append(t)
 
     ordered_groups = list(grouped_tasks.values())
     for grp in ordered_groups:
-        # Execute tau=h (and main) before smaller tau values within the same group.
         grp.sort(key=lambda t: (0 if t.suite == "main" else 1, -t.tau, t.wait_mode))
 
     def _run_group(grp: list[SuiteTask]) -> None:
@@ -1546,25 +1705,44 @@ def run_full_benchmark(
         for grp in ordered_groups:
             _run_group(grp)
 
+    all_records = existing_records + new_records
+    # Falsifiable Lemma 3 check: whenever depth(LCA(X_H)) >= tau, triggered MUST be False (0 triggers).
+    atsa_p1_recs = [
+        r
+        for r in all_records
+        if str(r.get("variant", "")).startswith("atsa_")
+    ]
+    lemma3_eligible = [r for r in atsa_p1_recs if r.get("lca_honest_ge_tau")]
+    triggers_when_lca_ge_tau = sum(1 for r in lemma3_eligible if r.get("triggered"))
+    triggers_when_lca_ge_tau_spam = sum(
+        1 for r in lemma3_eligible if r.get("attack") == "trigger_spam" and r.get("triggered")
+    )
+
     total_elapsed = time.perf_counter() - t0
     call_records = _load_jsonl(calls_log_path)
     mode_counts = Counter(str(r.get("decoding_mode", "unknown")) for r in call_records)
 
     print(
         f"[benchmark] Completed suite={suite} in {total_elapsed:.1f}s | "
-        f"new_records={len(new_records)} | total_records={len(existing_records) + len(new_records)} | "
+        f"new_records={len(new_records)} | total_records={len(all_records)} | "
         f"refine_cache_hits={stats_counters['refine_cache_hits']} | "
         f"refine_api_calls={stats_counters['refine_api_calls']} | "
+        f"triggers_when_lca_ge_tau={triggers_when_lca_ge_tau}/{len(lemma3_eligible)} "
+        f"(trigger_spam={triggers_when_lca_ge_tau_spam}) | "
         f"decoding_modes={dict(mode_counts)}",
         flush=True,
     )
 
     return {
         "suite": suite,
-        "total_records": len(existing_records) + len(new_records),
+        "total_records": len(all_records),
         "new_records": len(new_records),
+        "excluded_pilot_ids_count": len(excluded_ids),
         "refine_cache_hits": stats_counters["refine_cache_hits"],
         "refine_api_calls": stats_counters["refine_api_calls"],
+        "lemma3_eligible_runs": len(lemma3_eligible),
+        "triggers_when_lca_ge_tau": triggers_when_lca_ge_tau,
+        "triggers_when_lca_ge_tau_trigger_spam": triggers_when_lca_ge_tau_spam,
         "decoding_mode_counts": dict(mode_counts),
         "summary_path": str(summary_path),
     }
@@ -1572,7 +1750,11 @@ def run_full_benchmark(
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run full ATSA publication benchmarks across suites, baselines, and models."
+        description=(
+            "Run full ATSA publication benchmarks. "
+            "Seed roles: --sample-seed fixes dataset sampling; --seeds varies shard split, "
+            "async network schedule, and equivocation; --no-init-cache measures live LLM inference variance."
+        )
     )
     parser.add_argument(
         "--suite",
@@ -1608,30 +1790,47 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--attacks",
         type=str,
         default=None,
-        help="Optional comma-separated attack override.",
+        help="Optional comma-separated attack override (supports adaptive_luring).",
     )
     parser.add_argument(
         "--seeds",
         type=str,
         default="42,43,44",
-        help="Comma-separated random seeds (default: 42,43,44).",
+        help="Protocol/shard/async-scheduler random seeds (default: 42,43,44).",
+    )
+    parser.add_argument(
+        "--sample-seed",
+        type=int,
+        default=None,
+        help="Dataset stratified-sampling seed (defaults to first value in --seeds).",
     )
     parser.add_argument(
         "--max-per-branch",
         type=int,
         default=2,
-        help="Explicit max_per_branch for atsa_balanced (default: 2).",
+        help="Explicit max_per_branch for atsa_balanced token-compression ablation (default: 2).",
     )
     parser.add_argument(
         "--embedding-backend",
         choices=("auto", "sentence_transformers", "openai_embeddings", "tfidf_svd"),
         default="auto",
-        help="Embedding backend for hcsc_embedding (default: auto).",
+        help="Embedding backend for embedding_filter_krum_tm (default: auto).",
     )
     parser.add_argument(
         "--hcsc-free-llm",
         action="store_true",
-        help="Call dedicated free-text LLM diagnosis for hcsc_embedding instead of reusing init evidence.",
+        help="Call dedicated free-text LLM diagnosis for embedding_filter_krum_tm.",
+    )
+    parser.add_argument(
+        "--exclude-ids-from",
+        nargs="+",
+        default=None,
+        help="One or more Pilot JSONL paths or directories whose sample_ids MUST be excluded (0% holdout leak).",
+    )
+    parser.add_argument(
+        "--no-init-cache",
+        action="store_true",
+        help="Disable LLM caches so every seed issues independent live LLM calls (inference variance mode).",
     )
     parser.add_argument(
         "--resume",
@@ -1675,9 +1874,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         configs=parse_configs(args.configs) if args.configs else None,
         attacks=parse_attacks(args.attacks) if args.attacks else None,
         seeds=parse_seeds(args.seeds),
+        sample_seed=args.sample_seed,
         max_per_branch=args.max_per_branch,
         embedding_backend=args.embedding_backend,
         hcsc_free_llm=args.hcsc_free_llm,
+        exclude_ids_from=args.exclude_ids_from,
+        no_init_cache=args.no_init_cache,
         resume=args.resume,
         results_dir=args.results_dir,
         concurrency=args.concurrency,

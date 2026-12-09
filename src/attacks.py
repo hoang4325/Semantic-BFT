@@ -18,12 +18,13 @@ from .atsa import (
 )
 from .bracha_rb import KIND_ECHO, KIND_READY, KIND_VAL, RBMessage, echo_threshold
 from .network import AsyncNetwork
-from .tree_ops import RootedTree, depth, distance, lca, lca_set, tree_convex_hull
+from .tree_ops import RootedTree, depth, distance, lca, lca_set, safe_area, tree_convex_hull
 
 AttackName = Literal[
     "none",
     "out_of_hull",
     "valid_but_wrong_luring",
+    "adaptive_luring",
     "equivocation",
     "trigger_spam",
 ]
@@ -72,6 +73,78 @@ def _pick_out_of_hull_target(
     )
 
 
+def _pick_adaptive_luring_target(
+    tree: RootedTree,
+    honest_inputs: Mapping[int, Any],
+    ground_truth: Any,
+    honest_ids: tuple[int, ...],
+    byzantine_ids: tuple[int, ...],
+    tau: int,
+) -> tuple[Any, str]:
+    """White-box adaptive attacker knowing ``tau`` and honest votes ``X_H``.
+
+    Evaluates candidate wrong vertices ``v_wrong != ground_truth`` by simulating the Phase-1
+    quorum SafeAreas ``H_i`` formed when ``f`` Byzantine nodes collude on ``v_wrong`` across
+    all cyclic honest subsets of size ``|H| - f``. Prioritizes the **deepest** wrong vertex
+    that lands directly **inside ``H_i``** while triggering Phase 1 (``|H_i| >= 2`` and
+    ``min_depth(H_i) < tau``), so ``v_wrong`` survives both ``filter_safe_evidence`` and
+    ``Project(T, ., H_i)``.
+    """
+    f = len(byzantine_ids)
+    h_items = [(hid, honest_inputs[hid]) for hid in honest_ids]
+    keep_honest = max(1, len(h_items) - f)
+
+    # Build cyclic honest slices matching adversarial_async quorum diversity.
+    slices: list[list[tuple[int, Any]]] = []
+    if len(h_items) <= keep_honest:
+        slices.append(list(h_items))
+    else:
+        double_h = h_items + h_items
+        for start in range(len(h_items)):
+            slices.append(double_h[start : start + keep_honest])
+
+    H_full = safe_area(tree, h_items, f) if len(h_items) >= 2 * f + 1 else set()
+    wrong_vertices = [v for v in tree.vertices if v != ground_truth]
+    if not wrong_vertices:
+        return tree.root, "adaptive_trivial_fallback"
+
+    best_key: tuple[int, int, int, int, int, str] | None = None
+    best_v: Any = None
+
+    for cand in wrong_vertices:
+        byz_votes = [(bid, cand) for bid in byzantine_ids]
+        in_hi_triggered = 0
+        triggered_any = 0
+        for h_slice in slices:
+            quorum_votes = byz_votes + h_slice
+            if len(quorum_votes) < 2 * f + 1:
+                continue
+            H_q = safe_area(tree, quorum_votes, f)
+            is_trig = len(H_q) >= 2 and min(depth(tree, u) for u in H_q) < tau
+            if is_trig:
+                triggered_any += 1
+                if cand in H_q:
+                    in_hi_triggered += 1
+
+        score_key = (
+            in_hi_triggered,
+            int(cand in H_full),
+            triggered_any,
+            depth(tree, cand),
+            distance(tree, cand, ground_truth),
+            str(cand),
+        )
+        if best_key is None or score_key > best_key:
+            best_key = score_key
+            best_v = cand
+
+    assert best_v is not None and best_key is not None
+    if best_key[0] == 0 and best_key[1] == 0:
+        v_fb = _pick_out_of_hull_target(tree, honest_inputs.values(), ground_truth)
+        return v_fb, "adaptive_out_of_hull_fallback"
+    return best_v, "adaptive_luring"
+
+
 def build_attack_plan(
     attack: AttackName,
     tree: RootedTree,
@@ -81,12 +154,14 @@ def build_attack_plan(
     byzantine_ids: tuple[int, ...],
     seed: int = 0,
     craft_evidence_fn: CraftEvidenceFn | None = None,
+    tau: int | None = None,
 ) -> AttackPlan:
     """Construct an adversarial AttackPlan given observed honest Phase 1 inputs ``X_H``."""
     if attack not in (
         "none",
         "out_of_hull",
         "valid_but_wrong_luring",
+        "adaptive_luring",
         "equivocation",
         "trigger_spam",
     ):
@@ -147,6 +222,26 @@ def build_attack_plan(
             effective_attack="valid_but_wrong_luring",
             phase1_init_by_byz={bid: dict(init_map) for bid in byzantine_ids},
             phase2_targets_by_byz={bid: (v_lure, v_lure) for bid in byzantine_ids},
+            phase2_equivocate=False,
+        )
+
+    if attack == "adaptive_luring":
+        eff_tau = tau if tau is not None else tree.height
+        v_adapt, eff_tag = _pick_adaptive_luring_target(
+            tree=tree,
+            honest_inputs=honest_inputs,
+            ground_truth=ground_truth,
+            honest_ids=honest_ids,
+            byzantine_ids=byzantine_ids,
+            tau=eff_tau,
+        )
+        ev_text = craft(str(v_adapt), eff_tag)
+        init_map = {rx: InitMessage(v_adapt, ev_text) for rx in honest_ids}
+        return AttackPlan(
+            attack=attack,
+            effective_attack=eff_tag,
+            phase1_init_by_byz={bid: dict(init_map) for bid in byzantine_ids},
+            phase2_targets_by_byz={bid: (v_adapt, v_adapt) for bid in byzantine_ids},
             phase2_equivocate=False,
         )
 

@@ -155,6 +155,46 @@ class BenchmarkSample:
     metadata: dict[str, Any]
 
 
+def load_excluded_sample_ids(paths: Iterable[str | Path]) -> set[str]:
+    """Extract unique ``sample_id`` strings from Pilot/previous JSONL files or directories.
+
+    Guarantees 100% holdout separation between Pilot prompt/hyperparameter tuning samples
+    and the official Full Benchmark evaluation corpus.
+    """
+    excluded: set[str] = set()
+    candidate_files = (
+        "pilot_summary.jsonl",
+        "pilot_init_cache.jsonl",
+        "full_summary.jsonl",
+        "init_cache.jsonl",
+    )
+    for raw in paths:
+        p = Path(raw)
+        if not p.exists():
+            raise FileNotFoundError(
+                f"Specified --exclude-ids-from path does not exist: '{p.resolve()}'."
+            )
+        files: list[Path] = []
+        if p.is_file():
+            files.append(p)
+        else:
+            for fname in candidate_files:
+                f_cand = p / fname
+                if f_cand.is_file():
+                    files.append(f_cand)
+        for fp in files:
+            with fp.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    rec = json.loads(s)
+                    sid = rec.get("sample_id")
+                    if sid is not None and str(sid).strip():
+                        excluded.add(str(sid).strip())
+    return excluded
+
+
 def check_external_label_tree(
     edges: Iterable[tuple[Any, Any]],
     root: Any | None = None,
@@ -396,8 +436,13 @@ def load_dbpedia_samples(
     csv_path: str | Path = "data/dbpedia/DBPEDIA_test.csv",
     limit: int = 50,
     seed: int = 42,
+    exclude_sample_ids: Iterable[str] | None = None,
 ) -> tuple[RootedTree, list[BenchmarkSample]]:
-    """Load real DBpedia 3-level samples and build the strict hierarchy tree."""
+    """Load real DBpedia 3-level samples and build the strict hierarchy tree.
+
+    Any ``dbpedia_<row_idx>`` present in ``exclude_sample_ids`` is strictly skipped
+    during stratified selection so Pilot holdout samples never leak into evaluation.
+    """
     path = Path(csv_path)
     if not path.is_file():
         raise FileNotFoundError(
@@ -495,7 +540,8 @@ def load_dbpedia_samples(
                 for o in other_l1:
                     yield o
 
-    target_limit = min(limit, len(df))
+    exclude_set = set(exclude_sample_ids) if exclude_sample_ids else set()
+    target_limit = min(limit, max(0, len(df) - len(exclude_set)))
     selected_positions: list[int] = []
     text_col = df["text"]
     l1_col = df["l1"]
@@ -504,7 +550,7 @@ def load_dbpedia_samples(
     cycle_iter = _branch_cycle()
 
     # Pass 1: lazily find multi-sentence (>= 5 units so >= 4 remain after dropping sentence 0)
-    # samples following the stratified cycle.
+    # samples following the stratified cycle while skipping excluded Pilot IDs.
     while len(selected_positions) < target_limit and len(exhausted) < len(all_branches):
         branch = next(cycle_iter)
         if branch in exhausted:
@@ -512,6 +558,8 @@ def load_dbpedia_samples(
         gen = branch_gens[branch]
         found = False
         for iloc_pos in gen:
+            if f"dbpedia_{int(df.index[iloc_pos])}" in exclude_set:
+                continue
             raw_text = str(text_col.iat[iloc_pos]).strip()
             if not raw_text:
                 continue
@@ -962,7 +1010,16 @@ def assign_rcaeval_agent_observations(
     source_obs: Mapping[str, str],
     honest_ids: Sequence[int],
 ) -> dict[int, tuple[str, str]]:
-    """Assign each honest agent exclusively to one telemetry modality (metrics/logs/traces)."""
+    """Assign each honest agent exclusively to one telemetry modality (``metrics``, ``logs``, ``traces``).
+
+    Deterministic cyclic round-robin rule ``sources[idx % 3]`` over ``("metrics", "logs", "traces")``:
+    - ``|H| = 4`` (e.g., ``5:1``): counts = ``(metrics: 2, logs: 1, traces: 1)`` — 1/4 (25.0%) exact
+      duplicate shard (``metrics`` duplicated once).
+    - ``|H| = 6`` (e.g., ``7:1``, ``8:2``): counts = ``(metrics: 2, logs: 2, traces: 2)`` — balanced
+      1/3 per modality, 3/6 (50.0%) exact duplicate shards (2 replicas per modality).
+    - ``|H| = 8`` (e.g., ``10:2``): counts = ``(metrics: 3, logs: 3, traces: 2)`` — 5/8 (62.5%)
+      duplicate shards across the 3 natural telemetry sources.
+    """
     sources = ("metrics", "logs", "traces")
     assigned: dict[int, tuple[str, str]] = {}
     for idx, nid in enumerate(honest_ids):
@@ -977,8 +1034,19 @@ def load_rcaeval_samples(
     seed: int = 42,
     schemas: Sequence[str] = ("T_A", "T_B"),
     obs_cache_path: str | Path | None = None,
+    exclude_sample_ids: Iterable[str] | None = None,
 ) -> dict[str, tuple[RootedTree, list[BenchmarkSample]]]:
-    """Load real RCAEval RE2 samples across diverse services/faults for schemas ``T_A`` and ``T_B``."""
+    """Load real RCAEval RE2 samples stratified by ``(service, fault_type)`` across RE2-OB / RE2-TT.
+
+    Sampling protocol:
+    1. Discovers all complete multi-source cases (``metrics`` + ``logs`` + ``traces`` + ``inject_time``)
+       under ``root_dir`` (~90 cases in RE2-OB; ~270 total when RE2-OB and RE2-TT are both extracted)
+       and constructs the full normalized label trees ``T_A`` and ``T_B``.
+    2. Filters out any ``case_id`` in ``exclude_sample_ids`` so Pilot holdout incidents never leak.
+    3. Groups eligible incidents into ``(service, fault_type)`` strata, shuffles run order within
+       each stratum and stratum order using ``seed``, and draws round-robin (1 case per stratum in
+       pass 0, 2nd case per stratum in pass 1, ...) up to ``limit``.
+    """
     all_cases = discover_rcaeval_cases(root_dir)
     services = sorted({c["service"] for c in all_cases})
     faults = sorted({c["fault_type"] for c in all_cases})
@@ -987,6 +1055,13 @@ def load_rcaeval_samples(
         if sc not in trees:
             raise ValueError(f"Unknown RCAEval schema {sc!r}; expected one of {list(trees.keys())}.")
 
+    exclude_set = set(exclude_sample_ids) if exclude_sample_ids else set()
+    eligible_cases = [c for c in all_cases if str(c["case_id"]) not in exclude_set]
+    if not eligible_cases:
+        raise ValueError(
+            f"0 eligible RCAEval cases remain after excluding {len(exclude_set)} sample_id(s)."
+        )
+
     obs_cache: dict[str, dict[str, str]] = {}
     cache_file = Path(obs_cache_path) if obs_cache_path is not None else None
     if cache_file is not None and cache_file.is_file():
@@ -994,7 +1069,7 @@ def load_rcaeval_samples(
 
     rng = random.Random(seed)
     by_pair: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for c in all_cases:
+    for c in eligible_cases:
         by_pair.setdefault((c["service"], c["fault_type"]), []).append(c)
     for arr in by_pair.values():
         arr.sort(key=lambda x: str(x["run_id"]))
@@ -1004,7 +1079,8 @@ def load_rcaeval_samples(
     rng.shuffle(pair_keys)
     chosen_cases: list[dict[str, Any]] = []
     round_idx = 0
-    while len(chosen_cases) < min(limit, len(all_cases)) and pair_keys:
+    cap = min(limit, len(eligible_cases))
+    while len(chosen_cases) < cap and pair_keys:
         next_keys: list[tuple[str, str]] = []
         for pk in pair_keys:
             if len(chosen_cases) >= limit:

@@ -66,7 +66,14 @@ def parse_configs_arg(raw: str) -> list[QuorumConfigSpec]:
 
 
 def parse_attacks_arg(raw: str) -> list[AttackName]:
-    valid = {"none", "out_of_hull", "valid_but_wrong_luring", "equivocation", "trigger_spam"}
+    valid = {
+        "none",
+        "out_of_hull",
+        "valid_but_wrong_luring",
+        "adaptive_luring",
+        "equivocation",
+        "trigger_spam",
+    }
     attacks: list[AttackName] = []
     for part in raw.split(","):
         tok = part.strip()

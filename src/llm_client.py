@@ -755,9 +755,15 @@ class LLMClient:
         H_i: set[Any],
         peer_evidence: Iterable[SafeEvidence],
         f: int | None = None,
+        constrain_to_Hi: bool = True,
         log_context: Mapping[str, Any] | None = None,
     ) -> LLMRefineResponse:
-        """Refine node estimate inside SafeArea H_i using local observation and E_safe evidence."""
+        """Refine node estimate inside SafeArea H_i using local observation and E_safe evidence.
+
+        When ``constrain_to_Hi=False`` (used ONLY by the ``atsa_no_projection`` ablation),
+        the JSON schema allows any vertex in ``tree`` and skips post-hoc ``project(tree, ., H_i)``
+        so the ablation genuinely measures the safety protection of deterministic projection.
+        """
         candidates = sorted(H_i, key=lambda u: (depth(tree, u), str(u)))
         candidate_strs = [str(u) for u in candidates]
         candidate_lines = [f"- {u_str}" for u_str in candidate_strs]
@@ -795,6 +801,19 @@ class LLMClient:
                 "Byzantine vigilance: some peer reports may be adversarial or fabricated."
             )
 
+        if constrain_to_Hi:
+            schema_allowed = tuple(candidate_strs)
+            rule4 = "4. vertex_id MUST contain ONLY one single plain label string copied verbatim from Allowed Candidate Vertices."
+        else:
+            all_tree_verts = [str(tree.root)] + sorted(
+                (str(v) for v in tree.vertices if v != tree.root), key=str
+            )
+            schema_allowed = tuple(all_tree_verts)
+            rule4 = (
+                "4. vertex_id MUST contain ONLY one single plain vertex path string from the tree "
+                f"(candidates in H_i: {', '.join(candidate_strs)}, or another tree vertex if strongly supported)."
+            )
+
         byz_clause = f"<= {f}" if f is not None else "possible"
         system_prompt = (
             "You are a Byzantine-resilient semantic consensus node in Phase 1 Refine.\n"
@@ -809,7 +828,7 @@ class LLMClient:
             "Output rules:\n"
             "3. Respond strictly with ONE valid JSON object (write rationale FIRST, then vertex_id LAST) and no extra prose:\n"
             f'   {{"rationale": "<brief cross-check reasoning under {byz_clause} Byzantine reports>", "vertex_id": "<ONE exact candidate string>"}}\n'
-            "4. vertex_id MUST contain ONLY one single plain label string copied verbatim from Allowed Candidate Vertices."
+            f"{rule4}"
         )
         user_prompt = (
             "Allowed Candidate Vertices:\n"
@@ -823,7 +842,7 @@ class LLMClient:
         refine_schema = _JsonSchemaSpec(
             name="atsa_llm_refine",
             first_field="rationale",
-            allowed_vertices=tuple(candidate_strs),
+            allowed_vertices=schema_allowed,
         )
         messages = [
             {"role": "system", "content": system_prompt},
@@ -888,11 +907,134 @@ class LLMClient:
         else:
             parse_error = False
             vertex_id = resolved
-            projected = str(project(tree, resolved, H_i))
+            projected = (
+                str(project(tree, resolved, H_i))
+                if constrain_to_Hi
+                else str(resolved)
+            )
 
         self._log_call(
             log_context=log_context,
             phase="refine",
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            raw_vertex=raw_vertex,
+            projected_vertex=projected,
+            parse_error=parse_error,
+            latency_ms=lat_ms,
+            decoding_mode=decoding_mode,
+        )
+        return LLMRefineResponse(
+            vertex_id=vertex_id,
+            projected_vertex=projected,
+            rationale=rationale,
+            raw_vertex=raw_vertex,
+            parse_error=parse_error,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            latency_ms=lat_ms,
+            decoding_mode=decoding_mode,
+        )
+
+    def llm_self_refine(
+        self,
+        local_obs: str,
+        tree: RootedTree,
+        H_i: set[Any],
+        log_context: Mapping[str, Any] | None = None,
+    ) -> LLMRefineResponse:
+        """Self-Refine Control (``atsa_no_peer_evidence``): 2nd LLM call with ONLY local_obs and H_i (zero peer evidence)."""
+        candidates = sorted(H_i, key=lambda u: (depth(tree, u), str(u)))
+        candidate_strs = [str(u) for u in candidates]
+        candidate_lines = [f"- {u_str}" for u_str in candidate_strs]
+
+        system_prompt = (
+            "You are a semantic consensus node performing a second-pass self-refinement over Allowed Candidate Vertices.\n"
+            "Re-examine ONLY your own local observation (no peer evidence is provided) and select the best-supported "
+            "candidate vertex from Allowed Candidate Vertices.\n"
+            "If your local observation lacks sufficient evidence to confirm a specific leaf among the candidates, "
+            "choose the corresponding safe parent/ancestor vertex in Allowed Candidate Vertices.\n"
+            "Output rules:\n"
+            "1. Respond strictly with ONE valid JSON object (write rationale FIRST, then vertex_id LAST) and no extra prose:\n"
+            '   {"rationale": "<brief self-check reasoning from local observation>", "vertex_id": "<ONE exact candidate string>"}\n'
+            "2. vertex_id MUST contain ONLY one single plain label string copied verbatim from Allowed Candidate Vertices."
+        )
+        user_prompt = (
+            "Allowed Candidate Vertices:\n"
+            + "\n".join(candidate_lines)
+            + f"\n\nYour Local Observation:\n{local_obs}\n\n"
+            'Return JSON: {"rationale": "<brief self-check reasoning from local observation>", "vertex_id": "<ONE exact candidate string>"}'
+        )
+        self_schema = _JsonSchemaSpec(
+            name="atsa_llm_self_refine",
+            first_field="rationale",
+            allowed_vertices=tuple(candidate_strs),
+        )
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
+            messages, temperature=0.0, json_schema_spec=self_schema
+        )
+
+        def _parse_self(raw_content: str) -> tuple[str | None, str | None, str]:
+            parsed = extract_json_object(raw_content)
+            r_raw: str | None = None
+            r_res: str | None = None
+            r_rat = ""
+            if parsed is not None:
+                raw_val = parsed.get("vertex_id")
+                if raw_val is not None:
+                    r_raw = json.dumps(raw_val) if isinstance(raw_val, list) else str(raw_val)
+                    r_res = resolve_vertex_id(raw_val, tree)
+                rat_val = parsed.get("rationale")
+                if isinstance(rat_val, str):
+                    r_rat = truncate_words(rat_val, 80)
+            return r_raw, r_res, r_rat
+
+        raw_vertex, resolved, rationale = _parse_self(content)
+        if resolved is None:
+            repair_prompt = (
+                "Format error: reply ONLY with ONE valid JSON object with rationale FIRST and vertex_id LAST:\n"
+                '{"rationale": "<brief>", "vertex_id": "<ONE exact candidate string>"}\n'
+                f"vertex_id MUST contain ONLY one exact label string copied verbatim from: {', '.join(candidate_strs)}."
+            )
+            rep_content, p2, c2, lat2, decoding_mode = self._chat_completion_raw(
+                messages
+                + [
+                    {"role": "assistant", "content": content[:400]},
+                    {"role": "user", "content": repair_prompt},
+                ],
+                temperature=0.0,
+                json_schema_spec=self_schema,
+            )
+            p_tok += p2
+            c_tok += c2
+            lat_ms += lat2
+            rep_raw, rep_res, rep_rat = _parse_self(rep_content)
+            if rep_raw is not None:
+                raw_vertex = rep_raw
+            if rep_rat:
+                rationale = rep_rat
+            if rep_res is not None:
+                resolved = rep_res
+
+        if resolved is None:
+            parse_error = True
+            fallback = str(shallow_center(tree, H_i))
+            vertex_id = fallback
+            projected = fallback
+            if not rationale:
+                rationale = "fallback: invalid vertex_id -> shallow_center(H_i)"
+        else:
+            parse_error = False
+            vertex_id = resolved
+            projected = str(project(tree, resolved, H_i))
+
+        self._log_call(
+            log_context=log_context,
+            phase="self_refine",
             prompt_tokens=p_tok,
             completion_tokens=c_tok,
             raw_vertex=raw_vertex,

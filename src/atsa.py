@@ -90,38 +90,60 @@ def filter_safe_evidence(
     balanced_sampling: bool = False,
     max_per_branch: int | None = None,
     rng: random.Random | None = None,
+    f: int = 0,
 ) -> list[SafeEvidence]:
     """Filter and group Phase 1 evidence into ``E_safe`` by projected vertex in ``H_i``.
 
-    Important design notes:
-    - We do NOT filter by ``Project(T, x_j, H_i) in H_i`` because projection into
-      ``H_i`` always lands in ``H_i`` (vacuous filter).
-    - We do NOT hard-filter by ``x_j in H_i`` because ``E_safe`` would become empty
-      whenever honest votes sit at leaves strictly below ``H_i`` (e.g., n=7, f=1
-      with 3 votes below branch A and 3 below branch B yielding H_i = {A, r, B}).
-    - We do NOT restrict only to depth-maximal leaves of ``H_i``, because on a
-      vertical chain like ``H_i = {r, A}`` (e.g., 3 votes at A and 1 vote each at
-      siblings B, C, D), dissenting votes below B, C, D all project onto internal
-      vertex ``r`` and would otherwise be dropped completely.
-    - Instead, we map every ``(x_j, e_j)`` to ``u = Project(T, x_j, H_i)`` and group
-      by all vertices ``u in H_i`` with at least 1 projected vote. When
-      ``balanced_sampling=True``, each non-empty group is capped at ``max_per_branch``
-      (if provided) or balanced evenly to the smallest non-empty group size.
-    - This filter only reduces LLM token count and outlier/majority skew; safety
-      (Strong Tree-Convex Validity) comes strictly from deterministic projection
-      ``Project(T, x_hat, H_i)``.
+    Strict out-of-``H_i`` filtering rules (eliminating uncorroborated / out-of-hull votes):
+    1. Let ``r_H`` be the unique shallowest vertex (root) of connected subtree ``H_i``.
+       By Tukey depth, the exterior ``U \\ T_{r_H}`` contains at most ``f`` votes in total
+       and was rejected when ``H_i`` descended to ``r_H``. Every item with ``x_j not in T_{r_H}``
+       (``not tree.is_ancestor(r_H, x_j)``) is strictly discarded.
+    2. For remaining items ``x_j in T_{r_H}``, map ``u = Project(T, x_j, H_i) in H_i``:
+       - Votes directly inside ``H_i`` (``x_j == u``) are retained.
+       - Votes strictly outside ``H_i`` (``x_j != u``, lying in rejected child subtrees below
+         ``u``) are retained ONLY when at least ``f + 1`` such out-of-``H_i`` votes project
+         onto ``u`` (guaranteeing >= 1 honest vote among them, as in symmetric leaf-split
+         ``H_i = {A, r, B}`` or vertical-chain dissent ``H_i = {r, A}``). Any uncorroborated
+         side-branch group of size ``<= f`` (such as <= f Byzantine out-of-hull votes
+         projecting onto an internal bridge vertex of ``H_i``) is discarded 100%.
+    3. Non-emptiness invariant: for any bottom-most leaf ``u_leaf`` of ``H_i`` (which has no
+       children in ``H_i``), Tukey depth guarantees ``|M_i cap T_{u_leaf}| = a + b >= f + 1``,
+       where ``a`` is the count at ``u_leaf`` and ``b`` is the count strictly below ``u_leaf``.
+       If ``b <= f``, then ``a >= 1``, so ``E_safe`` is mathematically guaranteed non-empty.
+    4. When ``balanced_sampling=True``, each surviving projected group ``u`` is capped at
+       ``max_per_branch`` (if provided) or balanced evenly to the smallest surviving group size.
+       Strong Tree-Convex Validity is enforced by ``Project(T, x_hat, H_i)``.
     """
     if max_per_branch is not None and max_per_branch < 1:
         raise ValueError(f"max_per_branch must be >= 1, got {max_per_branch}.")
+    if f < 0:
+        raise ValueError(f"f must be >= 0, got {f}.")
     if not is_connected_subtree(tree, H_i):
         raise ValueError("H_i must be a non-empty connected subtree of tree.")
 
-    by_vertex: dict[Any, list[SafeEvidence]] = {}
+    r_H = min(H_i, key=lambda v: depth(tree, v))
+    in_hi_by_vertex: dict[Any, list[SafeEvidence]] = {}
+    out_hi_by_vertex: dict[Any, list[SafeEvidence]] = {}
 
     for sender_id, x_j, e_j in items:
+        # Rule 1: discard any vote outside the subtree T_{r_H} rooted at shallowest vertex of H_i.
+        if not tree.is_ancestor(r_H, x_j):
+            continue
         u = project(tree, x_j, H_i)
         item = SafeEvidence(sender_id=sender_id, vertex=x_j, evidence=e_j, projected_vertex=u)
-        by_vertex.setdefault(u, []).append(item)
+        if x_j in H_i:
+            in_hi_by_vertex.setdefault(u, []).append(item)
+        else:
+            out_hi_by_vertex.setdefault(u, []).append(item)
+
+    by_vertex: dict[Any, list[SafeEvidence]] = {}
+    for u, grp in in_hi_by_vertex.items():
+        by_vertex.setdefault(u, []).extend(grp)
+    # Rule 2: admit out-of-H_i votes projecting to u iff corroborated by >= f + 1 votes.
+    for u, grp in out_hi_by_vertex.items():
+        if len(grp) >= f + 1:
+            by_vertex.setdefault(u, []).extend(grp)
 
     if not by_vertex:
         return []
@@ -171,6 +193,7 @@ class ATSAConfig:
     scheduler_mode: SchedulerMode = "adversarial_async"
     seed: int = 0
     use_phase1: bool = True
+    enable_projection: bool = True
     byzantine_strategy: ByzantineStrategy = "equivocate_and_forge"
 
     def __post_init__(self) -> None:
@@ -339,6 +362,7 @@ class HonestATSANode:
                 balanced_sampling=self.config.balanced_sampling,
                 max_per_branch=self.config.max_evidence_per_branch,
                 rng=self._rng,
+                f=self.config.f,
             )
             self.e_safe = E_safe
             self.refine_calls += 1
@@ -346,7 +370,11 @@ class HonestATSANode:
             if x_hat not in self.tree:
                 raise ValueError(f"refine_fn returned non-tree vertex {x_hat!r}.")
             self.x_hat = x_hat
-            x_prime = project(self.tree, x_hat, H_i)
+            x_prime = (
+                project(self.tree, x_hat, H_i)
+                if self.config.enable_projection
+                else x_hat
+            )
         else:
             self.triggered = False
             x_prime = self.x_i
@@ -773,6 +801,7 @@ def run_nowak_rybicki_pure(
         scheduler_mode=config.scheduler_mode,
         seed=config.seed,
         use_phase1=False,
+        enable_projection=config.enable_projection,
         byzantine_strategy=config.byzantine_strategy,
     )
     return _run_protocol(

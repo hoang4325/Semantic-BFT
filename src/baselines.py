@@ -1,4 +1,4 @@
-"""Five publication baselines for ATSA evaluation.
+"""Publication baselines for ATSA evaluation.
 
 Baselines implemented:
 1. ``majority_vote``: 0 extra LLM calls atop shared Phase-1 ``X_H`` + Byzantine votes.
@@ -6,9 +6,11 @@ Baselines implemented:
    budget <= 2|H| LLM calls, no SafeArea, no Project).
 3. ``bla_weak_validity``: Asynchronous Byzantine Lattice Agreement with Weak Validity
    (set-union join over structured k-claim schemas) measuring Byzantine Pollution Rate.
-4. ``hcsc_embedding``: Free-text diagnosis + embedding-space Byzantine filtering
-   (Krum / Multi-Krum / Coordinate-wise Trimmed Mean) measuring Honest Dispersion vs Attack Shift.
-5. ``centralized_oracle``: Single-agent upper bound reading full merged observations (no Byzantine).
+4. ``embedding_filter_krum_tm``: Free-text diagnosis + embedding-space Byzantine filtering
+   (Krum / Multi-Krum / Coordinate-wise Trimmed Mean; default encoder ``all-MiniLM-L6-v2``)
+   with explicit embedding-to-tree mapping telemetry and Honest Dispersion vs Attack Shift.
+5. ``centralized_oracle``: Single-agent LLM upper bound reading full merged observations (no Byzantine).
+6. ``zscore_heuristic``: Deterministic 0-LLM quantitative z-score baseline for RCAEval RE2.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 import math
 import os
+import re
 import threading
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
@@ -24,7 +27,7 @@ import numpy as np
 
 from .attacks import AttackPlan
 from .datasets import BenchmarkSample
-from .llm_client import LLMClient
+from .llm_client import LLMClient, resolve_vertex_id
 from .network import AsyncNetwork
 from .tree_ops import RootedTree, depth, distance, lca, lca_set, tree_convex_hull
 
@@ -799,7 +802,57 @@ def _krum_and_trimmed_mean(
     }
 
 
-def run_hcsc_embedding(
+def map_embedding_selection_to_tree_vertex(
+    selected_text: str,
+    candidate_vertex_hint: str | None,
+    tree: RootedTree,
+    use_free_llm: bool,
+    embedding_backend: str,
+    primary_client: LLMClient | None = None,
+) -> tuple[str, str, float]:
+    """Explicitly map an embedding-filtered agent output to a ``RootedTree`` vertex for CPD scoring.
+
+    Returns ``(resolved_vertex, mapper_description, mapping_error_flag)``:
+    - When ``use_free_llm=False``, agents emit ``Category <vertex_id>. Evidence: ...``, so
+      ``resolve_vertex_id`` resolves ``candidate_vertex_hint`` directly (``mapping_error=0.0``
+      if valid in ``tree``, else fallback to ``tree.root`` with ``mapping_error=1.0``).
+    - When ``use_free_llm=True``, first attempts exact vertex/path resolution on ``selected_text``;
+      if unresolved, embeds all non-root vertex path descriptions with the SAME encoder and picks
+      the cosine-nearest tree vertex, recording ``mapping_error=1.0`` whenever direct resolution failed.
+    """
+    if not use_free_llm and candidate_vertex_hint is not None:
+        resolved = resolve_vertex_id(candidate_vertex_hint, tree)
+        if resolved is not None:
+            return resolved, "agent_proposal_vertex_lookup", 0.0
+        return str(tree.root), "agent_proposal_vertex_lookup_fallback_root", 1.0
+
+    direct = resolve_vertex_id(selected_text, tree)
+    if direct is not None:
+        return direct, "free_text_exact_vertex_match", 0.0
+
+    # Cosine nearest-neighbor projection onto tree vertex label descriptions using the same encoder.
+    cand_verts = [str(v) for v in tree.vertices if v != tree.root]
+    if not cand_verts:
+        return str(tree.root), "free_text_fallback_root", 1.0
+
+    label_texts = [v.replace("/", " ") for v in cand_verts]
+    backend_key = (
+        "sentence_transformers"
+        if embedding_backend.startswith("sentence_transformers")
+        else ("openai_embeddings" if embedding_backend.startswith("openai_embeddings") else "tfidf_svd")
+    )
+    all_vecs, _ = embed_texts_with_backend(
+        [selected_text] + label_texts, backend=backend_key, llm_client=primary_client
+    )
+    q_vec = all_vecs[0]
+    cand_vecs = all_vecs[1:]
+    sims = cand_vecs @ q_vec
+    best_idx = int(np.argmax(sims))
+    # Flag mapping_error=1.0 because free-text output did not resolve unambiguously to a tree vertex.
+    return cand_verts[best_idx], "free_text_cosine_nearest_vertex", 1.0
+
+
+def run_embedding_filter_krum_tm(
     sample: BenchmarkSample,
     honest_inputs: Mapping[int, str],
     honest_evidence: Mapping[int, str],
@@ -817,7 +870,7 @@ def run_hcsc_embedding(
     init_completion_tokens: int = 0,
     init_parse_errors: int = 0,
 ) -> BaselineMetrics:
-    """Evaluate free-text + embedding filtering (H-CSC negative result verification)."""
+    """Evaluate free-text + embedding Byzantine filtering (Krum / Multi-Krum / Coordinate-wise Trimmed Mean)."""
     tree = sample.tree
     hull = tree_convex_hull(tree, honest_inputs.values())
     honest_set = set(honest_ids)
@@ -825,6 +878,7 @@ def run_hcsc_embedding(
     node_order: list[int] = list(honest_ids)
     texts: list[str] = []
     node_vertex_map: dict[int, str] = {}
+    node_text_map: dict[int, str] = {}
     extra_p = 0
     extra_c = 0
     extra_err = 0
@@ -841,18 +895,22 @@ def run_hcsc_embedding(
                     "schema_name": sample.schema_name,
                     "config_id": config_id,
                     "attack": attack_plan.attack,
-                    "variant": "hcsc_embedding",
+                    "variant": "embedding_filter_krum_tm",
                     "seed": seed,
                     "node_id": nid,
                 },
             )
-            texts.append(f"{f_resp.diagnosis}. {f_resp.evidence}")
+            txt = f"{f_resp.diagnosis}. {f_resp.evidence}"
+            texts.append(txt)
+            node_text_map[nid] = txt
             extra_p += f_resp.prompt_tokens
             extra_c += f_resp.completion_tokens
             if f_resp.parse_error:
                 extra_err += 1
         else:
-            texts.append(f"Category {honest_inputs[nid]}. Evidence: {honest_evidence[nid]}")
+            txt = f"Category {honest_inputs[nid]}. Evidence: {honest_evidence[nid]}"
+            texts.append(txt)
+            node_text_map[nid] = txt
 
     active_byz_ids: list[int] = []
     if attack_plan.attack != "none":
@@ -864,7 +922,9 @@ def run_hcsc_embedding(
                 active_byz_ids.append(bid)
                 node_order.append(bid)
                 node_vertex_map[bid] = str(im.vertex)
-                texts.append(f"Category {im.vertex}. Evidence: {im.evidence}")
+                b_txt = f"Category {im.vertex}. Evidence: {im.evidence}"
+                texts.append(b_txt)
+                node_text_map[bid] = b_txt
 
     primary_client = (
         llm_client_by_node[honest_ids[0]]
@@ -878,7 +938,6 @@ def run_hcsc_embedding(
     h_count = len(honest_ids)
     h_vecs = vectors[:h_count]
 
-    # Honest_Dispersion: mean pairwise cosine distance among honest agents
     pair_cos_dists: list[float] = []
     pair_euc_dists: list[float] = []
     for i in range(h_count):
@@ -905,9 +964,25 @@ def run_hcsc_embedding(
     filt = _krum_and_trimmed_mean(
         vectors, node_order, honest_set, f=len(active_byz_ids) if active_byz_ids else f
     )
-    selected_vertex = node_vertex_map[filt["krum_selected_node"]]
+    krum_nid = filt["krum_selected_node"]
+    selected_vertex, mapper_name, map_err_rate = map_embedding_selection_to_tree_vertex(
+        selected_text=node_text_map[krum_nid],
+        candidate_vertex_hint=node_vertex_map.get(krum_nid),
+        tree=tree,
+        use_free_llm=use_free_llm,
+        embedding_backend=resolved_backend,
+        primary_client=primary_client,
+    )
     decisions = {nid: selected_vertex for nid in honest_ids}
-    tm_vertex = node_vertex_map[filt["trimmed_mean_nearest_node"]]
+    tm_nid = filt["trimmed_mean_nearest_node"]
+    tm_vertex, _, _ = map_embedding_selection_to_tree_vertex(
+        selected_text=node_text_map[tm_nid],
+        candidate_vertex_hint=node_vertex_map.get(tm_nid),
+        tree=tree,
+        use_free_llm=use_free_llm,
+        embedding_backend=resolved_backend,
+        primary_client=primary_client,
+    )
 
     safety_viol = bool(
         (selected_vertex not in hull)
@@ -918,9 +993,12 @@ def run_hcsc_embedding(
         tree, decisions.values(), sample.ground_truth
     )
     n_total = len(node_order)
+    encoder_name = (
+        resolved_backend.split(":", 1)[1] if ":" in resolved_backend else resolved_backend
+    )
 
     return BaselineMetrics(
-        variant="hcsc_embedding",
+        variant="embedding_filter_krum_tm",
         decisions=decisions,
         safety_viol=safety_viol,
         agree_viol=False,
@@ -939,6 +1017,9 @@ def run_hcsc_embedding(
         filter_failure_rate=filter_failure,
         embedding_backend=resolved_backend,
         extra={
+            "encoder_name": encoder_name,
+            "embedding_to_tree_mapper": mapper_name,
+            "mapping_error_rate": round(map_err_rate, 4),
             "honest_dispersion_euclidean": round(honest_disp_euc, 6),
             "attack_shift_euclidean": round(attack_shift_euc, 6),
             "krum_selected_byzantine": filt["krum_selected_byzantine"],
@@ -948,6 +1029,10 @@ def run_hcsc_embedding(
             "trimmed_mean_vertex": tm_vertex,
         },
     )
+
+
+# Backward-compatible alias for earlier tests/scripts
+run_hcsc_embedding = run_embedding_filter_krum_tm
 
 
 # ---------------------------------------------------------------------------
@@ -1036,3 +1121,118 @@ def run_centralized_oracle(
         extra={"llm_latency_ms": round(lat_ms, 2)},
     )
     return metrics, cache_entry
+
+
+# ---------------------------------------------------------------------------
+# 6. Non-LLM Z-Score Heuristic Baseline for RCAEval RE2
+# ---------------------------------------------------------------------------
+
+_METRIC_Z_LINE_RE = re.compile(r"^-\s*([A-Za-z0-9_\-\.]+):\s*z=([0-9]+(?:\.[0-9]+)?)")
+_TRACE_LINE_RE = re.compile(r"^-\s*([A-Za-z0-9_\-\.]+)\s*::.*?\(([0-9]+(?:\.[0-9]+)?)x\)")
+_LOG_ERR_LINE_RE = re.compile(r"^-\s*\[ERR\]\s*([A-Za-z0-9_\-\.]+):.*?delta=([+\-]?[0-9]+)")
+
+
+def _infer_fault_from_metric_col(col: str, valid_faults: set[str]) -> str | None:
+    low = col.lower()
+    mapping = (
+        ("cpu", "cpu"),
+        ("mem", "mem"),
+        ("disk", "disk"),
+        ("socket", "socket"),
+        ("loss", "loss"),
+        ("latency", "delay"),
+        ("error", "loss" if "loss" in valid_faults else "delay"),
+    )
+    for substr, ft in mapping:
+        if substr in low and ft in valid_faults:
+            return ft
+    return None
+
+
+def run_zscore_heuristic(sample: BenchmarkSample) -> BaselineMetrics:
+    """Deterministic 0-LLM quantitative heuristic selecting max/sum z-score (service, fault) on RCAEval."""
+    if sample.dataset != "rcaeval":
+        raise ValueError(f"zscore_heuristic applies only to 'rcaeval', got {sample.dataset!r}.")
+
+    tree = sample.tree
+    leaves = [str(v) for v in tree.vertices if v != tree.root and not tree.children[v]]
+    if sample.schema_name == "T_A":
+        valid_faults = {lf.split("/")[0] for lf in leaves if "/" in lf}
+        valid_services = {lf.split("/")[1] for lf in leaves if "/" in lf}
+    else:
+        valid_services = {lf.split("/")[0] for lf in leaves if "/" in lf}
+        valid_faults = {lf.split("/")[1] for lf in leaves if "/" in lf}
+
+    max_z_by_pair: dict[tuple[str, str], float] = {}
+    sum_z_by_pair: dict[tuple[str, str], float] = {}
+
+    def _record(svc: str, ft: str, val: float) -> None:
+        key = (svc, ft)
+        max_z_by_pair[key] = max(max_z_by_pair.get(key, 0.0), val)
+        sum_z_by_pair[key] = sum_z_by_pair.get(key, 0.0) + val
+
+    src_obs = sample.metadata.get("source_obs", {})
+    metrics_txt = str(src_obs.get("metrics", ""))
+    for raw_ln in metrics_txt.splitlines():
+        m = _METRIC_Z_LINE_RE.match(raw_ln.strip())
+        if not m:
+            continue
+        col_name, z_str = m.group(1), m.group(2)
+        z_val = float(z_str)
+        matched_svc = next((s for s in valid_services if col_name.lower().startswith(s.lower())), None)
+        matched_ft = _infer_fault_from_metric_col(col_name, valid_faults)
+        if matched_svc and matched_ft:
+            _record(matched_svc, matched_ft, z_val)
+
+    # Secondary telemetry tie-breakers from traces (latency multiplier) and error logs
+    traces_txt = str(src_obs.get("traces", ""))
+    if "delay" in valid_faults:
+        for raw_ln in traces_txt.splitlines():
+            mt = _TRACE_LINE_RE.match(raw_ln.strip())
+            if not mt:
+                continue
+            svc_raw, mult_str = mt.group(1), mt.group(2)
+            matched_svc = next((s for s in valid_services if s.lower() == svc_raw.lower()), None)
+            if matched_svc:
+                _record(matched_svc, "delay", math.log1p(float(mult_str)))
+
+    logs_txt = str(src_obs.get("logs", ""))
+    for raw_ln in logs_txt.splitlines():
+        ml = _LOG_ERR_LINE_RE.match(raw_ln.strip())
+        if not ml:
+            continue
+        svc_raw, delta_str = ml.group(1), ml.group(2)
+        matched_svc = next((s for s in valid_services if s.lower() == svc_raw.lower()), None)
+        delta_v = max(0, int(delta_str))
+        if matched_svc and delta_v > 0:
+            for ft in valid_faults:
+                _record(matched_svc, ft, 0.25 * math.log1p(delta_v))
+
+    if max_z_by_pair:
+        best_svc, best_ft = max(
+            max_z_by_pair.keys(),
+            key=lambda k: (max_z_by_pair[k], sum_z_by_pair[k], k[0], k[1]),
+        )
+        candidate = f"{best_ft}/{best_svc}" if sample.schema_name == "T_A" else f"{best_svc}/{best_ft}"
+        chosen = candidate if candidate in tree else str(tree.root)
+    else:
+        chosen = str(tree.root)
+
+    cpd, leaf_acc, deep_wrong = compute_tree_accuracy_metrics(tree, [chosen], sample.ground_truth)
+    return BaselineMetrics(
+        variant="zscore_heuristic",
+        decisions={0: chosen},
+        safety_viol=False,
+        agree_viol=False,
+        cpd=cpd,
+        leaf_acc=leaf_acc,
+        deep_wrong_rate=deep_wrong,
+        honest_llm_calls=0,
+        honest_count=1,
+        prompt_tokens=0,
+        completion_tokens=0,
+        parse_errors=0,
+        total_messages=0,
+        sim_latency=0.0,
+        extra={"top_score": round(max(max_z_by_pair.values()), 4) if max_z_by_pair else 0.0},
+    )

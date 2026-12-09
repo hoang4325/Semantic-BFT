@@ -14,6 +14,7 @@ from src.atsa import (
     ATSAConfig,
     ByzantineNode,
     HonestATSANode,
+    WitnessMessage,
     compute_phase2_rounds,
     default_mock_refine_fn,
     filter_safe_evidence,
@@ -720,6 +721,344 @@ def test_phase1_nontrigger_passthrough_matches_nr() -> None:
     assert set(res_atsa.decisions.values()) == {"delay"}
     assert cpd_nr == pytest.approx(0.5)
     assert cpd_atsa == pytest.approx(0.5)
+
+
+def test_esafe_drops_out_of_hi_uncorroborated_byzantine_evidence() -> None:
+    """Audit Requirement 1: out-of-H_i / out-of-hull Byzantine evidence is eliminated 100%."""
+    # Case 1: H_i = {delay, delay/checkoutservice, delay/emailservice} (r_H = delay != ROOT).
+    # Byzantine node votes 'socket/recommendationservice' (outside T_{r_H}) or 'ROOT' -> 100% dropped.
+    t_sub = RootedTree(
+        [
+            "ROOT",
+            "delay",
+            "socket",
+            "delay/checkoutservice",
+            "delay/emailservice",
+            "socket/recommendationservice",
+        ],
+        [
+            ("ROOT", "delay"),
+            ("ROOT", "socket"),
+            ("delay", "delay/checkoutservice"),
+            ("delay", "delay/emailservice"),
+            ("socket", "socket/recommendationservice"),
+        ],
+        root="ROOT",
+    )
+    items_sub = [
+        (0, "delay/checkoutservice", "honest_m0"),
+        (1, "delay/checkoutservice", "honest_m1"),
+        (2, "delay/emailservice", "honest_t2"),
+        (3, "delay/emailservice", "honest_t3"),
+        (4, "delay", "honest_l4"),
+        (5, "socket/recommendationservice", "BYZ_FORGED_SOCKET"),
+    ]
+    hi_sub = safe_area(t_sub, [(s, v) for s, v, _ in items_sub], f=1)
+    assert hi_sub == {"delay", "delay/checkoutservice", "delay/emailservice"}
+    kept_sub = filter_safe_evidence(t_sub, hi_sub, items_sub, balanced_sampling=False, f=1)
+    assert all(ev.sender_id != 5 and "BYZ_FORGED" not in str(ev.evidence) for ev in kept_sub)
+    assert len(kept_sub) == 5
+
+    # Case 2: Bridge vertex r in H_i = {A, r, B} (3 votes below A, 2 votes below B, 1 Byzantine at C1).
+    # C1 projects to r, but out_hi[r] has size 1 < f + 1 = 2 -> C1 is 100% dropped!
+    t_bridge = RootedTree(
+        ["r", "A", "B", "C", "A1", "A2", "A3", "B1", "B2", "C1"],
+        [
+            ("r", "A"),
+            ("r", "B"),
+            ("r", "C"),
+            ("A", "A1"),
+            ("A", "A2"),
+            ("A", "A3"),
+            ("B", "B1"),
+            ("B", "B2"),
+            ("C", "C1"),
+        ],
+        root="r",
+    )
+    items_bridge = [
+        (0, "A1", "ev_a1"),
+        (1, "A2", "ev_a2"),
+        (2, "A3", "ev_a3"),
+        (3, "B1", "ev_b1"),
+        (4, "B2", "ev_b2"),
+        (5, "C1", "BYZ_FORGED_C1"),
+    ]
+    hi_bridge = safe_area(t_bridge, [(s, v) for s, v, _ in items_bridge], f=1)
+    assert hi_bridge == {"A", "r", "B"}
+    for bal in (False, True):
+        kept_b = filter_safe_evidence(
+            t_bridge,
+            hi_bridge,
+            items_bridge,
+            balanced_sampling=bal,
+            max_per_branch=2 if bal else None,
+            f=1,
+        )
+        assert len(kept_b) > 0
+        assert all(ev.sender_id != 5 and ev.vertex != "C1" for ev in kept_b)
+
+    # Case 3: Piggybacking on ROOT when 2 honest nodes voted ROOT directly (in H_i) and
+    # 1 Byzantine node voted out-of-hull C1 (outside H_i, projecting to ROOT):
+    # Honest ROOT votes are kept, while C1 (|out_hi[r]| = 1 <= f) is 100% dropped!
+    items_piggy = [
+        (0, "A", "ev_a0"),
+        (1, "A", "ev_a1"),
+        (2, "A", "ev_a2"),
+        (3, "r", "honest_root_3"),
+        (4, "r", "honest_root_4"),
+        (5, "C1", "BYZ_PIGGYBACK_C1"),
+    ]
+    hi_piggy = safe_area(t_bridge, [(s, v) for s, v, _ in items_piggy], f=1)
+    assert hi_piggy == {"r", "A"}
+    kept_piggy = filter_safe_evidence(t_bridge, hi_piggy, items_piggy, balanced_sampling=False, f=1)
+    assert {ev.sender_id for ev in kept_piggy} == {0, 1, 2, 3, 4}
+    assert all(ev.vertex != "C1" for ev in kept_piggy)
+
+
+def test_mutation_disable_phase2_witness_verification_detected() -> None:
+    """Audit Requirement 2a: disabling Phase-2 Witness RB-delivery verification causes >0% Safety/Agreement violations."""
+
+    class MutatedNoWitnessCheckNode(HonestATSANode):
+        """Broken node that accepts any structurally formatted Witness without RB-delivery check."""
+
+        def _try_progress_phase2(self) -> None:
+            while self._in_phase2 and not self.decided:
+                r = self.current_round
+                if r < 1 or r > self.R:
+                    break
+                delivered_r = self._rb_delivered[r]
+                if not self._witness_sent[r] and len(delivered_r) >= self.quorum_size:
+                    self._witness_sent[r] = True
+                    self.network.broadcast(self.node_id, WitnessMessage(r, tuple(delivered_r.items())))
+
+                accepted = self._accepted_witnesses[r]
+                pending_r = self._pending_witnesses[r]
+                if len(accepted) < self.quorum_size and pending_r:
+                    for sender, witness in list(pending_r.items()):
+                        # MUTATION: skip self._is_witness_delivered(r, witness)!
+                        accepted[sender] = witness
+                        del pending_r[sender]
+
+                if len(accepted) < self.quorum_size:
+                    break
+
+                # Without RB-delivery verification, the earliest arriving witness (Byzantine first
+                # under adversarial_async) sets unverified broadcaster entries in union_votes.
+                union_votes: dict[int, Any] = {}
+                for witness in accepted.values():
+                    for p, v in witness:
+                        union_votes.setdefault(p, v)
+
+                H_i_r = safe_area(self.tree, union_votes, self.config.f)
+                self.round_safe_areas[r] = H_i_r
+                self.v_i = shallow_center(self.tree, H_i_r)
+                self.rounds_completed = r
+                if r == self.R:
+                    self.decision = self.v_i
+                    self.decided = True
+                    break
+                self.current_round = r + 1
+                self.rb.rb_broadcast(self.current_round, self.v_i)
+
+    rng = random.Random(2026)
+    mutated_safety_viols = 0
+    mutated_agree_viols = 0
+    clean_viols = 0
+
+    for idx in range(25):
+        tree = generate_random_tree(3, rng)
+        # Put all honest nodes inside a single child branch so outside_hull is non-empty.
+        first_branch = tree.children[tree.root][0]
+        branch_nodes = [v for v in tree.vertices if tree.is_ancestor(first_branch, v)]
+        n, f = 5, 1
+        honest_ids = (0, 1, 2, 3)
+        byz_ids = (4,)
+        honest_inputs = {nid: rng.choice(branch_nodes) for nid in honest_ids}
+        hull = tree_convex_hull(tree, honest_inputs.values())
+        outside = [v for v in tree.vertices if v not in hull]
+        v_forged = outside[0]
+
+        cfg = ATSAConfig(
+            n=n,
+            f=f,
+            tau=2,
+            wait_mode="strict",
+            scheduler_mode="adversarial_async",
+            seed=900 + idx,
+            use_phase1=False,
+        )
+
+        # 1. Verify unmodified ATSA has 0 violations on the exact same instance.
+        clean_res = run_nowak_rybicki_pure(tree, honest_inputs, cfg, byzantine_ids=byz_ids)
+        if any(y not in hull for y in clean_res.decisions.values()) or any(
+            distance(tree, a, b) > 1
+            for a in clean_res.decisions.values()
+            for b in clean_res.decisions.values()
+        ):
+            clean_viols += 1
+
+        # 2. Run mutated nodes against a Byzantine witness-poisoning adversary.
+        net = AsyncNetwork(n, seed=cfg.seed, scheduler_mode="adversarial_async", byzantine_ids=byz_ids)
+        nodes: dict[int, MutatedNoWitnessCheckNode] = {}
+        for nid in honest_ids:
+            nd = MutatedNoWitnessCheckNode(nid, tree, cfg, net, honest_inputs[nid])
+            nodes[nid] = nd
+            net.register_handler(nid, nd.on_message, nd.on_timer)
+        net.register_handler(4, lambda _s, _m: None)
+
+        for nid in honest_ids:
+            nodes[nid].start()
+
+        # Byzantine node 4 injects forged equivocating Witness messages without RB backing:
+        # tells node 0 & 1 everyone voted v_forged (outside hull!), tells node 2 & 3 everyone voted honest_inputs[2].
+        R = compute_phase2_rounds(tree)
+        forged_w = tuple((p, v_forged) for p in range(n))
+        alt_w = tuple((p, honest_inputs[2]) for p in range(n))
+        for r in range(1, R + 1):
+            net.send_equivocating(
+                4,
+                {
+                    0: WitnessMessage(r, forged_w),
+                    1: WitnessMessage(r, forged_w),
+                    2: WitnessMessage(r, alt_w),
+                    3: WitnessMessage(r, alt_w),
+                },
+            )
+            net.send_equivocating(
+                4,
+                {
+                    0: RBMessage(KIND_VAL, r, 4, v_forged),
+                    1: RBMessage(KIND_VAL, r, 4, v_forged),
+                    2: RBMessage(KIND_VAL, r, 4, honest_inputs[2]),
+                    3: RBMessage(KIND_VAL, r, 4, honest_inputs[2]),
+                },
+            )
+
+        net.run(stop_when=lambda: all(nd.decided for nd in nodes.values()), max_events=50_000)
+        decs = [nd.decision for nd in nodes.values() if nd.decided]
+        if any(y not in hull for y in decs):
+            mutated_safety_viols += 1
+        if (len(decs) < len(honest_ids)) or any(distance(tree, a, b) > 1 for a in decs for b in decs):
+            mutated_agree_viols += 1
+
+    assert clean_viols == 0
+    assert mutated_safety_viols > 0, "Mutation test failed to detect disabled Witness verification (Safety)!"
+    assert mutated_agree_viols > 0, "Mutation test failed to detect disabled Witness verification (Agreement)!"
+
+
+def test_mutation_replace_bracha_rb_with_plain_p2p_detected() -> None:
+    """Audit Requirement 2b: replacing Bracha RB with plain P2P send (no equivocation defense) causes >0% Agreement violations."""
+
+    class PlainP2PBroadcast:
+        """Broken broadcast primitive that delivers VAL immediately without ECHO/READY quorums."""
+
+        def __init__(self, node_id: int, network: AsyncNetwork, on_deliver: Any, validator: Any) -> None:
+            self.node_id = node_id
+            self.network = network
+            self.on_deliver = on_deliver
+            self.validator = validator
+            self._delivered: set[tuple[Any, int]] = set()
+
+        def rb_broadcast(self, tag: Any, value: Any) -> None:
+            self.network.broadcast(self.node_id, RBMessage(KIND_VAL, tag, self.node_id, value))
+
+        def handle_message(self, sender: int, msg: RBMessage) -> None:
+            if msg.kind != KIND_VAL or sender != msg.broadcaster:
+                return
+            if not self.validator(msg.value):
+                return
+            key = (msg.tag, msg.broadcaster)
+            if key in self._delivered:
+                return
+            self._delivered.add(key)
+            self.on_deliver(msg.tag, msg.broadcaster, msg.value)
+
+    # Path of length 4 (diameter 4, R = 2): v0 - v1 - v2 - v3 - v4
+    tree = RootedTree(
+        ["v0", "v1", "v2", "v3", "v4"],
+        [("v0", "v1"), ("v1", "v2"), ("v2", "v3"), ("v3", "v4")],
+        root="v2",
+    )
+    n, f = 7, 2
+    honest_ids = (0, 1, 2, 3, 4)
+    byz_ids = (5, 6)
+    honest_inputs = {0: "v0", 1: "v0", 2: "v4", 3: "v4", 4: "v4"}
+
+    mutated_violations = 0
+    clean_violations = 0
+
+    for seed in range(40, 60):
+        cfg = ATSAConfig(
+            n=n,
+            f=f,
+            tau=2,
+            wait_mode="strict",
+            scheduler_mode="adversarial_async",
+            seed=seed,
+            use_phase1=False,
+        )
+        # 1. Unmodified Bracha RB baseline: 0% Agreement / Deadlock violations.
+        clean_res = run_nowak_rybicki_pure(tree, honest_inputs, cfg, byzantine_ids=byz_ids)
+        c_decs = list(clean_res.decisions.values())
+        if (not clean_res.all_decided) or any(distance(tree, a, b) > 1 for a in c_decs for b in c_decs):
+            clean_violations += 1
+
+        # 2. Mutated P2P broadcast (no equivocation protection).
+        net = AsyncNetwork(n, seed=seed, scheduler_mode="adversarial_async", byzantine_ids=byz_ids)
+        nodes: dict[int, HonestATSANode] = {}
+        for nid in honest_ids:
+            nd = HonestATSANode(nid, tree, cfg, net, honest_inputs[nid])
+            nd.rb = PlainP2PBroadcast(nid, net, nd._on_rb_deliver, nd._is_valid_vertex)  # type: ignore[assignment]
+            nodes[nid] = nd
+            net.register_handler(nid, nd.on_message, nd.on_timer)
+
+        for bid in byz_ids:
+            net.register_handler(bid, lambda _s, _m: None)
+
+        for nid in honest_ids:
+            nodes[nid].start()
+
+        # Byzantine nodes 5 & 6 equivocate via plain P2P VAL + matching Witnesses:
+        # push {0, 1} toward "v0" and {2, 3, 4} toward "v4".
+        R = compute_phase2_rounds(tree)
+        w_left = ((0, "v0"), (1, "v0"), (2, "v4"), (5, "v0"), (6, "v0"))
+        w_right = ((2, "v4"), (3, "v4"), (4, "v4"), (5, "v4"), (6, "v4"))
+        for r in range(1, R + 1):
+            for bid in byz_ids:
+                net.send_equivocating(
+                    bid,
+                    {
+                        0: RBMessage(KIND_VAL, r, bid, "v0"),
+                        1: RBMessage(KIND_VAL, r, bid, "v0"),
+                        2: RBMessage(KIND_VAL, r, bid, "v4"),
+                        3: RBMessage(KIND_VAL, r, bid, "v4"),
+                        4: RBMessage(KIND_VAL, r, bid, "v4"),
+                    },
+                )
+                net.send_equivocating(
+                    bid,
+                    {
+                        0: WitnessMessage(r, w_left),
+                        1: WitnessMessage(r, w_left),
+                        2: WitnessMessage(r, w_right),
+                        3: WitnessMessage(r, w_right),
+                        4: WitnessMessage(r, w_right),
+                    },
+                )
+
+        try:
+            net.run(stop_when=lambda: all(nd.decided for nd in nodes.values()), max_events=50_000)
+            all_done = all(nd.decided for nd in nodes.values())
+            decs = [nd.decision for nd in nodes.values() if nd.decided]
+            if (not all_done) or any(distance(tree, a, b) > 1 for a in decs for b in decs):
+                mutated_violations += 1
+        except AssertionError:
+            # Conflicting broadcaster values slipping into union_votes is also a caught RB failure!
+            mutated_violations += 1
+
+    assert clean_violations == 0
+    assert mutated_violations > 0, "Mutation test failed to detect removal of Bracha RB equivocation defense!"
 
 
 def test_10000_random_runs_invariants() -> None:

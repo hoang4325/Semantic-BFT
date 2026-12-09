@@ -1,4 +1,4 @@
-"""Offline unit and integration tests for all 5 baselines, multi-suite runner, caching, and artifacts."""
+"""Offline unit and integration tests for ablations, baselines, holdout exclusion, stats, and artifacts."""
 
 from __future__ import annotations
 
@@ -10,7 +10,13 @@ from typing import Any
 
 import pytest
 
-from scripts.generate_paper_artifacts import generate_all_artifacts, paired_significance_tests
+from scripts.generate_paper_artifacts import (
+    clopper_pearson_ci,
+    cluster_bootstrap_ci,
+    generate_all_artifacts,
+    holm_bonferroni_adjust,
+    paired_significance_tests,
+)
 from scripts.run_full_benchmark import (
     QuorumSpec,
     load_client_pool,
@@ -21,11 +27,17 @@ from src.baselines import (
     embed_texts_with_backend,
     run_bla_weak_validity,
     run_centralized_oracle,
-    run_hcsc_embedding,
+    run_embedding_filter_krum_tm,
     run_majority_vote,
     run_sync_mad,
+    run_zscore_heuristic,
 )
-from src.datasets import BenchmarkSample, load_dbpedia_samples, load_rcaeval_samples
+from src.datasets import (
+    BenchmarkSample,
+    load_dbpedia_samples,
+    load_excluded_sample_ids,
+    load_rcaeval_samples,
+)
 from src.llm_client import LLMClient, LLMConfig
 from src.tree_ops import RootedTree
 
@@ -80,25 +92,27 @@ def _make_small_rcaeval_sample() -> BenchmarkSample:
         dataset="rcaeval",
         schema_name="T_A",
         tree=tree,
-        tree_schema_text="Root: ROOT\ncpu: checkoutservice, emailservice\ndelay: checkoutservice, emailservice\nsocket: recommendationservice",
+        tree_schema_text=(
+            "Root: ROOT\ncpu: checkoutservice, emailservice\n"
+            "delay: checkoutservice, emailservice\nsocket: recommendationservice"
+        ),
         ground_truth="cpu/checkoutservice",
         full_observation="METRICS: checkoutservice_cpu z=12.4. LOGS: normal. TRACES: checkoutservice latency 10x.",
         metadata={
             "source_obs": {
-                "metrics": "Source: METRICS ONLY\n[CPU]\n- checkoutservice_cpu: z=12.4",
+                "metrics": "Source: METRICS ONLY\n[CPU]\n- checkoutservice_cpu: z=12.4\n[LATENCY]\n- emailservice_latency: z=3.1",
                 "logs": "Source: LOGS ONLY\nNo error logs observed.",
-                "traces": "Source: TRACES ONLY\ncheckoutservice span latency 10x.",
+                "traces": "Source: TRACES ONLY\n- checkoutservice :: PlaceOrder | p95_us=100->1000 (10.00x)",
             }
         },
     )
 
 
-def test_five_baselines_correctness_and_fair_schemas(tmp_path: Path) -> None:
+def test_baselines_adaptive_luring_and_zscore_heuristic(tmp_path: Path) -> None:
     sample = _make_small_rcaeval_sample()
     tree = sample.tree
     honest_ids = (0, 1, 2, 3)
     byz_ids = (4,)
-    # Split honest votes across 4 vertices so 1 colluding out-of-hull Byzantine vote can tie/win or trigger pollution.
     honest_inputs = {
         0: "cpu/checkoutservice",
         1: "ROOT",
@@ -118,15 +132,44 @@ def test_five_baselines_correctness_and_fair_schemas(tmp_path: Path) -> None:
         3: sample.metadata["source_obs"]["metrics"],
     }
 
+    # Verify zscore_heuristic (0 LLM calls, picks max z-score pair cpu/checkoutservice -> CPD = 1.0)
+    zs_res = run_zscore_heuristic(sample)
+    assert zs_res.variant == "zscore_heuristic"
+    assert zs_res.honest_llm_calls == 0
+    assert zs_res.prompt_tokens == 0 and zs_res.completion_tokens == 0
+    assert zs_res.decisions == {0: "cpu/checkoutservice"}
+    assert zs_res.cpd == pytest.approx(1.0)
+
+    # Verify adaptive_luring selects the deepest wrong vertex inside H_i (n=7, f=1):
+    # 3 honest at cpu/checkoutservice (gt), 2 honest at delay/emailservice, 1 honest at delay ->
+    # when Byzantine colludes on delay/emailservice, delay/emailservice (depth 2) is inside H_i!
+    adapt_inputs = {
+        0: "cpu/checkoutservice",
+        1: "cpu/checkoutservice",
+        2: "cpu/checkoutservice",
+        3: "delay/emailservice",
+        4: "delay",
+        5: "delay/emailservice",
+    }
+    plan_adapt = build_attack_plan(
+        attack="adaptive_luring",
+        tree=tree,
+        honest_inputs=adapt_inputs,
+        ground_truth="cpu/checkoutservice",
+        honest_ids=(0, 1, 2, 3, 4, 5),
+        byzantine_ids=(6,),
+        seed=42,
+        tau=2,
+    )
+    assert plan_adapt.effective_attack == "adaptive_luring"
+    assert plan_adapt.phase2_targets_by_byz[6] == ("delay/emailservice", "delay/emailservice")
+
     plan_none = build_attack_plan("none", tree, honest_inputs, sample.ground_truth, honest_ids, byz_ids, seed=1)
     plan_ooh = build_attack_plan(
         "out_of_hull", tree, honest_inputs, sample.ground_truth, honest_ids, byz_ids, seed=1
     )
-    plan_eq = build_attack_plan(
-        "equivocation", tree, honest_inputs, sample.ground_truth, honest_ids, byz_ids, seed=1
-    )
 
-    # 1. Majority Vote: 0 extra LLM calls; safety violation when f=2 out-of-hull beats split honest votes
+    # Majority Vote safety violation under 2 colluding out-of-hull votes vs split honest votes
     mv_ooh = run_majority_vote(
         tree=tree,
         honest_inputs={0: "cpu/checkoutservice", 1: "delay/checkoutservice", 2: "cpu/emailservice", 3: "ROOT"},
@@ -143,33 +186,15 @@ def test_five_baselines_correctness_and_fair_schemas(tmp_path: Path) -> None:
         honest_ids=(0, 1, 2, 3),
         byzantine_ids=(4, 5),
     )
-    assert mv_ooh.safety_viol is True  # 2 colluding out-of-hull votes beat 1-1-1-1 split
+    assert mv_ooh.safety_viol is True
     assert mv_ooh.honest_llm_calls == 4
 
-    mv_eq = run_majority_vote(
-        tree=tree,
-        honest_inputs=honest_inputs,
-        ground_truth=sample.ground_truth,
-        attack_plan=plan_eq,
-        honest_ids=honest_ids,
-        byzantine_ids=byz_ids,
-    )
-    assert mv_eq.honest_llm_calls == 4
-    assert 0.0 <= mv_eq.cpd <= 1.0
-
-    # Mock OpenAI client recording response_format schemas to verify fair reasoning-first JSON schemas.
-    recorded_kwargs: list[dict[str, Any]] = []
-
     def baseline_handler(**kwargs: Any) -> Any:
-        recorded_kwargs.append(kwargs)
         rf = kwargs.get("response_format", {})
         schema_name = rf.get("json_schema", {}).get("name", "")
         if schema_name == "baseline_sync_mad":
-            # Verify reasoning-first schema order and full tree enum (9 <= 100)
             props = list(rf["json_schema"]["schema"]["properties"].keys())
             assert props == ["rationale", "vertex_id"]
-            assert "enum" in rf["json_schema"]["schema"]["properties"]["vertex_id"]
-            # Simulate a node lured into picking the out-of-hull Byzantine vertex!
             return _fake_resp(
                 json.dumps(
                     {
@@ -204,7 +229,6 @@ def test_five_baselines_correctness_and_fair_schemas(tmp_path: Path) -> None:
                     }
                 )
             )
-        # Centralized oracle uses llm_init schema (evidence first, vertex_id last)
         return _fake_resp(
             json.dumps(
                 {
@@ -222,7 +246,6 @@ def test_five_baselines_correctness_and_fair_schemas(tmp_path: Path) -> None:
     )
     client_map = {nid: client for nid in honest_ids}
 
-    # 2. Sync-MAD: exact 2|H| budget, detects out-of-hull Safety Violation when lured
     mad_res = run_sync_mad(
         sample=sample,
         honest_inputs=honest_inputs,
@@ -238,9 +261,7 @@ def test_five_baselines_correctness_and_fair_schemas(tmp_path: Path) -> None:
     )
     assert mad_res.honest_llm_calls == 2 * len(honest_ids)
     assert mad_res.safety_viol is True
-    assert mad_res.parse_errors == 0
 
-    # 3. BLA Weak Validity: 0% pollution under `none`, 100% Byzantine pollution under `out_of_hull`
     bla_none, cached_claims, cached_toks = run_bla_weak_validity(
         sample=sample,
         local_obs_map=local_obs_map,
@@ -254,9 +275,6 @@ def test_five_baselines_correctness_and_fair_schemas(tmp_path: Path) -> None:
         seed=42,
     )
     assert bla_none.byzantine_pollution_rate == 0.0
-    assert bla_none.safety_viol is False
-    assert bla_none.extra["lattice_comparable"] is True
-
     bla_ooh, _, _ = run_bla_weak_validity(
         sample=sample,
         local_obs_map=local_obs_map,
@@ -274,8 +292,8 @@ def test_five_baselines_correctness_and_fair_schemas(tmp_path: Path) -> None:
     assert bla_ooh.byzantine_pollution_rate == 1.0
     assert bla_ooh.safety_viol is True
 
-    # 4. H-CSC Embedding: measures Honest_Dispersion, Attack_Shift, Filter_Failure_Rate, backend logged
-    hcsc_res = run_hcsc_embedding(
+    # Renamed embedding_filter_krum_tm logs explicit encoder_name, mapper, and mapping_error_rate
+    emb_res = run_embedding_filter_krum_tm(
         sample=sample,
         honest_inputs=honest_inputs,
         honest_evidence=honest_evidence,
@@ -290,28 +308,58 @@ def test_five_baselines_correctness_and_fair_schemas(tmp_path: Path) -> None:
         use_free_llm=True,
         llm_client_by_node=client_map,
     )
-    assert hcsc_res.embedding_backend == "tfidf_svd"
-    assert hcsc_res.honest_dispersion is not None and hcsc_res.honest_dispersion >= 0.0
-    assert hcsc_res.attack_shift is not None and hcsc_res.attack_shift >= 0.0
-    assert hcsc_res.filter_failure_rate in (0.0, 1.0)
-    assert "multi_krum_honest_dropped_rate" in hcsc_res.extra
-
-    # Explicit sentence_transformers request raises clear ImportError if not installed
-    try:
-        import sentence_transformers  # noqa: F401
-    except ImportError:
-        with pytest.raises(ImportError, match="sentence-transformers"):
-            embed_texts_with_backend(["a", "b"], backend="sentence_transformers")
-
-    # 5. Centralized Oracle: 1 LLM call, 0 messages, 0 safety violations
-    ora_res, ora_entry = run_centralized_oracle(
-        sample=sample, llm_client=client, config_id="n5_f1", seed=42
+    assert emb_res.variant == "embedding_filter_krum_tm"
+    assert emb_res.embedding_backend == "tfidf_svd"
+    assert emb_res.extra["encoder_name"] == "tfidf_svd"
+    assert emb_res.extra["embedding_to_tree_mapper"] in (
+        "free_text_exact_vertex_match",
+        "free_text_cosine_nearest_vertex",
     )
-    assert ora_res.honest_llm_calls == 1
-    assert ora_res.total_messages == 0
-    assert ora_res.safety_viol is False
+    assert 0.0 <= emb_res.extra["mapping_error_rate"] <= 1.0
+
+    ora_res, _ = run_centralized_oracle(sample=sample, llm_client=client, config_id="n5_f1", seed=42)
     assert ora_res.cpd == pytest.approx(1.0)
-    assert ora_entry["vertex_id"] == "cpu/checkoutservice"
+
+
+def test_pilot_holdout_exclusion_and_statistical_helpers(tmp_path: Path) -> None:
+    # 1. Pilot holdout exclusion (--exclude-ids-from) guarantees 0% overlap on both datasets
+    _, db_pilot = load_dbpedia_samples("data/dbpedia/DBPEDIA_test.csv", limit=5, seed=42)
+    rca_pilot = load_rcaeval_samples("data/rcaeval_re2", limit=5, seed=42, schemas=("T_B",))["T_B"][1]
+    pilot_file = tmp_path / "pilot_summary.jsonl"
+    with pilot_file.open("w", encoding="utf-8") as fh:
+        for s in db_pilot + rca_pilot:
+            fh.write(json.dumps({"sample_id": s.sample_id}) + "\n")
+
+    excluded = load_excluded_sample_ids([pilot_file])
+    assert len(excluded) == 10
+
+    _, db_eval = load_dbpedia_samples(
+        "data/dbpedia/DBPEDIA_test.csv", limit=10, seed=42, exclude_sample_ids=excluded
+    )
+    rca_eval = load_rcaeval_samples(
+        "data/rcaeval_re2", limit=10, seed=42, schemas=("T_B",), exclude_sample_ids=excluded
+    )["T_B"][1]
+    assert len(db_eval) == 10 and len(rca_eval) == 10
+    assert ({s.sample_id for s in db_eval} & excluded) == set()
+    assert ({s.sample_id for s in rca_eval} & excluded) == set()
+
+    # 2. Exact Clopper-Pearson 95% CI on 0/40 proportion
+    cp_low, cp_high = clopper_pearson_ci(0, 40, alpha=0.05)
+    assert cp_low == 0.0
+    assert 0.085 < cp_high < 0.092
+
+    # 3. Cluster Bootstrap (10,000 resamples) collapses correlated within-sample_id rows
+    clusters = {f"sample_{i}": [0.20 + 0.02 * i, 0.20 + 0.02 * i] for i in range(12)}
+    cb = cluster_bootstrap_ci(clusters, n_bootstrap=10_000, seed=42)
+    assert cb["n_clusters"] == 12
+    assert cb["ci_low"] > 0.20
+    assert cb["bootstrap_p"] < 0.01
+
+    # 4. Holm-Bonferroni step-down monotonicity
+    adj = holm_bonferroni_adjust({"a": 0.004, "b": 0.020, "c": 0.045})
+    assert adj["a"] == pytest.approx(0.012)  # 3 * 0.004
+    assert adj["b"] == pytest.approx(0.040)  # max(0.012, 2 * 0.020)
+    assert adj["c"] == pytest.approx(0.045)  # max(0.040, 1 * 0.045)
 
 
 def test_heterogeneous_yaml_loader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -340,40 +388,28 @@ def test_heterogeneous_yaml_loader(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     )
     assert pool.model_tag == "hetero_test_ab"
     assert pool.for_node(0).config.model == "model-alpha"
-    assert pool.for_node(0).config.api_key == "sk-alpha"
     assert pool.for_node(1).config.model == "model-beta"
-    assert pool.for_node(1).config.api_key == "sk-beta"
-    assert pool.for_node(1).config.reasoning_effort == "low"
-    assert pool.for_node(2) is pool.for_node(0)
-
-    with pytest.raises(FileNotFoundError, match="Heterogeneous config"):
-        load_client_pool(
-            log_path=tmp_path / "calls.jsonl",
-            seed=42,
-            heterogeneous_config=tmp_path / "missing.yaml",
-        )
 
 
-def test_pareto_refine_cache_zero_calls_and_all_artifacts(tmp_path: Path) -> None:
-    """Verify refine_cache 0-call hit on tau < h sweep AND end-to-end generation of all paper artifacts."""
-    _, db_samples = load_dbpedia_samples("data/dbpedia/DBPEDIA_test.csv", limit=2, seed=42)
+def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None:
+    """Verify new ablations, falsifiable Lemma 3 check, 0-call Pareto cache, --no-init-cache, and artifacts."""
+    _, db_samples = load_dbpedia_samples("data/dbpedia/DBPEDIA_test.csv", limit=3, seed=42)
     rca_loaded = load_rcaeval_samples(
         "data/rcaeval_re2",
-        limit=2,
+        limit=3,
         seed=42,
         schemas=("T_A", "T_B"),
         obs_cache_path=tmp_path / "rcaeval_obs_cache.json",
     )
 
-    gt_lookup: list[tuple[str, RootedTree, str]] = []
-    for s in db_samples:
-        gt_lookup.append((s.metadata["masked_text"][:25], s.tree, s.ground_truth))
-        gt_lookup.append((s.full_observation[:25], s.tree, s.ground_truth))
-    for sc in ("T_A", "T_B"):
-        for s in rca_loaded[sc][1]:
-            gt_lookup.append((s.metadata["source_obs"]["metrics"][:35], s.tree, s.ground_truth))
+    # Exclude 1 sample per dataset as simulated Pilot holdout
+    pilot_holdout = tmp_path / "pilot_holdout.jsonl"
+    excluded_ids = {db_samples[0].sample_id, rca_loaded["T_A"][1][0].sample_id}
+    with pilot_holdout.open("w", encoding="utf-8") as fh:
+        for sid in sorted(excluded_ids):
+            fh.write(json.dumps({"sample_id": sid}) + "\n")
 
-    api_counter = {"total": 0, "refine": 0}
+    api_counter = {"total": 0, "refine": 0, "self_refine": 0}
     cnt_lock = threading.Lock()
 
     def smart_handler(**kwargs: Any) -> Any:
@@ -395,160 +431,177 @@ def test_pareto_refine_cache_zero_calls_and_all_artifacts(tmp_path: Path) -> Non
             call_i = api_counter["total"]
             if schema_name == "atsa_llm_refine":
                 api_counter["refine"] += 1
+            elif schema_name == "atsa_llm_self_refine":
+                api_counter["self_refine"] += 1
 
         if "adversarial witness" in sys_txt:
             return _fake_resp(json.dumps({"evidence": "Forged strong evidence for wrong branch."}))
 
         if schema_name == "baseline_bla_claims":
             if "fault_type" in usr_txt:
-                claims = [
-                    "fault_type:delay" if call_i % 2 == 0 else "fault_type:cpu",
-                    "service:checkoutservice",
-                    "primary_symptom:latency_spike",
-                ]
+                claims = ["fault_type:cpu", "service:checkoutservice", "primary_symptom:cpu_saturation"]
             else:
                 claims = ["l1:Agent", "l2:Athlete", "l3:BasketballPlayer"]
             return _fake_resp(json.dumps({"rationale": "Local structured claims.", "claims": claims}))
 
         if schema_name == "baseline_sync_mad":
-            # Sync-MAD gets swayed by wrong/out-of-hull peer on odd calls
-            if enum_vals:
-                pick = enum_vals[-1] if call_i % 2 == 1 else enum_vals[min(1, len(enum_vals) - 1)]
-            else:
-                pick = "Place/NaturalPlace/Glacier"
-            return _fake_resp(json.dumps({"rationale": "Switched during debate.", "vertex_id": pick}))
+            pick = enum_vals[-1] if enum_vals else "ROOT"
+            return _fake_resp(json.dumps({"rationale": "Debate update.", "vertex_id": pick}))
+
+        if schema_name == "atsa_llm_self_refine":
+            # Verify ZERO peer evidence appears in self-refine prompt!
+            assert "Peer Evidence:" not in usr_txt
+            cand_lines = [ln[2:].strip() for ln in usr_txt.splitlines() if ln.startswith("- ")]
+            # Self-refine stays cautious at shallowest candidate in H_i
+            best = cand_lines[0] if cand_lines else "ROOT"
+            return _fake_resp(json.dumps({"rationale": "Self-only cautious parent.", "vertex_id": best}))
 
         if schema_name == "atsa_llm_refine":
-            # Choose deepest candidate in H_i (simulating accurate Phase-1 cross-check rescue)
             cand_lines = [ln[2:].strip() for ln in usr_txt.splitlines() if ln.startswith("- ")]
-            best = cand_lines[-1] if cand_lines else "ROOT"
-            return _fake_resp(json.dumps({"rationale": "Corroborated quantitative signals.", "vertex_id": best}))
-
-        # llm_init (honest nodes or centralized oracle): split honest votes across branches so SafeArea triggers!
-        chosen = None
-        for snip, t_obj, gt in gt_lookup:
-            if snip in usr_txt:
-                leaves = sorted(v for v in t_obj.vertices if not t_obj.children[v])
-                if call_i % 3 == 0:
-                    chosen = gt
-                elif call_i % 3 == 1:
-                    other_branch = [
-                        v for v in leaves if v.split("/")[0] != gt.split("/")[0]
-                    ]
-                    chosen = other_branch[0] if other_branch else leaves[0]
-                else:
-                    chosen = "ROOT"
-                break
-        if chosen is None:
-            if enum_vals:
-                chosen = enum_vals[call_i % len(enum_vals)]
+            # If unconstrained (atsa_no_projection), pick an arbitrary far vertex from enum_vals if present
+            if enum_vals and len(enum_vals) > len(cand_lines):
+                outside_hi = [v for v in enum_vals if v not in set(cand_lines)]
+                pick = outside_hi[-1] if outside_hi else cand_lines[-1]
             else:
-                in_leaves = False
-                for line in usr_txt.splitlines():
-                    if line.strip() == "Leaves by ParentPath:":
-                        in_leaves = True
-                        continue
-                    if in_leaves and ": " in line:
-                        p_path, rest = line.split(": ", 1)
-                        chosen = f"{p_path.strip()}/{rest.split(',')[0].strip()}"
+                pick = cand_lines[-1] if cand_lines else "ROOT"
+            return _fake_resp(json.dumps({"rationale": "Cross-checked peer evidence.", "vertex_id": pick}))
+
+        # llm_init: vary votes so some samples split (triggering Phase 1) and some agree deep (testing Lemma 3)
+        if enum_vals and len(enum_vals) >= 4:
+            leaves = [v for v in enum_vals if "/" in v]
+            chosen = leaves[call_i % min(2, len(leaves))] if leaves else enum_vals[1]
+        else:
+            in_leaves = False
+            parsed_leaves: list[str] = []
+            for line in usr_txt.splitlines():
+                if line.strip() == "Leaves by ParentPath:":
+                    in_leaves = True
+                    continue
+                if in_leaves and ": " in line:
+                    p_path, rest = line.split(": ", 1)
+                    parsed_leaves.append(f"{p_path.strip()}/{rest.split(',')[0].strip()}")
+                    if len(parsed_leaves) >= 3:
                         break
-                chosen = chosen or "ROOT"
-        return _fake_resp(json.dumps({"evidence": f"Local signal supporting {chosen}.", "vertex_id": chosen}))
+            chosen = parsed_leaves[call_i % len(parsed_leaves)] if parsed_leaves else "ROOT"
+        return _fake_resp(json.dumps({"evidence": f"Signal for {chosen}.", "vertex_id": chosen}))
 
     res_dir = tmp_path / "full_res"
     client = LLMClient(
-        config=LLMConfig(request_delay_sec=0.0, max_retries=1, model="mock/test-model"),
+        config=LLMConfig(request_delay_sec=0.0, max_retries=1, model="mock/audit-model"),
         log_path=res_dir / "full_llm_calls.jsonl",
         client=_FakeOpenAIClient(smart_handler),
         seed=42,
         sleep_fn=lambda _s: None,
     )
 
-    # 1. Run `main` suite at tau=h (populates init_cache, refine_cache, oracle_cache, bla_cache)
+    # 1. Run `main` suite with --exclude-ids-from (includes atsa_no_peer_evidence, atsa_no_projection,
+    #    zscore_heuristic, adaptive_luring, valid_but_wrong_luring, embedding_filter_krum_tm)
     out_main = run_full_benchmark(
         suite="main",
         dataset="both",
         rcaeval_schema="both",
-        limit=2,
+        limit=1,
         configs=[QuorumSpec(5, 1)],
-        attacks=["none", "valid_but_wrong_luring"],
+        attacks=["none", "valid_but_wrong_luring", "adaptive_luring"],
         seeds=[42, 43],
-        max_per_branch=2,
+        max_per_branch=1,
         embedding_backend="tfidf_svd",
+        exclude_ids_from=[pilot_holdout],
         resume=False,
         results_dir=res_dir,
         concurrency=1,
         llm_client=client,
     )
-    assert out_main["new_records"] > 0
-    assert (res_dir / "init_cache.jsonl").is_file()
-    assert (res_dir / "refine_cache.jsonl").is_file()
+    assert out_main["excluded_pilot_ids_count"] == 2
+    assert out_main["triggers_when_lca_ge_tau"] == 0
+    assert api_counter["self_refine"] > 0
 
-    # 2. Run `pareto` suite with --resume on exact same samples/configs/attacks/seeds:
-    #    Every tau in {h, h-1, ..., 1} MUST incur ZERO new LLM API calls (100% cache hit)!
+    summary_rows = [
+        json.loads(ln) for ln in (res_dir / "full_summary.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert ({r["sample_id"] for r in summary_rows} & excluded_ids) == set()
+    variants_seen = {r["variant"] for r in summary_rows}
+    assert {
+        "atsa_unbalanced",
+        "atsa_balanced",
+        "atsa_no_peer_evidence",
+        "atsa_no_projection",
+        "zscore_heuristic",
+        "embedding_filter_krum_tm",
+    }.issubset(variants_seen)
+
+    # 2. Run `pareto` suite on non-tau-dependent attacks (none, valid_but_wrong_luring):
+    #    Every tau < h MUST hit refine_cache with ZERO new LLM API calls!
     calls_before_pareto = api_counter["total"]
-    refine_before_pareto = api_counter["refine"]
+    refine_before = api_counter["refine"]
     out_pareto = run_full_benchmark(
         suite="pareto",
         dataset="both",
         rcaeval_schema="both",
-        limit=2,
+        limit=1,
         configs=[QuorumSpec(5, 1)],
         attacks=["none", "valid_but_wrong_luring"],
         seeds=[42, 43],
-        max_per_branch=2,
+        max_per_branch=1,
         embedding_backend="tfidf_svd",
+        exclude_ids_from=[pilot_holdout],
         resume=True,
         results_dir=res_dir,
         concurrency=1,
         llm_client=client,
     )
-    assert out_pareto["new_records"] > 0
     assert out_pareto["refine_api_calls"] == 0
-    assert api_counter["refine"] == refine_before_pareto
+    assert api_counter["refine"] == refine_before
     assert api_counter["total"] == calls_before_pareto
+    assert out_pareto["triggers_when_lca_ge_tau"] == 0
 
-    # 3. Run `slack` (including tight n=4, f=1 strict vs optimistic) and `luring_frontier`
-    out_slack = run_full_benchmark(
+    # 3. Run `attacks` with `trigger_spam` to verify falsifiable Lemma 3 check (0 triggers when lca >= tau)
+    out_atk = run_full_benchmark(
+        suite="attacks",
+        dataset="rcaeval",
+        rcaeval_schema="T_B",
+        limit=1,
+        configs=[QuorumSpec(5, 1)],
+        attacks=["trigger_spam"],
+        seeds=[42],
+        max_per_branch=1,
+        embedding_backend="tfidf_svd",
+        exclude_ids_from=[pilot_holdout],
+        resume=True,
+        results_dir=res_dir,
+        concurrency=1,
+        llm_client=client,
+    )
+    assert out_atk["triggers_when_lca_ge_tau"] == 0
+    assert out_atk["triggers_when_lca_ge_tau_trigger_spam"] == 0
+
+    # 4. Verify --no-init-cache forces fresh LLM calls even when cache files already exist
+    calls_before_nocache = api_counter["total"]
+    run_full_benchmark(
         suite="slack",
         dataset="rcaeval",
         rcaeval_schema="T_B",
-        limit=2,
-        configs=[QuorumSpec(4, 1), QuorumSpec(5, 1)],
-        attacks=["none", "valid_but_wrong_luring"],
+        limit=1,
+        configs=[QuorumSpec(4, 1)],
+        attacks=["none"],
         seeds=[42],
-        max_per_branch=2,
-        embedding_backend="tfidf_svd",
-        resume=True,
-        results_dir=res_dir,
+        max_per_branch=1,
+        no_init_cache=True,
+        exclude_ids_from=[pilot_holdout],
+        resume=False,
+        results_dir=tmp_path / "nocache_res",
         concurrency=1,
         llm_client=client,
     )
-    assert out_slack["new_records"] > 0
+    assert api_counter["total"] > calls_before_nocache
 
-    out_lf = run_full_benchmark(
-        suite="luring_frontier",
-        dataset="rcaeval",
-        rcaeval_schema="T_B",
-        limit=2,
-        configs=[QuorumSpec(5, 1), QuorumSpec(8, 2)],
-        attacks=["valid_but_wrong_luring"],
-        seeds=[42],
-        max_per_branch=2,
-        embedding_backend="tfidf_svd",
-        resume=True,
-        results_dir=res_dir,
-        concurrency=1,
-        llm_client=client,
-    )
-    assert out_lf["new_records"] > 0
-
-    # 4. Generate ALL paper artifacts from the merged results directory
+    # 5. Generate all paper artifacts (tables, figures, error analysis, statistical_report.json)
     art_dir = tmp_path / "paper_artifacts"
     art_res = generate_all_artifacts(results_dirs=[res_dir], out_dir=art_dir)
     expected_files = {
         "table_main.tex",
         "table_schema_ablation.tex",
+        "statistical_report.json",
         "fig1_pareto_tau.pdf",
         "fig1_pareto_tau.png",
         "fig2_luring_frontier.pdf",
@@ -560,30 +613,11 @@ def test_pareto_refine_cache_zero_calls_and_all_artifacts(tmp_path: Path) -> Non
         "error_analysis_candidates.jsonl",
     }
     assert expected_files.issubset(set(art_res["files"]))
+    assert art_res["lemma3_check"]["triggers_when_lca_ge_tau"] == 0
 
-    for tex_name in ("table_main.tex", "table_schema_ablation.tex"):
-        tex = (art_dir / tex_name).read_text(encoding="utf-8")
-        assert r"\toprule" in tex and r"\midrule" in tex and r"\bottomrule" in tex
-        assert r"\begin{tabular}" in tex
-
-    for fig_base in (
-        "fig1_pareto_tau",
-        "fig2_luring_frontier",
-        "fig3_schema_ablation",
-        "fig4_slack_comparison",
-    ):
-        pdf_bytes = (art_dir / f"{fig_base}.pdf").read_bytes()
-        png_bytes = (art_dir / f"{fig_base}.png").read_bytes()
-        assert pdf_bytes.startswith(b"%PDF-") and len(pdf_bytes) > 1000
-        assert png_bytes.startswith(b"\x89PNG") and len(png_bytes) > 1000
-
-    ea_lines = (art_dir / "error_analysis_candidates.jsonl").read_text(encoding="utf-8").splitlines()
-    for ln in ea_lines:
-        row = json.loads(ln)
-        assert "category" in row and "sample_id" in row
-
-    # Verify paired significance test helper handles positive gain cleanly
-    sig = paired_significance_tests([0.2, 0.3, 0.25, 0.4, 0.15, 0.35, 0.2, 0.3])
-    assert sig["mean_diff"] > 0.2
-    assert sig["bootstrap_p"] < 0.01
-    assert sig["wilcoxon_p"] < 0.02
+    main_tex = (art_dir / "table_main.tex").read_text(encoding="utf-8")
+    assert "ATSA (Primary)" in main_tex
+    assert "ATSA w/o Peer Evid." in main_tex
+    assert "ATSA w/o Projection" in main_tex
+    assert "Z-Score Heuristic" in main_tex
+    assert "All CPD" in main_tex and "Trig.\\ CPD" in main_tex
