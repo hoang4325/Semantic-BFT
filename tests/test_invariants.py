@@ -1296,3 +1296,85 @@ def test_10000_random_runs_invariants() -> None:
     assert phase2_llm_calls == 0
     assert empty_esafe_on_trigger == 0
     assert triggered_runs > 0
+
+
+def test_slack_theorem_tightness_boundary_m_2f_plus_1_vs_2f_plus_2() -> None:
+    """Package 4: Verify SafeArea slack theorem tightness across random trees and f in {1..5}.
+
+    1. Necessity: for m == 2f + 1, |SafeArea(T, M, f)| == 1 ALWAYS (and for m <= 2f, the Tukey
+       condition 'every component of T \\ {w} has <= m - f - 1 votes' yields at most 1 vertex).
+    2. Sufficiency / Tightness: at m == 2f + 2, concrete witness configurations achieve |H| >= 2
+       for every f in {1..5} (placing f+1 votes on each endpoint of any path P(u, v) yields H = P(u, v)).
+    """
+    rng = random.Random(202604)
+
+    # 1. Necessity across random trees and f in {1, 2, 3, 4, 5}
+    for f in (1, 2, 3, 4, 5):
+        m_tight = 2 * f + 1
+        for _ in range(100):
+            tree = generate_random_tree(rng.randint(2, 5), rng)
+            # Mix uniform random votes and extreme two-endpoint split votes
+            if rng.random() < 0.5 and len(tree.vertices) >= 2:
+                u, v = rng.sample(tree.vertices, 2)
+                votes = [(i, u if i < f + 1 else v) for i in range(m_tight)]
+            else:
+                votes = [(i, rng.choice(tree.vertices)) for i in range(m_tight)]
+            H = safe_area(tree, votes, f)
+            assert len(H) == 1, f"Expected |H|==1 at f={f}, m={m_tight}, got {H}"
+
+            # Also verify brute-force Tukey condition for m = 2f (strictly < 2f + 1): never >= 2 vertices
+            m_below = 2 * f
+            votes_below = votes[:m_below]
+            counts: dict[Any, int] = {}
+            for _sid, vert in votes_below:
+                counts[vert] = counts.get(vert, 0) + 1
+            limit_below = m_below - f - 1  # == f - 1
+            qualifying = []
+            for w in tree.vertices:
+                # BFS components of T \ {w}
+                visited = {w}
+                ok = True
+                for nb in tree.adj[w]:
+                    if nb in visited:
+                        continue
+                    stack = [nb]
+                    visited.add(nb)
+                    comp_cnt = 0
+                    while stack:
+                        cur = stack.pop()
+                        comp_cnt += counts.get(cur, 0)
+                        for nxt in tree.adj[cur]:
+                            if nxt not in visited:
+                                visited.add(nxt)
+                                stack.append(nxt)
+                    if comp_cnt > limit_below:
+                        ok = False
+                        break
+                if ok:
+                    qualifying.append(w)
+            assert len(qualifying) <= 1, f"Expected <= 1 vertex at m=2f={m_below}, got {qualifying}"
+
+    # 2. Sufficiency / Tightness at m == 2f + 2 on concrete examples AND random trees
+    concrete_tree = RootedTree(["r", "A", "B", "A1", "B1"], [("r", "A"), ("r", "B"), ("A", "A1"), ("B", "B1")], "r")
+    # Concrete example 1: f=1, m=3 (2 at A, 1 at B) -> H = {A} (|H|=1)
+    assert safe_area(concrete_tree, [(0, "A"), (1, "A"), (2, "B")], f=1) == {"A"}
+    # Concrete example 2: f=1, m=4 (2 at A, 2 at B) -> H = {A, r, B} (|H|=3 >= 2)
+    assert safe_area(concrete_tree, [(0, "A"), (1, "A"), (2, "B"), (3, "B")], f=1) == {"A", "r", "B"}
+    # Concrete example 3: f=2, m=6 (3 at A1, 3 at B1) -> H = {A1, A, r, B, B1} (|H|=5 >= 2)
+    assert safe_area(
+        concrete_tree,
+        [(0, "A1"), (1, "A1"), (2, "A1"), (3, "B1"), (4, "B1"), (5, "B1")],
+        f=2,
+    ) == {"A1", "A", "r", "B", "B1"}
+
+    # Generalized constructive tightness for every f in {1..5} on random trees
+    for f in (1, 2, 3, 4, 5):
+        m_slack = 2 * f + 2
+        for _ in range(30):
+            tree = generate_random_tree(rng.randint(2, 5), rng)
+            u, v = rng.sample(tree.vertices, 2)
+            votes_split = [(i, u if i < f + 1 else v) for i in range(m_slack)]
+            H_slack = safe_area(tree, votes_split, f)
+            expected_path = tree_convex_hull(tree, [u, v])
+            assert H_slack == expected_path
+            assert len(H_slack) == distance(tree, u, v) + 1 >= 2
