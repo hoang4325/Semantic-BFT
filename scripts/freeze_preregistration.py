@@ -502,7 +502,13 @@ def create_preregistration_manifest(
                 "static_whitebox_luring",
                 "trigger_spam",
             ],
-            "additional_attacks": ["out_of_hull", "valid_but_wrong_luring", "equivocation"],
+            "additional_attacks": [
+                "out_of_hull",
+                "valid_but_wrong_luring",
+                "equivocation",
+                "adaptive_phase2_luring",
+                "prompt_injection_luring",
+            ],
             "variants": [
                 "nowak_rybicki_pure",
                 "atsa_unbalanced",

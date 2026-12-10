@@ -94,6 +94,8 @@ ATTACK_DISPLAY = {
     "static_whitebox_luring": "Whitebox-Luring",
     "equivocation": "Equivocation",
     "trigger_spam": "Trigger-Spam",
+    "adaptive_phase2_luring": "Adaptive-P2",
+    "prompt_injection_luring": "Prompt-Injection",
 }
 TARGETED_ATTACKS = frozenset(
     {
@@ -102,6 +104,8 @@ TARGETED_ATTACKS = frozenset(
         "static_whitebox_luring",
         "equivocation",
         "trigger_spam",
+        "adaptive_phase2_luring",
+        "prompt_injection_luring",
     }
 )
 
