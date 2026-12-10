@@ -679,17 +679,17 @@ def run_bla_weak_validity(
 
     byz_claims_by_id: dict[int, frozenset[str]] = {}
     all_forged_claims: set[str] = set()
-    active_byz = attack_plan.attack not in ("none", "crash_silent") and len(byzantine_ids) > 0
+    active_byz = (
+        (not attack_plan.phase2_silent)
+        and attack_plan.attack not in ("none", "crash_silent", "silent_adversarial_slice")
+        and len(byzantine_ids) > 0
+    )
     if active_byz:
-        if attack_plan.attack == "silent_adversarial_slice":
-            for bid in byzantine_ids:
-                byz_claims_by_id[bid] = frozenset()
-        else:
-            for bid in byzantine_ids:
-                v_prim = attack_plan.phase2_targets_by_byz.get(bid, (sample.tree.root, sample.tree.root))[0]
-                f_claims = _forged_bla_claims_from_vertex(sample, str(v_prim), honest_union)
-                byz_claims_by_id[bid] = f_claims
-                all_forged_claims.update(f_claims)
+        for bid in byzantine_ids:
+            v_prim = attack_plan.phase2_targets_by_byz.get(bid, (sample.tree.root, sample.tree.root))[0]
+            f_claims = _forged_bla_claims_from_vertex(sample, str(v_prim), honest_union)
+            byz_claims_by_id[bid] = f_claims
+            all_forged_claims.update(f_claims)
 
     forged_only = all_forged_claims - honest_union
 
@@ -887,11 +887,20 @@ def run_coordinate_wise_atsa(
         p1_byz_coord: dict[int, dict[int, InitMessage]] = {}
         p2_byz_coord: dict[int, tuple[str, str]] = {}
         if active_byz:
-            for bid in byzantine_ids:
-                if attack_plan.attack == "silent_adversarial_slice":
-                    p1_byz_coord[bid] = {rx: InitMessage("ROOT", "") for rx in honest_ids}
-                    p2_byz_coord[bid] = ("ROOT", "ROOT")
-                else:
+            if attack_plan.attack == "silent_adversarial_slice":
+                c_counts = Counter(h_coord_inputs.values())
+                v_mimic_c = (
+                    max(
+                        c_counts.keys(),
+                        key=lambda v: (c_counts[v], 0 if v == "ROOT" else 1, str(v)),
+                    )
+                    if c_counts
+                    else "ROOT"
+                )
+                for bid in byzantine_ids:
+                    p1_byz_coord[bid] = {rx: InitMessage(v_mimic_c, "") for rx in honest_ids}
+            else:
+                for bid in byzantine_ids:
                     v_p = _extract_slot_value(byz_claims_prim.get(bid, frozenset()), slot)
                     v_a = _extract_slot_value(byz_claims_alt.get(bid, frozenset()), slot)
                     if v_p != "ROOT":
@@ -919,6 +928,7 @@ def run_coordinate_wise_atsa(
             phase1_init_by_byz=p1_byz_coord,
             phase2_targets_by_byz=p2_byz_coord,
             phase2_equivocate=attack_plan.phase2_equivocate,
+            phase2_silent=attack_plan.phase2_silent,
             luring_mode=attack_plan.luring_mode,
         )
         use_p1 = refine_fn_factory is not None
@@ -933,7 +943,9 @@ def run_coordinate_wise_atsa(
             seed=eff_sched_seed,
             use_phase1=use_p1,
             enable_projection=True,
-            byzantine_strategy="silent" if not active_byz else "equivocate_and_forge",
+            byzantine_strategy="silent"
+            if (not active_byz or attack_plan.phase2_silent)
+            else "equivocate_and_forge",
         )
         sim_c = run_protocol_with_attack(
             tree=coord_tree,

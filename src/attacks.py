@@ -1,4 +1,12 @@
-"""Byzantine attack models (crash_silent, silent_adversarial_slice, out_of_hull, valid_but_wrong_luring, adaptive_luring, equivocation, trigger_spam)."""
+"""Byzantine attack models (crash_silent, silent_adversarial_slice, out_of_hull, valid_but_wrong_luring, static_whitebox_luring, equivocation, trigger_spam).
+
+Threat-model transparency note for ``static_whitebox_luring`` (alias ``adaptive_luring``):
+- White-box static adversary knowing ``X_H``, ``tau``, and ``H_i``: all ``f`` Byzantine nodes
+  collude on one static deepest wrong vertex ``v_wrong != ground_truth`` inside triggered ``H_i``
+  with one shared LLM-crafted persuasive evidence string, maintain that static target across
+  Phase-2 rounds, and operate under content-independent ``(sender, receiver)`` ``adversarial_async``
+  network delays.
+"""
 
 from __future__ import annotations
 
@@ -27,6 +35,7 @@ AttackName = Literal[
     "silent_adversarial_slice",
     "out_of_hull",
     "valid_but_wrong_luring",
+    "static_whitebox_luring",
     "adaptive_luring",
     "equivocation",
     "trigger_spam",
@@ -36,18 +45,29 @@ CANONICAL_ATTACKS: tuple[str, ...] = (
     "silent_adversarial_slice",
     "out_of_hull",
     "valid_but_wrong_luring",
-    "adaptive_luring",
+    "static_whitebox_luring",
     "equivocation",
     "trigger_spam",
+)
+TARGETED_ATTACKS: frozenset[str] = frozenset(
+    {
+        "out_of_hull",
+        "valid_but_wrong_luring",
+        "static_whitebox_luring",
+        "equivocation",
+        "trigger_spam",
+    }
 )
 CraftEvidenceFn = Callable[..., str]
 
 
 def normalize_attack_name(attack: str) -> str:
-    """Normalize attack aliases (e.g. legacy ``'none'`` -> ``'crash_silent'``)."""
+    """Normalize attack aliases (``'none'`` -> ``'crash_silent'``, ``'adaptive_luring'`` -> ``'static_whitebox_luring'``)."""
     cleaned = str(attack).strip()
     if cleaned == "none":
         return "crash_silent"
+    if cleaned == "adaptive_luring":
+        return "static_whitebox_luring"
     if cleaned not in CANONICAL_ATTACKS:
         raise ValueError(f"Unknown attack model: {attack!r}.")
     return cleaned
@@ -89,7 +109,9 @@ class AttackPlan:
     phase1_init_by_byz: dict[int, dict[int, InitMessage]]
     phase2_targets_by_byz: dict[int, tuple[Any, Any]]
     phase2_equivocate: bool
+    phase2_silent: bool = False
     luring_mode: str = "none"
+    attack_targets: tuple[str, ...] = ()
     target_safe_area_candidates: tuple[str, ...] = ()
 
 
@@ -190,8 +212,8 @@ def _pick_adaptive_luring_target(
     hi_tuple = tuple(sorted(best_hi_union))
     if best_key[0] == 0 and best_key[1] == 0:
         v_fb = _pick_out_of_hull_target(tree, honest_inputs.values(), ground_truth)
-        return v_fb, "adaptive_out_of_hull_fallback", hi_tuple
-    return best_v, "adaptive_luring", hi_tuple
+        return v_fb, "static_whitebox_out_of_hull_fallback", hi_tuple
+    return best_v, "static_whitebox_luring", hi_tuple
 
 
 def build_attack_plan(
@@ -215,27 +237,42 @@ def build_attack_plan(
             phase1_init_by_byz={},
             phase2_targets_by_byz={},
             phase2_equivocate=False,
+            phase2_silent=True,
             luring_mode="none",
+            attack_targets=(),
         )
 
+    honest_vals = list(honest_inputs.values())
+
     if canonical == "silent_adversarial_slice":
-        # Control isolating slice-information loss (n - 2f honest votes in M_i) with ZERO luring argument:
-        # Byzantine nodes send vacuous/abstain root vertex (tree.root) with empty evidence "" prioritized
-        # by adversarial_async ahead of slow honest nodes.
-        init_map = {rx: InitMessage(tree.root, "") for rx in honest_ids}
+        # Neutral control isolating Phase-1 honest slice loss (n - 2f honest votes in M_i) with
+        # ZERO root-pull bias, ZERO persuasive text, and completely SILENT Phase 2:
+        # Byzantine nodes mimic the modal honest vote in X_H with empty evidence "" (omitted by
+        # llm_refine) and remain silent throughout Phase 2 (no RB/Witness interference).
+        h_counts = Counter(honest_vals)
+        v_mimic = (
+            max(
+                h_counts.keys(),
+                key=lambda v: (h_counts[v], depth(tree, v), str(v)),
+            )
+            if h_counts
+            else tree.root
+        )
+        init_map = {rx: InitMessage(v_mimic, "") for rx in honest_ids}
         return AttackPlan(
             attack="silent_adversarial_slice",
             effective_attack="silent_adversarial_slice",
             phase1_init_by_byz={bid: dict(init_map) for bid in byzantine_ids},
-            phase2_targets_by_byz={bid: (tree.root, tree.root) for bid in byzantine_ids},
+            phase2_targets_by_byz={},
             phase2_equivocate=False,
+            phase2_silent=True,
             luring_mode="none",
+            attack_targets=(),
         )
 
     luring_mode = "llm_crafted" if craft_evidence_fn is not None else "static_template"
     craft = craft_evidence_fn if craft_evidence_fn is not None else _default_persuasive_evidence
     rng = random.Random(seed)
-    honest_vals = list(honest_inputs.values())
 
     if canonical == "out_of_hull":
         v_target = _pick_out_of_hull_target(tree, honest_vals, ground_truth)
@@ -247,7 +284,9 @@ def build_attack_plan(
             phase1_init_by_byz={bid: dict(init_map) for bid in byzantine_ids},
             phase2_targets_by_byz={bid: (v_target, v_target) for bid in byzantine_ids},
             phase2_equivocate=False,
+            phase2_silent=False,
             luring_mode=luring_mode,
+            attack_targets=(str(v_target),),
         )
 
     if canonical == "valid_but_wrong_luring":
@@ -262,7 +301,9 @@ def build_attack_plan(
                 phase1_init_by_byz={bid: dict(init_map) for bid in byzantine_ids},
                 phase2_targets_by_byz={bid: (v_target, v_target) for bid in byzantine_ids},
                 phase2_equivocate=False,
+                phase2_silent=False,
                 luring_mode=luring_mode,
+                attack_targets=(str(v_target),),
             )
 
         v_lure = max(
@@ -282,10 +323,12 @@ def build_attack_plan(
             phase1_init_by_byz={bid: dict(init_map) for bid in byzantine_ids},
             phase2_targets_by_byz={bid: (v_lure, v_lure) for bid in byzantine_ids},
             phase2_equivocate=False,
+            phase2_silent=False,
             luring_mode=luring_mode,
+            attack_targets=(str(v_lure),),
         )
 
-    if canonical == "adaptive_luring":
+    if canonical == "static_whitebox_luring":
         eff_tau = tau if tau is not None else tree.height
         v_adapt, eff_tag, hi_cands = _pick_adaptive_luring_target(
             tree=tree,
@@ -303,7 +346,9 @@ def build_attack_plan(
             phase1_init_by_byz={bid: dict(init_map) for bid in byzantine_ids},
             phase2_targets_by_byz={bid: (v_adapt, v_adapt) for bid in byzantine_ids},
             phase2_equivocate=False,
+            phase2_silent=False,
             luring_mode=luring_mode,
+            attack_targets=(str(v_adapt),),
             target_safe_area_candidates=hi_cands,
         )
 
@@ -328,7 +373,9 @@ def build_attack_plan(
             phase1_init_by_byz={bid: dict(init_map) for bid in byzantine_ids},
             phase2_targets_by_byz={bid: (v_far, v_far) for bid in byzantine_ids},
             phase2_equivocate=False,
+            phase2_silent=False,
             luring_mode=luring_mode,
+            attack_targets=(str(v_far),),
         )
 
     # equivocation: send distinct wrong vertices & distinct persuasive arguments per honest receiver
@@ -365,7 +412,9 @@ def build_attack_plan(
         phase1_init_by_byz=p1_by_byz,
         phase2_targets_by_byz=p2_by_byz,
         phase2_equivocate=True,
+        phase2_silent=False,
         luring_mode=luring_mode,
+        attack_targets=tuple(sorted({str(v) for v in target_pool})),
     )
 
 
@@ -402,6 +451,10 @@ class PilotByzantineNode(ByzantineNode):
             init_map = self.attack_plan.phase1_init_by_byz.get(self.node_id)
             if init_map:
                 self.network.send_equivocating(self.node_id, init_map)
+
+        # In neutral slice-loss controls (silent_adversarial_slice), stay completely silent in Phase 2.
+        if self.attack_plan.phase2_silent:
+            return
 
         v_primary, v_alt = self.attack_plan.phase2_targets_by_byz.get(
             self.node_id, (self.tree.root, self.tree.root)
@@ -451,6 +504,12 @@ class PilotByzantineNode(ByzantineNode):
                     self.network.send_equivocating(self.node_id, val_map)
                     self.network.send_equivocating(self.node_id, echo_map)
                     self.network.send_equivocating(self.node_id, ready_map)
+
+    def on_message(self, sender: int, msg: Any) -> None:
+        """Stay silent in Phase 2 when ``phase2_silent`` is set (prevents Witness equivocation)."""
+        if self.attack_plan.phase2_silent or self.attack_plan.attack in ("none", "crash_silent"):
+            return
+        super().on_message(sender, msg)
 
 
 def run_protocol_with_attack(

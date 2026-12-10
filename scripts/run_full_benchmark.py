@@ -63,7 +63,7 @@ from src.datasets import (
     load_rcaeval_samples,
     split_into_units,
 )
-from src.llm_client import LLMClient, LLMConfig
+from src.llm_client import LLMClient, LLMConfig, compute_prompt_template_hash
 from src.tree_ops import RootedTree, depth, distance, lca_set, shallow_center
 
 SUITE_CHOICES = ("main", "pareto", "attacks", "slack", "luring_frontier", "all")
@@ -124,6 +124,20 @@ def _compute_replicate_vote_agreement(
     return round(agree_pairs / total_pairs, 6)
 
 
+def _mean_dist_to_targets(
+    tree: RootedTree,
+    decisions: Iterable[Any],
+    attack_targets: Sequence[str],
+) -> float | None:
+    """Mean tree distance from honest decisions to the nearest adversarial target vertex (None if untargeted)."""
+    valid_targets = [t for t in attack_targets if t in tree]
+    vals = list(decisions)
+    if not valid_targets or not vals:
+        return None
+    total = sum(min(distance(tree, y_i, t) for t in valid_targets) for y_i in vals)
+    return total / len(vals)
+
+
 def _compute_structural_trigger(
     tree: RootedTree,
     honest_inputs: Mapping[int, str],
@@ -148,7 +162,7 @@ def _compute_structural_trigger(
         use_phase1=True,
         enable_projection=True,
         byzantine_strategy="silent"
-        if attack_plan.attack in ("none", "crash_silent")
+        if (attack_plan.phase2_silent or attack_plan.attack in ("none", "crash_silent"))
         else "equivocate_and_forge",
     )
     dry_refine = {
@@ -275,6 +289,8 @@ def _make_refine_cache_key(
     node_id: int,
     sorted_H_i: tuple[str, ...],
     evidence_hash: str,
+    temperature: float = 0.3,
+    prompt_hash: str = "",
 ) -> tuple[Any, ...]:
     return (
         dataset,
@@ -290,6 +306,8 @@ def _make_refine_cache_key(
         node_id,
         sorted_H_i,
         evidence_hash,
+        round(float(temperature), 3),
+        str(prompt_hash),
     )
 
 
@@ -493,6 +511,8 @@ class BenchmarkCacheStore:
                 int(r["seed"]),
                 str(r["model_tag"]),
                 round(float(r.get("noise_level", 0.0)), 4),
+                round(float(r.get("temperature", 0.3)), 3),
+                str(r.get("prompt_hash", "")),
             )
             self.init_cache[k] = r
 
@@ -511,6 +531,8 @@ class BenchmarkCacheStore:
                 node_id=int(r["node_id"]),
                 sorted_H_i=tuple(str(u) for u in r["sorted_H_i"]),
                 evidence_hash=str(r["evidence_hash"]),
+                temperature=float(r.get("temperature", 0.3)),
+                prompt_hash=str(r.get("prompt_hash", "")),
             )
             self.refine_cache[k] = r
 
@@ -649,7 +671,12 @@ def _summary_key(rec: Mapping[str, Any]) -> tuple[Any, ...]:
     elif var_norm == "zscore_heuristic":
         var_norm = "centralized_zscore_heuristic"
     atk_raw = str(rec["attack"])
-    atk_norm = "crash_silent" if atk_raw == "none" else atk_raw
+    if atk_raw == "none":
+        atk_norm = "crash_silent"
+    elif atk_raw == "adaptive_luring":
+        atk_norm = "static_whitebox_luring"
+    else:
+        atk_norm = atk_raw
     return (
         str(rec["suite"]),
         str(rec["dataset"]),
@@ -742,7 +769,7 @@ def _build_tasks_for_suite(
             "silent_adversarial_slice",
             "out_of_hull",
             "valid_but_wrong_luring",
-            "adaptive_luring",
+            "static_whitebox_luring",
         ]
         base_variants: tuple[tuple[str, int | None], ...] = (
             ("nowak_rybicki_pure", None),
@@ -895,7 +922,7 @@ def _build_tasks_for_suite(
             "crash_silent",
             "silent_adversarial_slice",
             "valid_but_wrong_luring",
-            "adaptive_luring",
+            "static_whitebox_luring",
         ]
         base_variants = (
             ("nowak_rybicki_pure", None),
@@ -951,7 +978,7 @@ def _build_tasks_for_suite(
             "crash_silent",
             "silent_adversarial_slice",
             "valid_but_wrong_luring",
-            "adaptive_luring",
+            "static_whitebox_luring",
         ]
         base_variants = (
             ("nowak_rybicki_pure", None),
@@ -1082,29 +1109,39 @@ def run_full_benchmark(
     existing_records: list[dict[str, Any]] = []
     completed_keys: set[tuple[Any, ...]] = set()
     existing_nr_cpd: dict[tuple[Any, ...], float] = {}
+    existing_nr_dist: dict[tuple[Any, ...], float | None] = {}
     if resume:
         existing_records = _load_jsonl(summary_path)
         for rec in existing_records:
             completed_keys.add(_summary_key(rec))
             if rec.get("variant") == "nowak_rybicki_pure":
-                atk_r = "crash_silent" if str(rec["attack"]) == "none" else str(rec["attack"])
-                existing_nr_cpd[
-                    (
-                        str(rec["suite"]),
-                        str(rec["dataset"]),
-                        str(rec["schema_name"]),
-                        str(rec["sample_id"]),
-                        str(rec["config_id"]),
-                        str(rec["wait_mode"]),
-                        int(rec["tau"]),
-                        atk_r,
-                        int(rec["seed"]),
-                        str(rec["model_tag"]),
-                        round(float(rec.get("noise_level", 0.0)), 4),
-                    )
-                ] = float(rec["cpd"])
+                atk_r_raw = str(rec["attack"])
+                atk_r = (
+                    "crash_silent"
+                    if atk_r_raw == "none"
+                    else ("static_whitebox_luring" if atk_r_raw == "adaptive_luring" else atk_r_raw)
+                )
+                lk = (
+                    str(rec["suite"]),
+                    str(rec["dataset"]),
+                    str(rec["schema_name"]),
+                    str(rec["sample_id"]),
+                    str(rec["config_id"]),
+                    str(rec["wait_mode"]),
+                    int(rec["tau"]),
+                    atk_r,
+                    int(rec["seed"]),
+                    str(rec["model_tag"]),
+                    round(float(rec.get("noise_level", 0.0)), 4),
+                )
+                existing_nr_cpd[lk] = float(rec["cpd"])
+                existing_nr_dist[lk] = rec.get("mean_dist_to_attack_target")
     elif summary_path.exists():
         summary_path.unlink()
+
+    init_prompt_hash = compute_prompt_template_hash("init")
+    refine_prompt_hash = compute_prompt_template_hash("refine")
+    dist_temp_round = round(float(distributed_temperature), 3)
 
     summary_lock = threading.Lock()
     print_lock = threading.Lock()
@@ -1187,6 +1224,8 @@ def run_full_benchmark(
             task.seed,
             model_tag,
             nl_round,
+            dist_temp_round,
+            init_prompt_hash,
         )
         cached_init = caches.get_init(init_key) if needs_llm_init else None
         if needs_llm_init and cached_init is None:
@@ -1228,6 +1267,8 @@ def run_full_benchmark(
                 "seed": task.seed,
                 "model_tag": model_tag,
                 "noise_level": nl_round,
+                "temperature": dist_temp_round,
+                "prompt_hash": init_prompt_hash,
                 "honest_inputs": {str(k): v for k, v in honest_inputs.items()},
                 "honest_evidence": {str(k): v for k, v in honest_evidence.items()},
                 "init_prompt_tokens": init_p_tok,
@@ -1357,6 +1398,7 @@ def run_full_benchmark(
         )
         with summary_lock:
             nr_cpd_ref: float | None = existing_nr_cpd.get(nr_lookup_key)
+            nr_dist_ref: float | None = existing_nr_dist.get(nr_lookup_key)
         atsa_cpd_ref: float | None = None
         task_cache_hits = 0
         task_api_calls = 0
@@ -1383,7 +1425,7 @@ def run_full_benchmark(
                     use_phase1=use_p1,
                     enable_projection=enable_proj,
                     byzantine_strategy="silent"
-                    if task.attack in ("none", "crash_silent")
+                    if (attack_plan.phase2_silent or attack_plan.attack in ("none", "crash_silent"))
                     else "equivocate_and_forge",
                 )
 
@@ -1424,7 +1466,7 @@ def run_full_benchmark(
                                     sample_id=sample.sample_id,
                                     n=n,
                                     f=f,
-                                    attack=task.attack,
+                                    attack=attack_plan.attack,
                                     variant=v_name,
                                     max_per_branch=v_mpb,
                                     seed=task.seed,
@@ -1432,6 +1474,8 @@ def run_full_benchmark(
                                     node_id=node_idx,
                                     sorted_H_i=sorted_hi,
                                     evidence_hash=ev_hash,
+                                    temperature=dist_temp_round,
+                                    prompt_hash=refine_prompt_hash,
                                 )
                                 cached_ref = caches.get_refine(r_key)
                                 if cached_ref is not None:
@@ -1485,7 +1529,7 @@ def run_full_benchmark(
                                         "sample_id": sample.sample_id,
                                         "n": n,
                                         "f": f,
-                                        "attack": task.attack,
+                                        "attack": attack_plan.attack,
                                         "variant": v_name,
                                         "max_per_branch": v_mpb,
                                         "seed": task.seed,
@@ -1493,6 +1537,8 @@ def run_full_benchmark(
                                         "node_id": node_idx,
                                         "sorted_H_i": list(sorted_hi),
                                         "evidence_hash": ev_hash,
+                                        "temperature": dist_temp_round,
+                                        "prompt_hash": refine_prompt_hash,
                                         "vertex_id": r_resp.vertex_id,
                                         "projected_vertex": r_resp.projected_vertex,
                                         "rationale": r_resp.rationale,
@@ -1541,19 +1587,37 @@ def run_full_benchmark(
                 cpd, leaf_acc, deep_wrong = compute_tree_accuracy_metrics(
                     tree, decs, sample.ground_truth
                 )
+                dist_to_target = _mean_dist_to_targets(tree, decs, attack_plan.attack_targets)
                 task_cache_hits += refine_tel["cache_hits"]
                 task_api_calls += refine_tel["api_calls"]
 
                 if variant_name == "nowak_rybicki_pure":
                     nr_cpd_ref = cpd
+                    nr_dist_ref = dist_to_target
                     with summary_lock:
                         existing_nr_cpd[nr_lookup_key] = cpd
+                        existing_nr_dist[nr_lookup_key] = dist_to_target
                 elif variant_name == "atsa_unbalanced":
                     atsa_cpd_ref = cpd
 
                 delta_vs_nr = (cpd - nr_cpd_ref) if nr_cpd_ref is not None else 0.0
+                delta_dist_vs_nr = (
+                    (dist_to_target - nr_dist_ref)
+                    if (dist_to_target is not None and nr_dist_ref is not None)
+                    else None
+                )
+                # Directional luring: distance to attacker's v_target strictly decreased vs NR on a
+                # triggered targeted attack (never fires on non-triggered, crash_silent, or silent_slice).
                 lured_flag = bool(
-                    nr_cpd_ref is not None
+                    structural_triggered
+                    and dist_to_target is not None
+                    and nr_dist_ref is not None
+                    and variant_name != "nowak_rybicki_pure"
+                    and dist_to_target < nr_dist_ref - 1e-12
+                )
+                cpd_degraded_flag = bool(
+                    structural_triggered
+                    and nr_cpd_ref is not None
                     and variant_name != "nowak_rybicki_pure"
                     and cpd < nr_cpd_ref - 1e-12
                 )
@@ -1599,7 +1663,15 @@ def run_full_benchmark(
                     "init_parse_errors": init_parse_errs,
                     "cpd": round(cpd, 6),
                     "delta_cpd_vs_nr": round(delta_vs_nr, 6),
+                    "attack_targets": list(attack_plan.attack_targets),
+                    "mean_dist_to_attack_target": (
+                        round(dist_to_target, 6) if dist_to_target is not None else None
+                    ),
+                    "delta_dist_to_target_vs_nr": (
+                        round(delta_dist_vs_nr, 6) if delta_dist_vs_nr is not None else None
+                    ),
                     "lured": lured_flag,
+                    "cpd_degraded_vs_nr": cpd_degraded_flag,
                     "leaf_acc": round(leaf_acc, 6),
                     "deep_wrong_rate": round(deep_wrong, 6),
                     "lca_init_depth": lca_init_depth,
@@ -1730,6 +1802,8 @@ def run_full_benchmark(
                                             node_id=node_idx,
                                             sorted_H_i=sorted_hi,
                                             evidence_hash=ev_hash,
+                                            temperature=dist_temp_round,
+                                            prompt_hash=refine_prompt_hash,
                                         )
                                         cached_r = caches.get_refine(r_key)
                                         if cached_r is not None:
@@ -1777,6 +1851,8 @@ def run_full_benchmark(
                                                 "node_id": node_idx,
                                                 "sorted_H_i": list(sorted_hi),
                                                 "evidence_hash": ev_hash,
+                                                "temperature": dist_temp_round,
+                                                "prompt_hash": refine_prompt_hash,
                                                 "vertex_id": r_resp.vertex_id,
                                                 "projected_vertex": r_resp.projected_vertex,
                                                 "rationale": r_resp.rationale,
@@ -1895,8 +1971,26 @@ def run_full_benchmark(
                     raise ValueError(f"Unknown baseline variant {variant_name!r}.")
 
                 delta_vs_nr = (b_metrics.cpd - nr_cpd_ref) if nr_cpd_ref is not None else 0.0
+                b_dist_to_target = _mean_dist_to_targets(
+                    tree, b_metrics.decisions.values(), attack_plan.attack_targets
+                )
+                b_delta_dist_vs_nr = (
+                    (b_dist_to_target - nr_dist_ref)
+                    if (b_dist_to_target is not None and nr_dist_ref is not None)
+                    else None
+                )
                 lured_flag = bool(
-                    nr_cpd_ref is not None and b_metrics.cpd < nr_cpd_ref - 1e-12
+                    structural_triggered
+                    and b_dist_to_target is not None
+                    and nr_dist_ref is not None
+                    and b_metrics.variant not in ("centralized_oracle", "centralized_zscore_heuristic")
+                    and b_dist_to_target < nr_dist_ref - 1e-12
+                )
+                cpd_degraded_flag = bool(
+                    structural_triggered
+                    and nr_cpd_ref is not None
+                    and b_metrics.variant not in ("centralized_oracle", "centralized_zscore_heuristic")
+                    and b_metrics.cpd < nr_cpd_ref - 1e-12
                 )
                 rec = {
                     "suite": task.suite,
@@ -1940,7 +2034,15 @@ def run_full_benchmark(
                     ),
                     "cpd": round(b_metrics.cpd, 6),
                     "delta_cpd_vs_nr": round(delta_vs_nr, 6),
+                    "attack_targets": list(attack_plan.attack_targets),
+                    "mean_dist_to_attack_target": (
+                        round(b_dist_to_target, 6) if b_dist_to_target is not None else None
+                    ),
+                    "delta_dist_to_target_vs_nr": (
+                        round(b_delta_dist_vs_nr, 6) if b_delta_dist_vs_nr is not None else None
+                    ),
                     "lured": lured_flag,
+                    "cpd_degraded_vs_nr": cpd_degraded_flag,
                     "leaf_acc": round(b_metrics.leaf_acc, 6),
                     "deep_wrong_rate": round(b_metrics.deep_wrong_rate, 6),
                     "lca_init_depth": lca_init_depth,

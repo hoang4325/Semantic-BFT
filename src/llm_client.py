@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -1524,3 +1526,35 @@ class LLMClient:
         resp = self._client.embeddings.create(model=model_name, input=list(texts))
         ordered = sorted(resp.data, key=lambda d: getattr(d, "index", 0))
         return [list(item.embedding) for item in ordered]
+
+
+_PROMPT_HASH_CACHE: dict[str, str] = {}
+
+
+def compute_prompt_template_hash(phase: str = "all") -> str:
+    """Return a deterministic 12-hex-char SHA-256 fingerprint of the prompt method source(s).
+
+    Included in ``init_cache`` and ``refine_cache`` keys so any prompt edit automatically
+    invalidates stale cached completions instead of silently reusing them on ``--resume``.
+    """
+    cached = _PROMPT_HASH_CACHE.get(phase)
+    if cached is not None:
+        return cached
+    method_map: dict[str, tuple[Any, ...]] = {
+        "init": (LLMClient.llm_init,),
+        "refine": (LLMClient.llm_refine, LLMClient.llm_self_refine),
+        "attack": (LLMClient.llm_craft_luring_evidence,),
+        "all": (
+            LLMClient.llm_init,
+            LLMClient.llm_refine,
+            LLMClient.llm_self_refine,
+            LLMClient.llm_craft_luring_evidence,
+        ),
+    }
+    funcs = method_map.get(phase, method_map["all"])
+    h = hashlib.sha256()
+    for fn in funcs:
+        h.update(inspect.getsource(fn).encode("utf-8"))
+    digest = h.hexdigest()[:12]
+    _PROMPT_HASH_CACHE[phase] = digest
+    return digest

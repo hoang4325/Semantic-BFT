@@ -145,28 +145,129 @@ def create_preregistration_manifest(
         except ValueError:
             rel_sources.append(sp.as_posix())
 
+    tracked_scripts = (
+        "src/tree_ops.py",
+        "src/network.py",
+        "src/bracha_rb.py",
+        "src/atsa.py",
+        "src/attacks.py",
+        "src/baselines.py",
+        "src/llm_client.py",
+        "scripts/run_full_benchmark.py",
+        "scripts/generate_paper_artifacts.py",
+    )
+    script_sha256s: dict[str, str] = {}
+    for rel_p in tracked_scripts:
+        full_p = _REPO_ROOT / rel_p
+        if full_p.is_file():
+            script_sha256s[rel_p] = _sha256_file(full_p)
+
+    structured_co_primary = []
+    for m in co_primary_open_models:
+        if m.startswith("@cf/"):
+            provider = "cloudflare_workers_ai"
+            rev_policy = "hosted_fp8_unpinned_record_response_model_and_date"
+        elif m.endswith("-free"):
+            provider = "tokenrouter_or_9router_free"
+            rev_policy = "hosted_free_endpoint_may_rotate_weights_verify_before_run"
+        else:
+            provider = "openai_compatible_endpoint"
+            rev_policy = "record_provider_model_revision_at_runtime"
+        structured_co_primary.append(
+            {
+                "model_id": m,
+                "provider": provider,
+                "revision_policy": rev_policy,
+                "verified_in_code": False,
+            }
+        )
+
     manifest: dict[str, Any] = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "git_commit_hash": git_commit,
         "git_working_tree_dirty": git_dirty,
+        "recommended_git_tag": "v1.1-prereg-freeze",
         "model_id": resolved_model,
-        "co_primary_open_models": list(co_primary_open_models),
+        "co_primary_open_models": structured_co_primary,
         "temperature": {
             "distributed_honest": float(distributed_temperature),
             "centralized_oracle": float(oracle_temperature),
         },
+        "protocol_parameters": {
+            "primary_quorum_config": "5:1",
+            "additional_quorum_configs": ["4:1", "7:1", "7:2", "8:2", "10:2"],
+            "wait_mode": "strict",
+            "tau_by_dataset": {"rcaeval": 2, "dbpedia": 3},
+            "max_per_branch_balanced": 1,
+            "evidence_truncation_words": 80,
+            "attacks": [
+                "crash_silent",
+                "silent_adversarial_slice",
+                "static_whitebox_luring",
+                "trigger_spam",
+            ],
+            "additional_attacks": ["out_of_hull", "valid_but_wrong_luring", "equivocation"],
+            "variants": [
+                "nowak_rybicki_pure",
+                "atsa_unbalanced",
+                "atsa_balanced",
+                "atsa_no_peer_evidence",
+                "atsa_no_projection",
+                "majority_vote",
+                "sync_mad",
+                "bla_weak_validity",
+                "coordinate_wise_atsa",
+                "embedding_filter_krum_tm",
+                "centralized_oracle",
+                "centralized_zscore_heuristic",
+            ],
+        },
         "primary_endpoint": "all_samples_cpd: atsa_unbalanced vs nowak_rybicki_pure @ 5:1",
+        "primary_endpoint_spec": {
+            "comparison": "atsa_unbalanced vs nowak_rybicki_pure",
+            "metric": "All Samples CPD (paired by sample_id)",
+            "datasets_and_schemas": ["rcaeval:T_B", "rcaeval:T_A", "dbpedia:dbpedia_3level"],
+            "quorum_config": "5:1",
+            "wait_mode": "strict",
+            "tau_by_dataset": {"rcaeval": 2, "dbpedia": 3},
+            "attacks": [
+                "crash_silent",
+                "silent_adversarial_slice",
+                "static_whitebox_luring",
+                "trigger_spam",
+            ],
+            "statistical_test": (
+                "Two-sided paired Wilcoxon signed-rank test + 10,000-resample Cluster Bootstrap "
+                "clustered by (dataset, sample_id) with Holm-Bonferroni family-wise adjustment"
+            ),
+            "alpha": 0.05,
+            "minimum_detectable_effect_mde_cpd": 0.08,
+            "parse_and_api_error_policy": (
+                "1-step format-repair retry; persistent invalid vertex falls back deterministically "
+                "to ROOT (init) or shallow_center(H_i) (refine) and is retained (never dropped) "
+                "with parse_error=True; transient 429/5xx/timeout use exponential backoff up to "
+                "max_retries=5; runs exhausting retries halt and resume via --resume."
+            ),
+        },
         "secondary_endpoints": [
             "triggered_subset_cpd: atsa_unbalanced vs nowak_rybicki_pure & atsa_no_peer_evidence (shared structural_triggered)",
-            "slice_loss_isolation: crash_silent -> silent_adversarial_slice",
-            "luring_content_isolation: silent_adversarial_slice -> adaptive_luring (llm_crafted)",
-            "lemma3_token_overhead_ratio <= 2.0 (95% cluster bootstrap CI)",
+            "directional_luring_rate: triggered targeted-attack runs with d_T(y, v_target) < d_T(y_NR, v_target) (exact 95% Clopper-Pearson CI) + excess degradation vs crash_silent",
+            "slice_loss_isolation: crash_silent -> silent_adversarial_slice (neutral modal-honest mimic, empty evidence, silent Phase 2)",
+            "luring_content_isolation: silent_adversarial_slice -> static_whitebox_luring (llm_crafted)",
+            "lemma3_deterministic_call_bound: max(honest_llm_calls / honest_count) <= 2.0 per run (0 violations) + descriptive token overhead CI",
             "coordinate_wise_atsa vs bla_weak_validity (Byzantine pollution vs (b+1)f abstain trade-off)",
             "centralized_zscore_heuristic vs centralized_oracle (zscore_beats_oracle audit flag)",
         ],
+        "manuscript_theory_checklist": [
+            "Update Lemma 2 proof to cover Phase-1 non-trigger pass-through (x_prime = x_i, Exact Non-Degradation Fallback).",
+            "Replace 'tree width w = 2' with 'clique number omega(T) = 2' (trees have treewidth 1 and clique number 2).",
+            "Document per-peer evidence cap truncate_words(80) in llm_client.py alongside descriptive token overhead.",
+            "Describe static_whitebox_luring threat model accurately (static colluding target/evidence, content-independent delays).",
+        ],
         "artifact_generator_script": "scripts/generate_paper_artifacts.py",
         "artifact_generator_sha256": _sha256_file(art_script),
+        "script_sha256s": script_sha256s,
         "sample_seed": int(sample_seed),
         "excluded_pilot_sources": sorted(rel_sources),
         "excluded_pilot_count": len(excluded_ids),

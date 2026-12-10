@@ -46,6 +46,11 @@ from src.llm_client import (
 )
 from src.tree_ops import RootedTree, distance, is_strict_tree, shallow_center
 
+_HAS_DBPEDIA = Path("data/dbpedia/DBPEDIA_test.csv").is_file()
+_HAS_RCAEVAL = Path("data/rcaeval_re2").is_dir() and any(
+    Path("data/rcaeval_re2").rglob("inject_time.txt")
+)
+
 
 class _FakeCompletions:
     def __init__(self, handler) -> None:
@@ -372,6 +377,7 @@ def test_datasets_strict_missing_file_guard(tmp_path: Path) -> None:
         discover_rcaeval_cases(root_dir=tmp_path / "missing_rcaeval")
 
 
+@pytest.mark.skipif(not _HAS_DBPEDIA, reason="Real DBpedia CSV not present in data/ on clean checkout.")
 def test_dbpedia_real_dataset_and_masking() -> None:
     t0 = time.perf_counter()
     tree_1, samples_50 = load_dbpedia_samples("data/dbpedia/DBPEDIA_test.csv", limit=50, seed=42)
@@ -451,6 +457,7 @@ def test_dbpedia_real_dataset_and_masking() -> None:
                 assert present <= math.ceil(0.45 * len(units))
 
 
+@pytest.mark.skipif(not _HAS_RCAEVAL, reason="Real RCAEval RE2 dataset not present in data/ on clean checkout.")
 def test_rcaeval_real_dataset_and_dual_trees() -> None:
     cases = discover_rcaeval_cases("data/rcaeval_re2")
     assert len(cases) >= 30
@@ -561,6 +568,10 @@ def test_four_byzantine_attacks_safety_and_luring_fallback() -> None:
             assert all(distance(tree, a, b) <= 1 for a in decs for b in decs)
 
 
+@pytest.mark.skipif(
+    not (_HAS_DBPEDIA and _HAS_RCAEVAL),
+    reason="Real DBpedia and RCAEval datasets not present in data/ on clean checkout.",
+)
 def test_pilot_runner_end_to_end_cache_resume_and_report(tmp_path: Path) -> None:
     assert parse_configs_arg("5:1,7:1") == [QuorumConfigSpec(5, 1), QuorumConfigSpec(7, 1)]
     assert parse_attacks_arg("none,valid_but_wrong_luring") == ["none", "valid_but_wrong_luring"]

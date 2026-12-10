@@ -72,6 +72,7 @@ def parse_attacks_arg(raw: str) -> list[AttackName]:
         "silent_adversarial_slice",
         "out_of_hull",
         "valid_but_wrong_luring",
+        "static_whitebox_luring",
         "adaptive_luring",
         "equivocation",
         "trigger_spam",

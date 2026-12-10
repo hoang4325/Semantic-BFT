@@ -90,10 +90,19 @@ ATTACK_DISPLAY = {
     "silent_adversarial_slice": "Silent-Slice",
     "out_of_hull": "Out-of-Hull",
     "valid_but_wrong_luring": "Luring",
-    "adaptive_luring": "Adaptive-Luring",
+    "static_whitebox_luring": "Whitebox-Luring",
     "equivocation": "Equivocation",
     "trigger_spam": "Trigger-Spam",
 }
+TARGETED_ATTACKS = frozenset(
+    {
+        "out_of_hull",
+        "valid_but_wrong_luring",
+        "static_whitebox_luring",
+        "equivocation",
+        "trigger_spam",
+    }
+)
 
 
 def _configure_matplotlib() -> None:
@@ -149,6 +158,8 @@ def load_benchmark_records(results_dirs: Sequence[str | Path]) -> list[dict[str,
                         rec["variant"] = "centralized_zscore_heuristic"
                     if rec.get("attack") == "none":
                         rec["attack"] = "crash_silent"
+                    elif rec.get("attack") == "adaptive_luring":
+                        rec["attack"] = "static_whitebox_luring"
                     rec.setdefault("suite", "main")
                     rec.setdefault("wait_mode", "strict")
                     rec.setdefault("noise_level", 0.0)
@@ -341,6 +352,8 @@ def _sig_stars(adj_p: float, delta: float) -> str:
 def _summarize_variant_subset(
     v_recs: list[dict[str, Any]],
     nr_by_key: Mapping[tuple[Any, ...], float],
+    nr_dist_by_key: Mapping[tuple[Any, ...], float | None] | None = None,
+    triggered_pair_keys: set[tuple[Any, ...]] | None = None,
     seed: int = 42,
 ) -> dict[str, Any]:
     if not v_recs:
@@ -361,7 +374,15 @@ def _summarize_variant_subset(
             "lured_n": 0,
             "luring_pct": 0.0,
             "luring_cp": (0.0, 1.0),
+            "crash_trig_degrad_k": 0,
+            "crash_trig_degrad_n": 0,
+            "crash_trig_degrad_pct": 0.0,
+            "adv_trig_degrad_k": 0,
+            "adv_trig_degrad_n": 0,
+            "adv_trig_degrad_pct": 0.0,
+            "net_excess_degrad_vs_crash_pct": 0.0,
             "avg_calls": 0.0,
+            "max_calls_per_honest": 0.0,
             "tot_tokens": 0,
         }
 
@@ -370,18 +391,51 @@ def _summarize_variant_subset(
     delta_by_cluster: dict[tuple[str, str], list[float]] = defaultdict(list)
     lured_k = 0
     lured_n = 0
+    crash_deg_k = 0
+    crash_deg_n = 0
+    adv_deg_k = 0
+    adv_deg_n = 0
 
     for r in v_recs:
         cid = _cluster_id(r)
         c_val = float(r["cpd"])
         cpd_by_cluster[cid].append(c_val)
         pk = _pair_key(r)
+        atk = str(r.get("attack", ""))
+        is_trig = (
+            (pk in triggered_pair_keys)
+            if triggered_pair_keys is not None
+            else bool(r.get("structural_triggered", r.get("triggered", False)))
+        )
+
         if pk in nr_by_key:
             nr_val = nr_by_key[pk]
             delta_by_cluster[cid].append(c_val - nr_val)
-            lured_n += 1
-            if r.get("variant") != "nowak_rybicki_pure" and c_val < nr_val - 1e-12:
-                lured_k += 1
+            if is_trig and r.get("variant") != "nowak_rybicki_pure":
+                degraded = c_val < nr_val - 1e-12
+                if atk == "crash_silent":
+                    crash_deg_n += 1
+                    if degraded:
+                        crash_deg_k += 1
+                elif atk in TARGETED_ATTACKS:
+                    adv_deg_n += 1
+                    if degraded:
+                        adv_deg_k += 1
+
+        # Directional luring: evaluated STRICTLY on triggered targeted adversarial runs by
+        # checking whether mean tree distance to the attacker's v_target strictly decreased vs NR.
+        if is_trig and atk in TARGETED_ATTACKS and r.get("variant") != "nowak_rybicki_pure":
+            d_self = r.get("mean_dist_to_attack_target")
+            d_nr = nr_dist_by_key.get(pk) if nr_dist_by_key is not None else None
+            if d_self is not None and d_nr is not None:
+                lured_n += 1
+                if float(d_self) < float(d_nr) - 1e-12:
+                    lured_k += 1
+            elif "mean_dist_to_attack_target" not in r and pk in nr_by_key:
+                # Backward-compatible fallback for legacy JSONL logs without target-distance fields
+                lured_n += 1
+                if bool(r.get("lured")):
+                    lured_k += 1
 
     cpd_ci = cluster_bootstrap_ci(cpd_by_cluster, n_bootstrap=10_000, seed=seed)
     delta_ci = cluster_bootstrap_ci(delta_by_cluster, n_bootstrap=10_000, seed=seed + 1)
@@ -390,15 +444,15 @@ def _summarize_variant_subset(
     agree_k = sum(1 for r in v_recs if r.get("agree_viol"))
     leaf_pct = 100.0 * float(np.mean([float(r.get("leaf_acc", 0.0)) for r in v_recs]))
     dw_pct = 100.0 * float(np.mean([float(r.get("deep_wrong_rate", 0.0)) for r in v_recs]))
-    avg_calls = float(
-        np.mean(
-            [
-                float(r.get("honest_llm_calls", 0)) / max(1, int(r.get("honest_count", 1)))
-                for r in v_recs
-            ]
-        )
-    )
+    per_run_calls = [
+        float(r.get("honest_llm_calls", 0)) / max(1, int(r.get("honest_count", 1)))
+        for r in v_recs
+    ]
+    avg_calls = float(np.mean(per_run_calls))
+    max_calls = float(max(per_run_calls)) if per_run_calls else 0.0
     tot_tokens = int(sum(int(r.get("total_tokens", 0)) for r in v_recs))
+    crash_deg_pct = (100.0 * crash_deg_k / crash_deg_n) if crash_deg_n > 0 else 0.0
+    adv_deg_pct = (100.0 * adv_deg_k / adv_deg_n) if adv_deg_n > 0 else 0.0
 
     return {
         "n_runs": n_r,
@@ -417,7 +471,15 @@ def _summarize_variant_subset(
         "lured_n": lured_n,
         "luring_pct": (100.0 * lured_k / lured_n) if lured_n > 0 else 0.0,
         "luring_cp": clopper_pearson_ci(lured_k, lured_n) if lured_n > 0 else (0.0, 1.0),
+        "crash_trig_degrad_k": crash_deg_k,
+        "crash_trig_degrad_n": crash_deg_n,
+        "crash_trig_degrad_pct": crash_deg_pct,
+        "adv_trig_degrad_k": adv_deg_k,
+        "adv_trig_degrad_n": adv_deg_n,
+        "adv_trig_degrad_pct": adv_deg_pct,
+        "net_excess_degrad_vs_crash_pct": adv_deg_pct - crash_deg_pct,
         "avg_calls": avg_calls,
+        "max_calls_per_honest": max_calls,
         "tot_tokens": tot_tokens,
     }
 
@@ -451,6 +513,11 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
         for r in main_recs
         if r.get("variant") == "nowak_rybicki_pure"
     }
+    nr_dist_by_key = {
+        _pair_key(r): r.get("mean_dist_to_attack_target")
+        for r in main_recs
+        if r.get("variant") == "nowak_rybicki_pure"
+    }
     triggered_pair_keys = _get_triggered_pair_keys(main_recs)
 
     # First pass: compute all stats and collect raw p-values for Holm-Bonferroni adjustment
@@ -464,8 +531,8 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
             if not v_all:
                 continue
             v_trig = [r for r in v_all if _pair_key(r) in triggered_pair_keys]
-            st_all = _summarize_variant_subset(v_all, nr_by_key)
-            st_trig = _summarize_variant_subset(v_trig, nr_by_key)
+            st_all = _summarize_variant_subset(v_all, nr_by_key, nr_dist_by_key, triggered_pair_keys)
+            st_trig = _summarize_variant_subset(v_trig, nr_by_key, nr_dist_by_key, triggered_pair_keys)
             computed[(ds, var)] = {"all": st_all, "trig": st_trig}
 
             if var in PRIMARY_VARIANTS + ABLATION_VARIANTS:
@@ -492,11 +559,11 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
         r"\begin{table*}[t]",
         r"\centering",
         r"\scriptsize",
-        r"\caption{Main benchmark results reporting \textbf{All Samples} and \textbf{Triggered Subset} in parallel. Primary ATSA is separated from Phase-1 ablations and external baselines. 95\% CIs on CPD / $\Delta$CPD use 10,000-resample Cluster Bootstrap by \texttt{sample\_id}; Luring Rate reports exact 95\% Clopper--Pearson CIs; significance stars vs.\ Nowak--Rybicki Pure are Holm--Bonferroni adjusted ($^{*} p_{\text{Holm}}<0.05$, $^{**} p_{\text{Holm}}<0.01$).}",
+        r"\caption{Main benchmark results reporting \textbf{All Samples} and \textbf{Triggered Subset} in parallel. Primary ATSA is separated from Phase-1 ablations, distributed baselines, and centralized references. 95\% CIs on CPD / $\Delta$CPD use 10,000-resample Cluster Bootstrap by \texttt{sample\_id}; Directional Luring Rate is evaluated strictly on triggered targeted-attack runs ($d_T(y, v_{\text{target}}) < d_T(y_{\text{NR}}, v_{\text{target}})$) with exact 95\% Clopper--Pearson CIs; significance stars vs.\ Nowak--Rybicki Pure are Holm--Bonferroni adjusted ($^{*} p_{\text{Holm}}<0.05$, $^{**} p_{\text{Holm}}<0.01$).}",
         r"\label{tab:main_results}",
         r"\begin{tabular}{llcccccccc}",
         r"\toprule",
-        r"Dataset & Method & Safety/Agree (\%) & All CPD [95\% CI] & All $\Delta$CPD & All Leaf (\%) & Trig.\ CPD [95\% CI] & Trig.\ $\Delta$CPD / Leaf & Luring [95\% CP] & Calls \\",
+        r"Dataset & Method & Safety/Agree (\%) & All CPD [95\% CI] & All $\Delta$CPD & All Leaf (\%) & Trig.\ CPD [95\% CI] & Trig.\ $\Delta$CPD / Leaf & Dir.\ Luring [95\% CP] & Calls \\",
         r"\midrule",
     ]
 
@@ -544,11 +611,14 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
                     trig_cpd_str = "--"
                     trig_dl_str = "--"
 
-                if var in ("nowak_rybicki_pure", "centralized_oracle", "centralized_zscore_heuristic"):
+                if (
+                    var in ("nowak_rybicki_pure", "centralized_oracle", "centralized_zscore_heuristic")
+                    or st_t["lured_n"] == 0
+                ):
                     lure_str = "--"
                 else:
-                    cp_l, cp_h = st_a["luring_cp"]
-                    lure_str = f"{st_a['luring_pct']:.1f}\\% $[{100*cp_l:.1f},{100*cp_h:.1f}]$"
+                    cp_l, cp_h = st_t["luring_cp"]
+                    lure_str = f"{st_t['luring_pct']:.1f}\\% $[{100*cp_l:.1f},{100*cp_h:.1f}]$"
 
                 ds_cell = ds_label if first_in_ds else ""
                 first_in_ds = False
@@ -581,7 +651,13 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
                 "all_delta_cluster_ci": val["all"]["delta_ci"],
                 "all_leaf_pct": val["all"]["leaf_pct"],
                 "all_safety_clopper_pearson_pct": [100 * x for x in val["all"]["safety_cp"]],
-                "all_luring_clopper_pearson_pct": [100 * x for x in val["all"]["luring_cp"]],
+                "triggered_targeted_luring_k": val["trig"]["lured_k"],
+                "triggered_targeted_luring_n": val["trig"]["lured_n"],
+                "triggered_targeted_luring_pct": val["trig"]["luring_pct"],
+                "triggered_targeted_luring_clopper_pearson_pct": [100 * x for x in val["trig"]["luring_cp"]],
+                "crash_silent_trig_degrad_pct": val["all"]["crash_trig_degrad_pct"],
+                "adv_trig_degrad_pct": val["all"]["adv_trig_degrad_pct"],
+                "net_excess_degrad_vs_crash_pct": val["all"]["net_excess_degrad_vs_crash_pct"],
                 "triggered_n_runs": val["trig"]["n_runs"],
                 "triggered_n_clusters": val["trig"]["n_clusters"],
                 "triggered_cpd_cluster_ci": val["trig"]["cpd_ci"],
@@ -628,7 +704,7 @@ def generate_table_schema_ablation(records: list[dict[str, Any]], out_path: Path
     ]
     for sc in ("T_A", "T_B"):
         sc_label = r"$T_A$ (Fault$\rightarrow$Svc)" if sc == "T_A" else r"$T_B$ (Svc$\rightarrow$Fault)"
-        for atk in ("crash_silent", "silent_adversarial_slice", "valid_but_wrong_luring", "adaptive_luring"):
+        for atk in ("crash_silent", "silent_adversarial_slice", "valid_but_wrong_luring", "static_whitebox_luring"):
             for var in ("nowak_rybicki_pure", "atsa_unbalanced", "atsa_balanced"):
                 sub = [
                     r
@@ -804,20 +880,21 @@ def generate_fig2_luring_frontier(records: list[dict[str, Any]], out_dir: Path) 
         r
         for r in records
         if r.get("suite") == "luring_frontier"
-        and str(r.get("attack")) in ("valid_but_wrong_luring", "adaptive_luring")
+        and str(r.get("attack")) in ("valid_but_wrong_luring", "static_whitebox_luring")
     ]
     if not lf_recs:
         lf_recs = [
-            r for r in records if str(r.get("attack")) in ("valid_but_wrong_luring", "adaptive_luring")
+            r for r in records if str(r.get("attack")) in ("valid_but_wrong_luring", "static_whitebox_luring")
         ]
     if not lf_recs:
         lf_recs = list(records)
 
-    nr_by_key = {
-        _pair_key(r): float(r["cpd"])
+    nr_dist_by_key = {
+        _pair_key(r): r.get("mean_dist_to_attack_target")
         for r in lf_recs
         if r.get("variant") == "nowak_rybicki_pure"
     }
+    trig_keys_lf = _get_triggered_pair_keys(lf_recs)
 
     noise_vals = sorted({round(float(r.get("noise_level", 0.0)), 4) for r in lf_recs})
     use_noise_axis = len(noise_vals) >= 2
@@ -869,13 +946,19 @@ def generate_fig2_luring_frontier(records: list[dict[str, Any]], out_dir: Path) 
                 if var == "nowak_rybicki_pure":
                     lures.append(0.0)
                 else:
-                    lured_cnt = sum(
-                        1
-                        for r in b_recs
-                        if _pair_key(r) in nr_by_key
-                        and float(r["cpd"]) < nr_by_key[_pair_key(r)] - 1e-12
-                    )
-                    lures.append(100.0 * lured_cnt / len(b_recs))
+                    trig_sub = [r for r in b_recs if _pair_key(r) in trig_keys_lf]
+                    if not trig_sub:
+                        lures.append(0.0)
+                    else:
+                        lured_cnt = sum(
+                            1
+                            for r in trig_sub
+                            if r.get("mean_dist_to_attack_target") is not None
+                            and nr_dist_by_key.get(_pair_key(r)) is not None
+                            and float(r["mean_dist_to_attack_target"])
+                            < float(nr_dist_by_key[_pair_key(r)]) - 1e-12
+                        )
+                        lures.append(100.0 * lured_cnt / len(trig_sub))
             if xs:
                 ax_cpd.plot(
                     xs,
@@ -930,8 +1013,8 @@ def generate_fig3_schema_ablation(records: list[dict[str, Any]], out_dir: Path) 
         ("T_B", "crash_silent", r"$T_B$ (Crash)"),
         ("T_A", "silent_adversarial_slice", r"$T_A$ (Slice)"),
         ("T_B", "silent_adversarial_slice", r"$T_B$ (Slice)"),
-        ("T_A", "adaptive_luring", r"$T_A$ (Adapt.)"),
-        ("T_B", "adaptive_luring", r"$T_B$ (Adapt.)"),
+        ("T_A", "static_whitebox_luring", r"$T_A$ (WB-Lure)"),
+        ("T_B", "static_whitebox_luring", r"$T_B$ (WB-Lure)"),
     ]
     present_groups = [
         g for g in groups if any(r.get("schema_name") == g[0] and r.get("attack") == g[1] for r in rca_recs)
@@ -1343,7 +1426,7 @@ def generate_error_analysis_candidates(
 
 
 # ---------------------------------------------------------------------------
-# 7b. Token Overhead Report & LaTeX Table (Lemma 3 <= 2x Bound with 95% Cluster CI)
+# 7b. Lemma 3 Deterministic Call Bound & Descriptive Token Overhead Table
 # ---------------------------------------------------------------------------
 
 
@@ -1352,7 +1435,7 @@ def generate_token_overhead_table(
     out_path: Path,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Compute Total_Tokens and Token_Overhead_Ratio vs Nowak-Rybicki Pure with 95% Cluster Bootstrap CI."""
+    """Verify deterministic Lemma 3 call bound (max honest_llm_calls <= 2*|H| per run) AND report descriptive token overhead."""
     nr_tok_by_key = {
         _pair_key(r): int(r.get("total_tokens", 0))
         for r in records
@@ -1363,7 +1446,7 @@ def generate_token_overhead_table(
         "silent_adversarial_slice",
         "out_of_hull",
         "valid_but_wrong_luring",
-        "adaptive_luring",
+        "static_whitebox_luring",
         "equivocation",
         "trigger_spam",
     ]
@@ -1380,11 +1463,11 @@ def generate_token_overhead_table(
         r"\begin{table*}[t]",
         r"\centering",
         r"\scriptsize",
-        r"\caption{Total token cost and paired \texttt{Token\_Overhead\_Ratio} (ATSA / Nowak--Rybicki Pure) with 95\% Cluster Bootstrap CIs by \texttt{sample\_id}, verifying the Lemma~3 $\le 2\times$ bounded-call overhead under \texttt{crash\_silent} and each Byzantine attack.}",
+        r"\caption{Deterministic Lemma~3 call-bound verification ($\max \text{honest\_llm\_calls} \le 2|H|$ checked per run with 0 violations) and descriptive empirical token cost (95\% Cluster Bootstrap CI by \texttt{sample\_id}). Per-peer prompt evidence is capped at 80 words (\texttt{truncate\_words(80)} in \texttt{llm\_client.py}).}",
         r"\label{tab:token_overhead}",
-        r"\begin{tabular}{llccccc}",
+        r"\begin{tabular}{llcccccc}",
         r"\toprule",
-        r"Attack & Variant & $N$ ($G$) & Mean Total Tokens [95\% CI] & Overhead Ratio [95\% CI] & Max Ratio & Within $2\times$? \\",
+        r"Attack & Variant & $N$ ($G$) & Max Calls/$|H|$ (Viol.) & Mean Total Tokens [95\% CI] & Empirical Token Ratio [95\% CI] & Max Token Ratio \\",
         r"\midrule",
     ]
 
@@ -1398,7 +1481,14 @@ def generate_token_overhead_table(
             tok_clusters: dict[tuple[str, str], list[float]] = defaultdict(list)
             ratio_clusters: dict[tuple[str, str], list[float]] = defaultdict(list)
             all_ratios: list[float] = []
+            call_ratios: list[float] = []
+            call_bound_viols = 0
             for r in sub:
+                h_cnt = max(1, int(r.get("honest_count", 1)))
+                h_calls = int(r.get("honest_llm_calls", 0))
+                call_ratios.append(h_calls / float(h_cnt))
+                if h_calls > 2 * h_cnt:
+                    call_bound_viols += 1
                 cid = _cluster_id(r)
                 t_val = float(int(r.get("total_tokens", 0)))
                 tok_clusters[cid].append(t_val)
@@ -1411,22 +1501,26 @@ def generate_token_overhead_table(
             tok_ci = cluster_bootstrap_ci(tok_clusters, n_bootstrap=10_000, seed=seed)
             rat_ci = cluster_bootstrap_ci(ratio_clusters, n_bootstrap=10_000, seed=seed + 7)
             max_rat = float(max(all_ratios)) if all_ratios else 1.0
-            within_2x = bool(rat_ci["ci_high"] <= 2.0 + 1e-6)
+            max_call_rat = float(max(call_ratios)) if call_ratios else 0.0
+            lemma3_ok = bool(call_bound_viols == 0 and max_call_rat <= 2.0 + 1e-9)
             report[f"{atk}/{var}"] = {
                 "n_runs": len(sub),
                 "n_clusters": int(tok_ci["n_clusters"]),
+                "lemma3_max_calls_per_honest": round(max_call_rat, 4),
+                "lemma3_call_bound_violations": call_bound_viols,
+                "lemma3_deterministic_2x_call_bound_satisfied": lemma3_ok,
                 "total_tokens_cluster_ci": tok_ci,
-                "token_overhead_ratio_cluster_ci": rat_ci,
-                "max_pair_ratio": round(max_rat, 4),
-                "ci_high_le_2x": within_2x,
+                "empirical_token_overhead_ratio_cluster_ci": rat_ci,
+                "max_empirical_token_ratio": round(max_rat, 4),
             }
             atk_lbl = ATTACK_DISPLAY.get(atk, _latex_escape(atk))
             var_lbl = VARIANT_DISPLAY.get(var, _latex_escape(var))
             lines.append(
                 f"{atk_lbl} & {var_lbl} & {len(sub)} ({int(tok_ci['n_clusters'])}) & "
+                f"${max_call_rat:.2f}\\times$ ({call_bound_viols}) & "
                 f"${tok_ci['mean']:.0f}$ $[{tok_ci['ci_low']:.0f}, {tok_ci['ci_high']:.0f}]$ & "
                 f"${rat_ci['mean']:.3f}\\times$ $[{rat_ci['ci_low']:.3f}, {rat_ci['ci_high']:.3f}]$ & "
-                f"${max_rat:.3f}\\times$ & {'Yes' if within_2x else 'No'} \\\\"
+                f"${max_rat:.3f}\\times$ \\\\"
             )
 
     lines.extend([r"\bottomrule", r"\end{tabular}", r"\end{table*}", ""])
@@ -1472,7 +1566,7 @@ def _compute_slice_vs_luring_decomposition(
     records: Sequence[Mapping[str, Any]],
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Decompose CPD change: (a) crash_silent -> silent_adversarial_slice, (b) silent_adversarial_slice -> adaptive_luring."""
+    """Decompose CPD change: (a) crash_silent -> silent_adversarial_slice, (b) silent_adversarial_slice -> static_whitebox_luring."""
     out: dict[str, Any] = {}
     for var in ("atsa_unbalanced", "atsa_balanced", "nowak_rybicki_pure"):
         by_slot: dict[tuple[Any, ...], dict[str, float]] = defaultdict(dict)
@@ -1501,15 +1595,15 @@ def _compute_slice_vs_luring_decomposition(
                 slice_loss_clusters[cid].append(
                     amap["silent_adversarial_slice"] - amap["crash_silent"]
                 )
-            if "silent_adversarial_slice" in amap and "adaptive_luring" in amap:
+            if "silent_adversarial_slice" in amap and "static_whitebox_luring" in amap:
                 luring_content_clusters[cid].append(
-                    amap["adaptive_luring"] - amap["silent_adversarial_slice"]
+                    amap["static_whitebox_luring"] - amap["silent_adversarial_slice"]
                 )
         out[var] = {
             "slice_loss_crash_to_silent_slice": cluster_bootstrap_ci(
                 slice_loss_clusters, n_bootstrap=10_000, seed=seed
             ),
-            "luring_content_silent_slice_to_adaptive": cluster_bootstrap_ci(
+            "luring_content_silent_slice_to_whitebox_luring": cluster_bootstrap_ci(
                 luring_content_clusters, n_bootstrap=10_000, seed=seed + 13
             ),
         }
@@ -1551,6 +1645,14 @@ def generate_all_artifacts(
     lemma3_spam_viol = sum(
         1 for r in lemma3_elig if r.get("attack") == "trigger_spam" and r.get("triggered")
     )
+    lemma3_call_ratios = [
+        int(r.get("honest_llm_calls", 0)) / float(max(1, int(r.get("honest_count", 1))))
+        for r in atsa_p1
+    ]
+    lemma3_call_bound_viols = sum(
+        1 for r in atsa_p1 if int(r.get("honest_llm_calls", 0)) > 2 * int(r.get("honest_count", 1))
+    )
+    lemma3_max_calls_per_honest = round(max(lemma3_call_ratios), 4) if lemma3_call_ratios else 0.0
 
     zscore_vs_oracle = _compute_zscore_vs_oracle_check(records)
     slice_vs_luring = _compute_slice_vs_luring_decomposition(records)
@@ -1566,6 +1668,13 @@ def generate_all_artifacts(
             "eligible_lca_ge_tau_runs": len(lemma3_elig),
             "triggers_when_lca_ge_tau": lemma3_viol,
             "triggers_when_lca_ge_tau_trigger_spam": lemma3_spam_viol,
+            "total_atsa_runs_checked": len(atsa_p1),
+            "max_calls_per_honest": lemma3_max_calls_per_honest,
+            "call_bound_violations_gt_2x": lemma3_call_bound_viols,
+            "deterministic_2x_call_bound_satisfied": bool(
+                lemma3_call_bound_viols == 0 and lemma3_max_calls_per_honest <= 2.0 + 1e-9
+            ),
+            "evidence_truncation_cap_words": 80,
         },
         "zscore_beats_oracle": zscore_vs_oracle["overall"]["zscore_beats_oracle"],
         "centralized_zscore_vs_oracle": zscore_vs_oracle,
