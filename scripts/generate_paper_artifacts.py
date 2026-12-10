@@ -215,66 +215,84 @@ def holm_bonferroni_adjust(p_values: Mapping[str, float]) -> dict[str, float]:
     return adjusted
 
 
+def _normalize_model_id(raw_model: str) -> str:
+    """Canonicalize harmless gateway aliases (provider prefixes and ``:free``/``-free`` tier tags).
+
+    Matches ``src.llm_client.normalize_model_id`` without importing ``openai`` so artifact generation
+    remains standalone. Preserves version and date snapshot suffixes so true model swaps are caught.
+    """
+    s = str(raw_model or "").strip().lower()
+    if not s:
+        return ""
+    if "/" in s:
+        s = s.rsplit("/", 1)[-1]
+    for suffix in (":free", "-free"):
+        if s.endswith(suffix) and len(s) > len(suffix):
+            s = s[: -len(suffix)]
+    return s.strip()
+
+
 def hierarchical_gatekeeping_adjust(
     raw_p_family: Mapping[str, float],
     datasets_present: Sequence[str],
     alpha: float = 0.05,
 ) -> dict[str, Any]:
-    """Two-stage fixed-sequence hierarchical gatekeeping (exact strong-sense FWER <= alpha).
+    """Experiment-wide two-stage parallel-split serial gatekeeping (exact strong-sense FWER <= alpha).
 
-    Per-dataset primary procedure (matches preregistration v1.3):
-    - Stage 1 (Primary Confirmatory Gate, m_1 = 1 per dataset):
-      ``{ds}/atsa_unbalanced/all`` tested directly at ``alpha = 0.05`` without ablation penalty.
-    - Stage 2 (Secondary Mechanistic & Ablation Holm Family, m_2 <= 7 per dataset):
-      ``{ds}/atsa_unbalanced/trig`` plus ``{atsa_balanced, atsa_no_peer_evidence, atsa_no_projection}``
-      (all & trig) are step-down Holm-Bonferroni adjusted within dataset ``ds`` and gated on Stage 1
-      via closed testing: ``p_adj(H_2) = max(p_gate_ds, p_Holm_stage2(H_2))``.
+    Primary confirmatory standard (preregistration v1.4, strong-sense FWER <= alpha across all D datasets
+    under EVERY partial-null configuration via Bonferroni-split serial gatekeeping / closed testing):
+    - Let ``D = max(1, len(datasets_present))`` (``D = 2`` for joint RCAEval + DBpedia; ``D = 1`` for a single dataset).
+    - Stage 1 (Primary Confirmatory Gate per dataset ``d``, budget ``alpha / D``):
+      ``p_adj(H_{1,d}) = min(1.0, D * p_raw(d / atsa_unbalanced / all))``.
+    - Stage 2 (Secondary Mechanistic & Ablation Holm Family per dataset ``d``, ``m_2 <= 7``, gated on Stage 1):
+      ``p_adj(H_{2,d,j}) = max(p_adj(H_{1,d}), min(1.0, D * p_Holm_Stage2_d(H_{2,d,j})))``.
 
-    Also returns ``experiment_wide_gatekeeping_p_values`` (Stage 1 Holm across all datasets, then
-    gated Stage 2 Holm across all remaining secondary hypotheses) and ``flat_holm_bonferroni_p_values``
-    for sensitivity transparency.
+    Proof of exact strong-sense experiment-wide FWER <= alpha:
+    Within each dataset ``d``, serial gatekeeping controls dataset FWER <= alpha / D; by Boole's inequality
+    across the D datasets, total FWER <= sum_d (alpha / D) = alpha under all 2^M null configurations.
+
+    Also exports ``per_dataset_gatekeeping_p_values`` (dataset-scoped FWER <= alpha, D = 1) and
+    ``flat_holm_bonferroni_p_values`` (flat Holm across all <= 16 hypotheses) for transparency.
     """
+    d_count = max(1, len(datasets_present))
+    exp_wide_adj: dict[str, float] = {}
     per_ds_adj: dict[str, float] = {}
-    stage1_passed: dict[str, bool] = {}
-
-    stage1_raw_all_ds: dict[str, float] = {}
-    stage2_raw_all_ds: dict[str, float] = {}
+    stage1_passed_exp: dict[str, bool] = {}
+    stage1_passed_per_ds: dict[str, bool] = {}
 
     for ds in datasets_present:
         gate_key = f"{ds}/atsa_unbalanced/all"
         ds_prefix = f"{ds}/"
         ds_keys = [k for k in raw_p_family if k.startswith(ds_prefix)]
         if gate_key in raw_p_family:
-            p_gate = float(raw_p_family[gate_key])
-            per_ds_adj[gate_key] = p_gate
-            stage1_passed[ds] = bool(p_gate < alpha)
-            stage1_raw_all_ds[gate_key] = p_gate
+            p_gate_raw = float(raw_p_family[gate_key])
+            p_gate_exp = min(1.0, p_gate_raw * d_count)
+            per_ds_adj[gate_key] = p_gate_raw
+            exp_wide_adj[gate_key] = p_gate_exp
+            stage1_passed_per_ds[ds] = bool(p_gate_raw < alpha)
+            stage1_passed_exp[ds] = bool(p_gate_exp < alpha)
         else:
-            p_gate = 1.0
-            stage1_passed[ds] = False
+            p_gate_raw = 1.0
+            p_gate_exp = 1.0
+            stage1_passed_per_ds[ds] = False
+            stage1_passed_exp[ds] = False
 
         sec_raw = {k: float(raw_p_family[k]) for k in ds_keys if k != gate_key}
         sec_holm = holm_bonferroni_adjust(sec_raw)
         for k, adj_p in sec_holm.items():
-            # Closed-testing gate: if Stage 1 does not reject, Stage 2 cannot reject at alpha.
-            per_ds_adj[k] = max(p_gate, adj_p)
-            stage2_raw_all_ds[k] = float(raw_p_family[k])
-
-    # Experiment-wide sensitivity: Stage 1 Holm over m_1 = |datasets|, then gated Stage 2 Holm over all secondary.
-    exp_wide_adj: dict[str, float] = {}
-    stage1_holm_exp = holm_bonferroni_adjust(stage1_raw_all_ds)
-    exp_wide_adj.update(stage1_holm_exp)
-    stage2_holm_exp = holm_bonferroni_adjust(stage2_raw_all_ds)
-    for k, adj_p in stage2_holm_exp.items():
-        ds = k.split("/", 1)[0]
-        p_gate_exp = stage1_holm_exp.get(f"{ds}/atsa_unbalanced/all", 1.0)
-        exp_wide_adj[k] = max(p_gate_exp, adj_p)
+            # Per-dataset serial gate (FWER <= alpha per dataset)
+            per_ds_adj[k] = max(p_gate_raw, adj_p)
+            # Experiment-wide Bonferroni-split serial gate (FWER <= alpha across all D datasets)
+            exp_wide_adj[k] = max(p_gate_exp, min(1.0, adj_p * d_count))
 
     flat_holm = holm_bonferroni_adjust(raw_p_family)
     return {
-        "hierarchical_gatekeeping_p_values": per_ds_adj,
-        "stage1_gate_passed_by_dataset": stage1_passed,
+        "datasets_in_experiment_wide_split": d_count,
+        "hierarchical_gatekeeping_p_values": exp_wide_adj,
         "experiment_wide_gatekeeping_p_values": exp_wide_adj,
+        "per_dataset_gatekeeping_p_values": per_ds_adj,
+        "stage1_gate_passed_by_dataset": stage1_passed_exp,
+        "stage1_gate_passed_per_dataset_unsplit": stage1_passed_per_ds,
         "flat_holm_bonferroni_p_values": flat_holm,
     }
 
@@ -367,10 +385,16 @@ def audit_response_models(
     tag_report: dict[str, Any] = {}
     for mtag, cnt in sorted(by_model_tag.items()):
         observed = sorted(cnt.keys())
+        canonical_map: dict[str, list[str]] = defaultdict(list)
+        for raw_m in observed:
+            canonical_map[_normalize_model_id(raw_m)].append(raw_m)
+        canonical_models = sorted(k for k in canonical_map.keys() if k)
         is_hetero = mtag.startswith("hetero:")
-        consistent = is_hetero or len(observed) <= 1
+        consistent = is_hetero or len(canonical_models) <= 1
         tag_report[mtag] = {
             "observed_response_models": observed,
+            "canonical_response_models": canonical_models,
+            "raw_alias_variants_seen": len(observed) > len(canonical_models),
             "counts": dict(sorted(cnt.items())),
             "is_heterogeneous_profile": is_hetero,
             "consistent": consistent,
@@ -381,6 +405,7 @@ def audit_response_models(
                     "scope": "model_tag",
                     "key": mtag,
                     "observed_response_models": observed,
+                    "canonical_response_models": canonical_models,
                     "counts": dict(sorted(cnt.items())),
                 }
             )
@@ -388,12 +413,15 @@ def audit_response_models(
     dir_report: dict[str, Any] = {}
     for src_key, cnt in sorted(by_source_dir.items()):
         observed = sorted(cnt.keys())
+        canonical_models = sorted({_normalize_model_id(m) for m in observed if _normalize_model_id(m)})
         req_tags = sorted(dir_requested_tags.get(src_key, set()))
         is_multi_intentional = len(req_tags) > 1 or any(t.startswith("hetero:") for t in req_tags)
-        consistent = is_multi_intentional or len(observed) <= 1
+        consistent = is_multi_intentional or len(canonical_models) <= 1
         dir_report[src_key] = {
             "requested_model_tags": req_tags,
             "observed_response_models": observed,
+            "canonical_response_models": canonical_models,
+            "raw_alias_variants_seen": len(observed) > len(canonical_models),
             "counts": dict(sorted(cnt.items())),
             "consistent": consistent,
         }
@@ -403,6 +431,7 @@ def audit_response_models(
                     "scope": "results_dir",
                     "key": src_key,
                     "observed_response_models": observed,
+                    "canonical_response_models": canonical_models,
                     "counts": dict(sorted(cnt.items())),
                 }
             )
@@ -761,7 +790,7 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
         r"\begin{table*}[t]",
         r"\centering",
         r"\scriptsize",
-        r"\caption{Main benchmark results reporting \textbf{All Samples} and \textbf{Triggered Subset} in parallel. Primary ATSA is separated from Phase-1 ablations, distributed baselines, and centralized references. 95\% CIs on CPD / $\Delta$CPD use 10,000-resample Cluster Bootstrap by \texttt{sample\_id}; Directional Luring Rate is evaluated strictly on triggered targeted-attack runs ($d_T(y, v_{\text{target}}) < d_T(y_{\text{NR}}, v_{\text{target}})$) with exact 95\% Clopper--Pearson CIs; significance stars vs.\ Nowak--Rybicki Pure use two-stage hierarchical gatekeeping per dataset (Stage~1 primary gate \texttt{atsa\_unbalanced} All Samples at $\alpha=0.05$; Stage~2 gated step-down Holm--Bonferroni over the remaining secondary/ablation cells, $^{*} p_{\text{adj}}<0.05$, $^{**} p_{\text{adj}}<0.01$).}",
+        r"\caption{Main benchmark results reporting \textbf{All Samples} and \textbf{Triggered Subset} in parallel. Primary ATSA is separated from Phase-1 ablations, distributed baselines, and centralized references. 95\% CIs on CPD / $\Delta$CPD use 10,000-resample Cluster Bootstrap by \texttt{sample\_id}; Directional Luring Rate is evaluated strictly on triggered targeted-attack runs ($d_T(y, v_{\text{target}}) < d_T(y_{\text{NR}}, v_{\text{target}})$) with exact 95\% Clopper--Pearson CIs; significance stars vs.\ Nowak--Rybicki Pure use experiment-wide two-stage parallel-split serial gatekeeping (strong-sense FWER $\le 0.05$ across all $D$ datasets: Stage~1 primary gate \texttt{atsa\_unbalanced} All Samples at $\alpha/D$, passing $\alpha/D$ to dataset-level Stage~2 Holm--Bonferroni over the remaining secondary/ablation cells iff Stage~1 rejects; $^{*} p_{\text{adj}}<0.05$, $^{**} p_{\text{adj}}<0.01$).}",
         r"\label{tab:main_results}",
         r"\begin{tabular}{llcccccccc}",
         r"\toprule",
@@ -844,10 +873,13 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
 
     return {
         "raw_p_values": raw_p_family,
+        "datasets_in_experiment_wide_split": gate_res["datasets_in_experiment_wide_split"],
         "holm_bonferroni_p_values": hier_adjusted,
         "hierarchical_gatekeeping_p_values": hier_adjusted,
-        "stage1_gate_passed_by_dataset": gate_res["stage1_gate_passed_by_dataset"],
         "experiment_wide_gatekeeping_p_values": gate_res["experiment_wide_gatekeeping_p_values"],
+        "per_dataset_gatekeeping_p_values": gate_res["per_dataset_gatekeeping_p_values"],
+        "stage1_gate_passed_by_dataset": gate_res["stage1_gate_passed_by_dataset"],
+        "stage1_gate_passed_per_dataset_unsplit": gate_res["stage1_gate_passed_per_dataset_unsplit"],
         "flat_holm_bonferroni_p_values": gate_res["flat_holm_bonferroni_p_values"],
         "per_dataset_variant": {
             f"{ds}/{var}": {

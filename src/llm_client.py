@@ -439,6 +439,26 @@ def _extract_retry_after(exc: Exception) -> float:
         return 0.0
 
 
+def normalize_model_id(raw_model: str) -> str:
+    """Canonicalize harmless gateway aliases (provider routing prefixes and ``:free``/``-free`` tier tags).
+
+    Preserves model family, size, quantization, and version/date snapshot suffixes so genuine
+    backend weight swaps (e.g., ``model-v1`` -> ``model-v2`` or ``flash-1017`` -> ``flash-1120``)
+    remain distinct and are caught by real-time drift guards and post-hoc audits.
+    """
+    s = str(raw_model or "").strip().lower()
+    if not s:
+        return ""
+    # Strip routing namespace prefixes (e.g. 'ag/', 'oc/', 'models/', '@cf/meta/', 'deepseek/').
+    if "/" in s:
+        s = s.rsplit("/", 1)[-1]
+    # Strip free-tier routing suffixes (':free' or '-free') without touching version/date tags.
+    for suffix in (":free", "-free"):
+        if s.endswith(suffix) and len(s) > len(suffix):
+            s = s[: -len(suffix)]
+    return s.strip()
+
+
 class LLMClient:
     """Resilient OpenAI-compatible client tailored for ATSA Phase 1 and attack simulation."""
 
@@ -449,6 +469,7 @@ class LLMClient:
         client: Any = None,
         seed: int = 0,
         sleep_fn: Callable[[float], None] = time.sleep,
+        fail_on_model_drift: bool = False,
     ) -> None:
         self.config: LLMConfig = config if config is not None else LLMConfig.from_env()
         self.log_path: Path = Path(log_path)
@@ -458,6 +479,10 @@ class LLMClient:
         self._rate_lock = threading.Lock()
         self._log_lock = threading.Lock()
         self._tls = threading.local()
+        self.fail_on_model_drift: bool = bool(fail_on_model_drift)
+        self._baseline_canonical_model: str | None = None
+        self._baseline_raw_model: str | None = None
+        self._observed_response_models: set[str] = set()
         # Tiered decoding fallback cached per endpoint:
         # 0 = json_schema (strict=True)
         # 1 = json_schema (without strict)
@@ -566,11 +591,9 @@ class LLMClient:
                 usage = getattr(resp, "usage", None)
                 prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
                 completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
-                self._tls.last_response_model = str(
-                    getattr(resp, "model", None) or self.config.model
-                )
+                raw_resp_model = str(getattr(resp, "model", None) or self.config.model)
+                self._tls.last_response_model = raw_resp_model
                 self._tls.last_http_attempts = http_attempts
-                return content, prompt_tokens, completion_tokens, latency_ms, decoding_mode
 
             except Exception as exc:
                 err_lower = str(exc).lower()
@@ -623,6 +646,33 @@ class LLMClient:
                     self._sleep(wait_sec)
                     continue
                 raise
+
+            # Real-time server response_model drift check (executed outside try/except so it aborts immediately).
+            canon_rm = normalize_model_id(raw_resp_model)
+            drift_msg: str | None = None
+            with self._state_lock:
+                self._observed_response_models.add(raw_resp_model)
+                if canon_rm:
+                    if self._baseline_canonical_model is None:
+                        self._baseline_canonical_model = canon_rm
+                        self._baseline_raw_model = raw_resp_model
+                    elif canon_rm != self._baseline_canonical_model:
+                        drift_msg = (
+                            f"[MODEL DRIFT DETECTED] Requested model='{self.config.model}' returned "
+                            f"response_model='{raw_resp_model}' (canonical='{canon_rm}'), differing from "
+                            f"session baseline '{self._baseline_raw_model}' "
+                            f"(canonical='{self._baseline_canonical_model}')."
+                        )
+            if drift_msg is not None:
+                print(drift_msg, file=sys.stderr, flush=True)
+                if self.fail_on_model_drift:
+                    raise RuntimeError(
+                        drift_msg
+                        + " Aborting immediately to prevent mixed-model contamination "
+                        "(pass --allow-model-drift only if mixing models is intentional)."
+                    )
+
+            return content, prompt_tokens, completion_tokens, latency_ms, decoding_mode
 
     def _get_last_response_model(self) -> str:
         return str(getattr(self._tls, "last_response_model", None) or self.config.model)

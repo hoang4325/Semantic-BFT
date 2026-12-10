@@ -63,7 +63,12 @@ from src.datasets import (
     load_rcaeval_samples,
     split_into_units,
 )
-from src.llm_client import LLMClient, LLMConfig, compute_prompt_template_hash
+from src.llm_client import (
+    LLMClient,
+    LLMConfig,
+    compute_prompt_template_hash,
+    normalize_model_id,
+)
 from src.tree_ops import RootedTree, depth, distance, lca_set, shallow_center
 
 SUITE_CHOICES = ("main", "pareto", "attacks", "slack", "luring_frontier", "all")
@@ -359,6 +364,7 @@ def load_client_pool(
     env_file: str | Path | None = None,
     heterogeneous_config: str | Path | None = None,
     injected_client: LLMClient | None = None,
+    fail_on_model_drift: bool = True,
 ) -> ClientPool:
     """Create a homogeneous or YAML-configured heterogeneous ClientPool."""
     if injected_client is not None:
@@ -370,7 +376,12 @@ def load_client_pool(
 
     base_cfg = LLMConfig.from_env(env_file=env_file)
     if heterogeneous_config is None:
-        client = LLMClient(config=base_cfg, log_path=log_path, seed=seed)
+        client = LLMClient(
+            config=base_cfg,
+            log_path=log_path,
+            seed=seed,
+            fail_on_model_drift=fail_on_model_drift,
+        )
         return ClientPool(
             default_client=client,
             node_clients={},
@@ -393,7 +404,12 @@ def load_client_pool(
     def _get_or_create(cfg: LLMConfig) -> LLMClient:
         existing = client_by_cfg.get(cfg)
         if existing is None:
-            existing = LLMClient(config=cfg, log_path=log_path, seed=seed)
+            existing = LLMClient(
+                config=cfg,
+                log_path=log_path,
+                seed=seed,
+                fail_on_model_drift=fail_on_model_drift,
+            )
             client_by_cfg[cfg] = existing
         return existing
 
@@ -1051,6 +1067,7 @@ def run_full_benchmark(
     env_file: str | Path | None = None,
     heterogeneous_config: str | Path | None = None,
     llm_client: LLMClient | None = None,
+    allow_model_drift: bool = False,
 ) -> dict[str, Any]:
     """Run one or all publication benchmark suites with holdout exclusion and falsifiable checks."""
     if suite not in SUITE_CHOICES:
@@ -1076,6 +1093,7 @@ def run_full_benchmark(
         env_file=env_file,
         heterogeneous_config=heterogeneous_config,
         injected_client=llm_client,
+        fail_on_model_drift=(not allow_model_drift),
     )
     caches = BenchmarkCacheStore(res_dir, enabled=(not no_init_cache))
 
@@ -1144,6 +1162,22 @@ def run_full_benchmark(
                 existing_nr_dist[lk] = rec.get("mean_dist_to_attack_target")
     elif summary_path.exists():
         summary_path.unlink()
+
+    # Cross-wave drift guard on --resume: anchor baseline canonical response_model from prior wave logs.
+    if resume and not client_pool.model_tag.startswith("hetero:"):
+        prior_rms: list[str] = []
+        for rec in existing_records:
+            if str(rec.get("model_tag", "")) == client_pool.model_tag:
+                for rm in rec.get("response_models") or ():
+                    if str(rm).strip():
+                        prior_rms.append(str(rm).strip())
+        if prior_rms:
+            prior_canons = sorted({normalize_model_id(m) for m in prior_rms if normalize_model_id(m)})
+            if len(prior_canons) == 1:
+                with client_pool.default_client._state_lock:
+                    if client_pool.default_client._baseline_canonical_model is None:
+                        client_pool.default_client._baseline_canonical_model = prior_canons[0]
+                        client_pool.default_client._baseline_raw_model = prior_rms[0]
 
     init_prompt_hash = compute_prompt_template_hash("init")
     refine_prompt_hash = compute_prompt_template_hash("refine")
@@ -2340,6 +2374,11 @@ def run_full_benchmark(
     total_elapsed = time.perf_counter() - t0
     call_records = _load_jsonl(calls_log_path)
     mode_counts = Counter(str(r.get("decoding_mode", "unknown")) for r in call_records)
+    obs_raw_models = sorted(
+        {str(r.get("response_model", "")).strip() for r in call_records if str(r.get("response_model", "")).strip()}
+    )
+    obs_canon_models = sorted({normalize_model_id(m) for m in obs_raw_models if normalize_model_id(m)})
+    model_consistent_wave = client_pool.model_tag.startswith("hetero:") or len(obs_canon_models) <= 1
 
     print(
         f"[benchmark] Completed suite={suite} in {total_elapsed:.1f}s | "
@@ -2348,6 +2387,7 @@ def run_full_benchmark(
         f"refine_api_calls={stats_counters['refine_api_calls']} | "
         f"triggers_when_lca_ge_tau={triggers_when_lca_ge_tau}/{len(lemma3_eligible)} "
         f"(trigger_spam={triggers_when_lca_ge_tau_spam}) | "
+        f"model_consistency_ok={model_consistent_wave} (canonical={obs_canon_models}) | "
         f"decoding_modes={dict(mode_counts)}",
         flush=True,
     )
@@ -2362,6 +2402,9 @@ def run_full_benchmark(
         "lemma3_eligible_runs": len(lemma3_eligible),
         "triggers_when_lca_ge_tau": triggers_when_lca_ge_tau,
         "triggers_when_lca_ge_tau_trigger_spam": triggers_when_lca_ge_tau_spam,
+        "model_consistency_ok": model_consistent_wave,
+        "observed_response_models": obs_raw_models,
+        "observed_canonical_models": obs_canon_models,
         "decoding_mode_counts": dict(mode_counts),
         "summary_path": str(summary_path),
     }
@@ -2492,6 +2535,11 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional YAML file mapping node_id -> distinct LLM endpoints/models.",
     )
+    parser.add_argument(
+        "--allow-model-drift",
+        action="store_true",
+        help="Warn instead of aborting mid-run if server response_model changes canonically.",
+    )
     return parser.parse_args(argv)
 
 
@@ -2518,6 +2566,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         concurrency=args.concurrency,
         env_file=args.env_file,
         heterogeneous_config=args.heterogeneous_config,
+        allow_model_drift=args.allow_model_drift,
     )
 
 

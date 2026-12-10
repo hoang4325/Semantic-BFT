@@ -128,9 +128,11 @@ def estimate_pilot_cluster_stats(source_paths: Sequence[Path]) -> dict[str, dict
                     trigs.append(1.0 if r.get("triggered") else 0.0)
 
         c_means = np.asarray([float(np.mean(v)) for v in clusters.values() if v], dtype=np.float64)
+        n_nonzero = int(np.sum(np.abs(c_means) > 1e-12)) if c_means.size else 0
         if c_means.size >= 2:
             out[ds] = {
                 "n_pilot_clusters": int(c_means.size),
+                "n_nonzero_pilot_clusters": n_nonzero,
                 "pilot_mean_delta": round(float(np.mean(c_means)), 4),
                 "pilot_sigma_delta": round(float(np.std(c_means, ddof=1)), 4),
                 "pilot_zero_cluster_frac": round(float(np.mean(np.abs(c_means) < 1e-12)), 4),
@@ -139,6 +141,7 @@ def estimate_pilot_cluster_stats(source_paths: Sequence[Path]) -> dict[str, dict
         else:
             out[ds] = {
                 "n_pilot_clusters": int(c_means.size),
+                "n_nonzero_pilot_clusters": n_nonzero,
                 "pilot_mean_delta": round(float(np.mean(c_means)), 4) if c_means.size else None,
                 "pilot_sigma_delta": None,
                 "pilot_zero_cluster_frac": None,
@@ -233,19 +236,24 @@ def _eval_max_rule_power_mc(
 def simulate_decision_rule_power_analysis(
     rcaeval_g: int,
     dbpedia_g: int,
-    pilot_stats: dict[str, dict[str, Any]],
+    pilot_stats: dict[str, dict[str, Any]] | None = None,
     *,
     target_power: float = 0.80,
     n_mc: int = 500,
     n_boot: int = 2000,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Compute analytical AND Monte-Carlo simulated 80%-power MDEs under ``max(p_boot, p_wilcoxon)``."""
+    """Compute pilot-independent analytical AND Monte-Carlo simulated 80%-power MDEs (in units of sigma_delta).
+
+    Uses the exact preregistered ``max(p_cluster_bootstrap, p_wilcoxon) < alpha`` rule without
+    relying on small pre-patch pilot variance estimates.
+    """
+    del pilot_stats  # Intentionally unused: preregistered MDE is strictly pilot-independent (in sigma units).
     z_beta = float(stats.norm.ppf(target_power))
     thresholds = (
-        ("stage1_primary_per_dataset_alpha_0.05", 0.05, 1),
-        ("stage1_experiment_wide_holm_m2_alpha_0.025", 0.05 / 2.0, 2),
-        ("stage2_secondary_holm_m7_first_step", 0.05 / 7.0, 7),
+        ("stage1_experiment_wide_primary_alpha_0.025", 0.05 / 2.0, 2),
+        ("stage2_experiment_wide_holm_m7_first_step", 0.05 / 14.0, 14),
+        ("sensitivity_per_dataset_primary_alpha_0.05", 0.05, 1),
         ("reference_legacy_flat_holm_m16_first_step", 0.05 / 16.0, 16),
     )
 
@@ -299,59 +307,12 @@ def simulate_decision_rule_power_analysis(
                 alpha_val,
                 run_seed=seed + ds_idx * 1000 + t_idx * 100,
             )
-            entry["family_size_m"] = m_fam
+            entry["effective_divisor_m"] = m_fam
             ds_table[t_name] = entry
         standardized_by_dataset[ds_name] = ds_table
 
-    pilot_calibrated: dict[str, Any] = {}
-    for ds_idx, (ds_name, g_val) in enumerate((("rcaeval", rcaeval_g), ("dbpedia", dbpedia_g))):
-        ps = pilot_stats.get(ds_name, {})
-        sig = ps.get("pilot_sigma_delta")
-        zfrac = ps.get("pilot_zero_cluster_frac")
-        if sig is not None and float(sig) > 0.0:
-            sig_f = float(sig)
-            zf_f = float(zfrac) if zfrac is not None else 0.0
-            s1_mde_sig = standardized_by_dataset[ds_name]["stage1_primary_per_dataset_alpha_0.05"][
-                "simulated_max_rule_mde_in_sigma"
-            ]
-            s2_mde_sig = standardized_by_dataset[ds_name]["stage2_secondary_holm_m7_first_step"][
-                "simulated_max_rule_mde_in_sigma"
-            ]
-            # Evaluate simulated power under the exact zero-inflated pilot-calibrated cluster model
-            zi_power_grid = {}
-            for eff_idx, eff_cpd in enumerate((0.03, 0.05, 0.08, 0.10)):
-                pw_zi = _eval_max_rule_power_mc(
-                    max(5, g_val),
-                    0.05,
-                    eff_cpd,
-                    sigma=sig_f,
-                    zero_frac=min(0.95, max(0.0, zf_f)),
-                    n_mc=n_mc,
-                    n_boot=n_boot,
-                    seed=seed + 5000 + ds_idx * 100 + eff_idx * 13,
-                )
-                zi_power_grid[f"delta_cpd_{eff_cpd:.2f}"] = round(pw_zi, 3)
-            pilot_calibrated[ds_name] = {
-                **ps,
-                "stage1_gaussian_mde_cpd": round(s1_mde_sig * sig_f, 4),
-                "stage2_holm_first_step_gaussian_mde_cpd": round(s2_mde_sig * sig_f, 4),
-                "stage1_zero_inflated_simulated_power_alpha_0.05": zi_power_grid,
-                "caveat": (
-                    f"Pilot estimate uses only G={ps.get('n_pilot_clusters')} clusters; "
-                    "pilot_sigma_delta and pilot_zero_cluster_frac have wide sampling uncertainty "
-                    "and are reported for planning calibration only (holdout sigma_delta reported post-run)."
-                ),
-            }
-        else:
-            pilot_calibrated[ds_name] = {
-                **ps,
-                "stage1_gaussian_mde_cpd": None,
-                "stage2_holm_first_step_gaussian_mde_cpd": None,
-                "stage1_zero_inflated_simulated_power_alpha_0.05": None,
-                "caveat": "No pilot summary data available in source_paths to estimate pilot_sigma_delta.",
-            }
-
     return {
+        "pilot_independent": True,
         "simulation_config": {
             "decision_rule_simulated": "max(p_cluster_bootstrap, p_wilcoxon) < alpha",
             "target_power": target_power,
@@ -360,13 +321,21 @@ def simulate_decision_rule_power_analysis(
             "seed": seed,
         },
         "standardized_mde_in_sigma_by_dataset": standardized_by_dataset,
-        "pilot_calibrated_estimates": pilot_calibrated,
         "all_samples_dilution_note": (
             "All-Samples effect scales approximately as trigger_rate * triggered_effect and is further "
             "diluted when pooling crash_silent and silent_adversarial_slice runs where ATSA ~= NR. "
-            "Placing the primary confirmatory hypothesis (atsa_unbalanced vs NR on All Samples) in Stage 1 "
-            "at alpha=0.05 avoids the ~35% MDE inflation of a flat 16-hypothesis Holm family (alpha/16 = 0.003125, "
-            "analytical factor ~3.80 vs ~2.80 at alpha=0.05)."
+            "No pilot-calibrated CPD MDE is claimed as preregistered power evidence (pre-patch pilot "
+            "runs had only 1 non-zero cluster on DBpedia and 5 on RCAEval; see non_binding_pilot_appendix). "
+            "Observed holdout sigma_delta, effective non-zero cluster count G_nz, and 95% cluster CIs "
+            "are reported post-run alongside Stage 2 Triggered Subset CPD."
+        ),
+        "dbpedia_power_and_null_interpretation_policy": (
+            f"At G={dbpedia_g} and expected 10-30% trigger rate on DBpedia @ 5:1, only ~{int(0.10*dbpedia_g)}-"
+            f"{int(0.30*dbpedia_g)} clusters are expected to carry non-zero Phase-1 refinement signal. "
+            "Because non-triggered clusters incur zero Phase-1 refine calls, G_dbpedia may only be increased "
+            "via a new preregistered freeze prior to Holdout execution. At frozen G, a non-significant "
+            "Stage 1 result on DBpedia MUST be interpreted as underpowered / inconclusive (reporting "
+            "G_nz and observed 95% cluster CI), NOT as evidence that ATSA has no effect."
         ),
     }
 
@@ -490,7 +459,6 @@ def create_preregistration_manifest(
     power_analysis = simulate_decision_rule_power_analysis(
         rcaeval_g=len(holdout_rca_ids),
         dbpedia_g=len(holdout_db_ids),
-        pilot_stats=pilot_cluster_stats,
         target_power=0.80,
         n_mc=500,
         n_boot=2000,
@@ -498,11 +466,11 @@ def create_preregistration_manifest(
     )
 
     manifest: dict[str, Any] = {
-        "schema_version": "1.3",
+        "schema_version": "1.4",
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "git_commit_hash": git_commit,
         "git_working_tree_dirty": git_dirty,
-        "recommended_git_tag": "v1.3-prereg-freeze",
+        "recommended_git_tag": "v1.4-prereg-freeze",
         "model_id": resolved_model,
         "co_primary_open_models": structured_co_primary,
         "temperature": {
@@ -538,7 +506,10 @@ def create_preregistration_manifest(
                 "centralized_zscore_heuristic",
             ],
         },
-        "primary_endpoint": "all_samples_cpd: atsa_unbalanced vs nowak_rybicki_pure @ 5:1 (Stage 1 Hierarchical Gate, alpha=0.05 per dataset)",
+        "primary_endpoint": (
+            "all_samples_cpd: atsa_unbalanced vs nowak_rybicki_pure @ 5:1 "
+            "(Experiment-Wide Two-Stage Parallel-Split Serial Gatekeeping, alpha/2 = 0.025 per dataset, exact FWER <= 0.05)"
+        ),
         "primary_endpoint_spec": {
             "comparison": "atsa_unbalanced vs nowak_rybicki_pure",
             "metric": "All Samples CPD (paired by sample_id); Triggered Subset CPD evaluated in Stage 2 (shared structural_triggered)",
@@ -553,21 +524,26 @@ def create_preregistration_manifest(
                 "trigger_spam",
             ],
             "decision_rule": (
-                "Two-stage fixed-sequence hierarchical gatekeeping (exact strong-sense FWER <= alpha=0.05 per dataset) "
-                "using conservative per-hypothesis union-intersection p-value "
-                "p_raw = max(p_cluster_bootstrap_10k, p_wilcoxon) for G >= 5 clusters (p_cluster_bootstrap_10k for G < 5), "
-                "clustered by (dataset, sample_id). "
-                "Stage 1 (Primary Confirmatory Gate, m_1=1 per dataset): test (dataset, atsa_unbalanced, all_samples) directly at alpha=0.05 "
-                "without ablation penalty. "
-                "Stage 2 (Secondary Mechanistic & Ablation Holm Family, m_2 <= 7 per dataset): tested for confirmatory rejection "
-                "iff Stage 1 rejects, via step-down Holm-Bonferroni closed-testing adjusted p-value "
-                "p_adj(H_2) = max(p_Stage1, p_Holm_Stage2(H_2)). "
-                "Experiment-wide Stage 1 Holm across m_1=2 datasets (alpha/2=0.025, alpha=0.05) and legacy flat Holm (m<=16) "
-                "are additionally exported in statistical_report.json as sensitivity checks."
+                "Experiment-wide two-stage parallel-split serial gatekeeping controlling exact strong-sense "
+                "experiment-wide FWER <= alpha = 0.05 across all D = 2 datasets under EVERY partial-null configuration. "
+                "Per-hypothesis raw p-value: conservative union-intersection p_raw = max(p_cluster_bootstrap_10k, p_wilcoxon) "
+                "for G >= 5 clusters (p_cluster_bootstrap_10k for G < 5), clustered by (dataset, sample_id). "
+                "Each dataset receives budget alpha / D (= 0.025 for D = 2; equivalent to multiplying p-values by D): "
+                "Stage 1 (Primary Confirmatory Gate per dataset d): p_adj(H_{1,d}) = min(1.0, D * p_raw(d / atsa_unbalanced / all)), "
+                "rejecting iff p_adj < 0.05 (unpenalized by ablations). "
+                "Stage 2 (Secondary Mechanistic & Ablation Holm Family per dataset d, m_2 <= 7): tested for confirmatory "
+                "rejection iff dataset d's Stage 1 gate rejects, with closed-testing adjusted p-value "
+                "p_adj(H_{2,d,j}) = max(p_adj(H_{1,d}), min(1.0, D * p_Holm_Stage2_d(H_{2,d,j}))). "
+                "Dataset-scoped unsplit gatekeeping (D=1) and legacy flat Holm (m<=16) are exported in statistical_report.json "
+                "as sensitivity checks only."
             ),
             "hierarchical_testing_design": {
+                "experiment_wide_alpha": 0.05,
+                "datasets_split_D": 2,
+                "per_dataset_alpha_budget": 0.025,
                 "stage1_primary_gate_per_dataset": [
-                    "(dataset, atsa_unbalanced, all_samples) @ alpha=0.05 (m_1=1 per dataset; m_1=2 experiment-wide sensitivity)"
+                    "(rcaeval, atsa_unbalanced, all_samples) @ alpha/2 = 0.025",
+                    "(dbpedia, atsa_unbalanced, all_samples) @ alpha/2 = 0.025",
                 ],
                 "stage2_gated_holm_family_per_dataset": [
                     "(dataset, atsa_unbalanced, triggered_subset)",
@@ -578,11 +554,14 @@ def create_preregistration_manifest(
                     "(dataset, atsa_no_projection, all_samples)",
                     "(dataset, atsa_no_projection, triggered_subset)",
                 ],
-                "fwer_control": "Strong-sense FWER <= 0.05 per dataset via closed-testing serial gatekeeping.",
+                "fwer_control": (
+                    "Exact strong-sense experiment-wide FWER <= 0.05 across both datasets and all 2^16 null configurations "
+                    "by Bonferroni split (alpha/2 per dataset) + closed-testing serial gatekeeping within each dataset."
+                ),
             },
             "primary_holm_family": (
-                "Hierarchical two-stage family in table_main.tex per dataset: "
-                "Stage 1 Primary Gate = {(dataset, atsa_unbalanced, all_samples)} at alpha=0.05 (m_1=1); "
+                "Experiment-wide parallel-split two-stage family in table_main.tex (D=2 datasets, alpha/2=0.025 per dataset): "
+                "Stage 1 Primary Gate = {(dataset, atsa_unbalanced, all_samples)} at alpha/2=0.025; "
                 "Stage 2 Gated Holm-Bonferroni Family = {(dataset, atsa_unbalanced, triggered_subset)} U "
                 "({atsa_balanced, atsa_no_peer_evidence, atsa_no_projection} x {all_samples, triggered_subset}) "
                 "(m_2 <= 7 per dataset; pooled over preregistered attacks)."
@@ -598,9 +577,11 @@ def create_preregistration_manifest(
             ),
             "model_consistency_policy": (
                 "Every LLM call records server-returned response_model in *_llm_calls.jsonl, all 5 cache files "
-                "(init/refine/attack/oracle/bla), and full_summary.jsonl. generate_paper_artifacts.py runs audit_response_models() "
-                "and aborts by default (unless --allow-mixed-models is explicitly passed) if any single non-heterogeneous run/model_tag "
-                "observes >1 distinct response_model."
+                "(init/refine/attack/oracle/bla), and full_summary.jsonl. Both live runs (LLMClient fail_on_model_drift=True "
+                "by default in run_full_benchmark.py, including cross-wave --resume baseline anchoring) and post-hoc "
+                "artifact generation (audit_response_models in generate_paper_artifacts.py) normalize harmless gateway "
+                "aliases (routing prefixes and :free/-free tier tags) while preserving model/version/snapshot identifiers, "
+                "and abort immediately if canonical response_model drifts mid-run."
             ),
         },
         "secondary_endpoints": [
@@ -616,9 +597,20 @@ def create_preregistration_manifest(
             "Update Lemma 2 proof to cover Phase-1 non-trigger pass-through (x_prime = x_i, Exact Non-Degradation Fallback).",
             "Replace 'tree width w = 2' with 'clique number omega(T) = 2' (trees have treewidth 1 and clique number 2).",
             "Distinguish Lemma 3 logical protocol calls (<= 2|H|), logical_calls_with_format_repair (<= 4|H|), true wire-level http_attempts (counting 429/5xx retries & decoding downgrades), and descriptive token overhead (capped via truncate_words(80)).",
-            "Describe static_whitebox_luring threat model accurately (static colluding target/evidence, content-independent delays) and report model_consistency_audit verifying single server-returned response_model per run.",
-            "Report net_excess_degrad_vs_crash_pct strictly as descriptive diagnostic (unpaired, no CI) and use two-stage hierarchical gatekeeping in Table 1.",
+            "Describe static_whitebox_luring threat model accurately (static colluding target/evidence, content-independent delays) and report model_consistency_audit verifying single canonical server-returned response_model per run.",
+            "Report net_excess_degrad_vs_crash_pct strictly as descriptive diagnostic (unpaired, no CI), use experiment-wide two-stage parallel-split serial gatekeeping (FWER <= 0.05) in Table 1, and treat any non-significant DBpedia Stage 1 result at G=200 as underpowered/inconclusive rather than evidence of absence.",
         ],
+        "non_binding_pilot_appendix": {
+            "status": "NON_BINDING_EXPLORATORY_APPENDIX_NOT_POWER_EVIDENCE",
+            "valid_for_power_calibration": False,
+            "reason": (
+                "Pilot runs were collected on pre-patch code (prior to v1.1/v1.2 attack and silent_adversarial_slice fixes) "
+                "and contain very few non-zero paired clusters (1 non-zero cluster on DBpedia, 5 on RCAEval). "
+                "These raw descriptives are archived strictly for transparency of excluded Pilot IDs and are NOT used "
+                "as preregistered power or MDE calibration."
+            ),
+            "raw_pilot_descriptives": pilot_cluster_stats,
+        },
         "artifact_generator_script": "scripts/generate_paper_artifacts.py",
         "artifact_generator_sha256": _sha256_file(art_script),
         "script_sha256s": script_sha256s,

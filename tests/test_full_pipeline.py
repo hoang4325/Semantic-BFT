@@ -46,7 +46,12 @@ from src.datasets import (
     load_excluded_sample_ids,
     load_rcaeval_samples,
 )
-from src.llm_client import LLMClient, LLMConfig, compute_prompt_template_hash
+from src.llm_client import (
+    LLMClient,
+    LLMConfig,
+    compute_prompt_template_hash,
+    normalize_model_id,
+)
 from src.tree_ops import RootedTree
 
 _HAS_DBPEDIA = Path("data/dbpedia/DBPEDIA_test.csv").is_file()
@@ -484,9 +489,9 @@ def test_pilot_holdout_exclusion_and_statistical_helpers(tmp_path: Path) -> None
     assert adj["b"] == pytest.approx(0.040)  # max(0.012, 2 * 0.020)
     assert adj["c"] == pytest.approx(0.045)  # max(0.040, 1 * 0.045)
 
-    # 5. Two-stage hierarchical gatekeeping:
-    #    - Dataset A passes Stage 1 (p=0.012 < 0.05) -> unpenalized by ablations; Stage 2 Holm m_2=2
-    #    - Dataset B fails Stage 1 (p=0.18 >= 0.05) -> ALL Stage 2 cells gated (>= 0.18) despite raw p=0.0001
+    # 5. Experiment-wide two-stage parallel-split serial gatekeeping (D=2, exact FWER <= 0.05):
+    #    - Dataset A (rcaeval): p_raw=0.012 -> p_exp=0.024 < 0.05 (passes Stage 1); Stage 2 Holm*2
+    #    - Dataset B (dbpedia): p_raw=0.180 -> p_exp=0.360 >= 0.05 (fails Stage 1) -> ALL Stage 2 cells gated >= 0.360
     raw_hier = {
         "rcaeval/atsa_unbalanced/all": 0.012,
         "rcaeval/atsa_unbalanced/trig": 0.004,
@@ -497,17 +502,101 @@ def test_pilot_holdout_exclusion_and_statistical_helpers(tmp_path: Path) -> None
     }
     h_res = hierarchical_gatekeeping_adjust(raw_hier, ["rcaeval", "dbpedia"], alpha=0.05)
     h_p = h_res["hierarchical_gatekeeping_p_values"]
+    assert h_res["datasets_in_experiment_wide_split"] == 2
     assert h_res["stage1_gate_passed_by_dataset"] == {"rcaeval": True, "dbpedia": False}
-    assert h_p["rcaeval/atsa_unbalanced/all"] == pytest.approx(0.012)
-    assert h_p["rcaeval/atsa_unbalanced/trig"] == pytest.approx(0.012)  # max(0.012, 2*0.004=0.008)
-    assert h_p["rcaeval/atsa_balanced/all"] == pytest.approx(0.030)  # max(0.012, 1*0.030)
-    assert h_p["dbpedia/atsa_unbalanced/all"] == pytest.approx(0.180)
-    assert h_p["dbpedia/atsa_unbalanced/trig"] == pytest.approx(0.180)
-    assert h_p["dbpedia/atsa_balanced/all"] == pytest.approx(0.180)
-    # Flat Holm would have heavily penalized rcaeval/atsa_unbalanced/all by multiplying by 3..6
+    assert h_p["rcaeval/atsa_unbalanced/all"] == pytest.approx(0.024)  # 2 * 0.012
+    assert h_p["rcaeval/atsa_unbalanced/trig"] == pytest.approx(0.024)  # max(0.024, 2*(2*0.004=0.008)=0.016)
+    assert h_p["rcaeval/atsa_balanced/all"] == pytest.approx(0.060)  # max(0.024, 2*(1*0.030)=0.060)
+    assert h_p["dbpedia/atsa_unbalanced/all"] == pytest.approx(0.360)  # 2 * 0.180
+    assert h_p["dbpedia/atsa_unbalanced/trig"] == pytest.approx(0.360)
+    assert h_p["dbpedia/atsa_balanced/all"] == pytest.approx(0.360)
+    # Per-dataset unsplit (D=1) sensitivity still available
+    assert h_res["per_dataset_gatekeeping_p_values"]["rcaeval/atsa_unbalanced/all"] == pytest.approx(0.012)
+    # Flat Holm would have penalized rcaeval/atsa_unbalanced/all much more heavily
     assert h_res["flat_holm_bonferroni_p_values"]["rcaeval/atsa_unbalanced/all"] > 0.03
 
-    # 6. Model consistency audit catches silent mid-run backend rotation
+    # 6. Alias normalization & real-time mid-run response_model drift guard in LLMClient
+    assert normalize_model_id("ag/gemini-4-hydrogen") == "gemini-4-hydrogen"
+    assert normalize_model_id("models/gemini-4-hydrogen") == "gemini-4-hydrogen"
+    assert normalize_model_id("deepseek/deepseek-v4.1-flash-1017-free") == "deepseek-v4.1-flash-1017"
+    assert normalize_model_id("deepseek-v4.1-flash-1017") == "deepseek-v4.1-flash-1017"
+    assert normalize_model_id("deepseek/deepseek-v4.1-flash-1017-free") != normalize_model_id(
+        "deepseek/deepseek-v4.1-flash-1120-free"
+    )
+
+    drift_models = iter(["ag/gemini-4-hydrogen", "models/gemini-4-hydrogen", "ag/gemini-4-neon"])
+
+    def _drift_handler(**_kwargs: Any) -> Any:
+        m = next(drift_models)
+        return SimpleNamespace(
+            model=m,
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content='{"evidence": "ok", "vertex_id": "ROOT"}',
+                        reasoning_content=None,
+                    )
+                )
+            ],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+        )
+
+    drift_tree = RootedTree({"ROOT", "A"}, [("ROOT", "A")], "ROOT")
+    drift_client = LLMClient(
+        config=LLMConfig(model="ag/gemini-4-hydrogen", request_delay_sec=0.0, max_retries=0),
+        log_path=tmp_path / "drift_calls.jsonl",
+        client=_FakeOpenAIClient(_drift_handler),
+        sleep_fn=lambda _s: None,
+        fail_on_model_drift=True,
+    )
+    drift_client.llm_init("obs 1", "schema", drift_tree)
+    # Harmless provider-prefix alias ('models/gemini-4-hydrogen' vs 'ag/gemini-4-hydrogen') MUST pass
+    drift_client.llm_init("obs 2", "schema", drift_tree)
+    # Genuine model change ('ag/gemini-4-neon') MUST abort immediately
+    with pytest.raises(RuntimeError, match="MODEL DRIFT DETECTED"):
+        drift_client.llm_init("obs 3", "schema", drift_tree)
+
+    # 6b. Post-hoc model consistency audit: allows harmless aliases, catches canonical backend swaps
+    alias_dir = tmp_path / "alias_models"
+    alias_dir.mkdir()
+    (alias_dir / "full_summary.jsonl").write_text(
+        json.dumps(
+            {
+                "suite": "main",
+                "dataset": "rcaeval",
+                "schema_name": "T_B",
+                "sample_id": "s1",
+                "config_id": "n5_f1",
+                "wait_mode": "strict",
+                "tau": 2,
+                "attack": "crash_silent",
+                "variant": "atsa_unbalanced",
+                "seed": 42,
+                "model_tag": "ag/gemini-4-hydrogen",
+                "response_models": ["ag/gemini-4-hydrogen"],
+                "cpd": 0.5,
+                "honest_count": 4,
+                "honest_llm_calls": 4,
+                "total_tokens": 100,
+                "safety_viol": False,
+                "agree_viol": False,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (alias_dir / "full_llm_calls.jsonl").write_text(
+        json.dumps({"model_tag": "ag/gemini-4-hydrogen", "response_model": "models/gemini-4-hydrogen"})
+        + "\n",
+        encoding="utf-8",
+    )
+    alias_audit = audit_response_models(
+        [json.loads((alias_dir / "full_summary.jsonl").read_text(encoding="utf-8").strip())],
+        [alias_dir],
+    )
+    assert alias_audit["ok"] is True
+    assert alias_audit["by_model_tag"]["ag/gemini-4-hydrogen"]["raw_alias_variants_seen"] is True
+
     mix_dir = tmp_path / "mixed_models"
     mix_dir.mkdir()
     (mix_dir / "full_summary.jsonl").write_text(
@@ -553,23 +642,24 @@ def test_pilot_holdout_exclusion_and_statistical_helpers(tmp_path: Path) -> None
     )
     assert relaxed["model_consistency_audit"]["ok"] is False
 
-    # 7. Monte-Carlo power simulator under exact max(p_boot, p_wilcoxon) rule
+    # 7. Pilot-independent Monte-Carlo power simulator under exact max(p_boot, p_wilcoxon) rule
     pw_sim = simulate_decision_rule_power_analysis(
         rcaeval_g=80,
         dbpedia_g=200,
-        pilot_stats={},
         target_power=0.80,
         n_mc=60,
         n_boot=200,
         seed=42,
     )
+    assert pw_sim["pilot_independent"] is True
+    assert "pilot_calibrated_estimates" not in pw_sim
     rca_tbl = pw_sim["standardized_mde_in_sigma_by_dataset"]["rcaeval"]
     assert (
-        rca_tbl["stage1_primary_per_dataset_alpha_0.05"]["analytical_mde_in_sigma"]
+        rca_tbl["stage1_experiment_wide_primary_alpha_0.025"]["analytical_mde_in_sigma"]
         < rca_tbl["reference_legacy_flat_holm_m16_first_step"]["analytical_mde_in_sigma"]
     )
     assert (
-        rca_tbl["stage1_primary_per_dataset_alpha_0.05"]["simulated_max_rule_mde_in_sigma"]
+        rca_tbl["stage1_experiment_wide_primary_alpha_0.025"]["simulated_max_rule_mde_in_sigma"]
         < rca_tbl["reference_legacy_flat_holm_m16_first_step"]["simulated_max_rule_mde_in_sigma"]
     )
 
@@ -916,7 +1006,7 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
     )
     assert "slice_loss_vs_luring_decomposition" in stat_json
 
-    # 6. Verify scripts/freeze_preregistration.py creates a complete v1.3 manifest with 0% Pilot overlap
+    # 6. Verify scripts/freeze_preregistration.py creates a complete v1.4 manifest with 0% Pilot overlap
     man_path = tmp_path / "preregistration_manifest.json"
     manifest = create_preregistration_manifest(
         output_path=man_path,
@@ -927,14 +1017,21 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
         model_id="mock/audit-model",
     )
     assert man_path.is_file()
-    assert manifest["schema_version"] == "1.3"
-    assert manifest["recommended_git_tag"] == "v1.3-prereg-freeze"
+    assert manifest["schema_version"] == "1.4"
+    assert manifest["recommended_git_tag"] == "v1.4-prereg-freeze"
     assert manifest["holdout_counts"] == {"rcaeval": 10, "dbpedia": 15, "pilot_overlap": 0}
-    assert "Stage 1 Hierarchical Gate" in manifest["primary_endpoint"]
+    assert "Experiment-Wide" in manifest["primary_endpoint"]
     assert manifest["primary_endpoint_spec"]["alpha"] == 0.05
     assert "decision_rule" in manifest["primary_endpoint_spec"]
     assert "hierarchical_testing_design" in manifest["primary_endpoint_spec"]
-    assert "power_and_mde_analysis" in manifest["primary_endpoint_spec"]
+    pma = manifest["primary_endpoint_spec"]["power_and_mde_analysis"]
+    assert pma["pilot_independent"] is True
+    assert "pilot_calibrated_estimates" not in pma
+    assert "dbpedia_power_and_null_interpretation_policy" in pma
+    app = manifest["non_binding_pilot_appendix"]
+    assert app["valid_for_power_calibration"] is False
+    assert "n_nonzero_pilot_clusters" in app["raw_pilot_descriptives"]["dbpedia"]
+    assert "n_nonzero_pilot_clusters" in app["raw_pilot_descriptives"]["rcaeval"]
     assert "model_consistency_policy" in manifest["primary_endpoint_spec"]
     assert "primary_holm_family" in manifest["primary_endpoint_spec"]
     assert "src/datasets.py" in manifest["script_sha256s"]
