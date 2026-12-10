@@ -236,64 +236,108 @@ def hierarchical_gatekeeping_adjust(
     raw_p_family: Mapping[str, float],
     datasets_present: Sequence[str],
     alpha: float = 0.05,
+    per_model_raw_p: Mapping[str, Mapping[str, float]] | None = None,
 ) -> dict[str, Any]:
-    """Experiment-wide two-stage parallel-split serial gatekeeping (exact strong-sense FWER <= alpha).
+    """Experiment-wide two-stage parallel-split serial gatekeeping with multi-model intersection-union.
 
-    Primary confirmatory standard (preregistration v1.4, strong-sense FWER <= alpha across all D datasets
-    under EVERY partial-null configuration via Bonferroni-split serial gatekeeping / closed testing):
+    Primary confirmatory standard (preregistration v1.5, strong-sense FWER <= alpha across all D datasets
+    and all confirmatory models M under EVERY partial-null configuration):
+    - Multi-model intersection-union replication rule (when ``per_model_raw_p`` is provided):
+      for every hypothesis ``h`` and dataset ``d``,
+      ``p_iu(h, d) = max_{m in M} p_m(h, d)``,
+      where each ``p_m(h, d) = max(p_cluster_bootstrap_10k, p_wilcoxon)`` (and missing models default to 1.0).
+      The claim "ATSA improves" holds ONLY when EVERY confirmatory model passes.
     - Let ``D = max(1, len(datasets_present))`` (``D = 2`` for joint RCAEval + DBpedia; ``D = 1`` for a single dataset).
     - Stage 1 (Primary Confirmatory Gate per dataset ``d``, budget ``alpha / D``):
-      ``p_adj(H_{1,d}) = min(1.0, D * p_raw(d / atsa_unbalanced / all))``.
+      ``p_adj(H_{1,d}) = min(1.0, D * p_iu(d / atsa_unbalanced / all))``.
     - Stage 2 (Secondary Mechanistic & Ablation Holm Family per dataset ``d``, ``m_2 <= 7``, gated on Stage 1):
       ``p_adj(H_{2,d,j}) = max(p_adj(H_{1,d}), min(1.0, D * p_Holm_Stage2_d(H_{2,d,j})))``.
 
     Proof of exact strong-sense experiment-wide FWER <= alpha:
-    Within each dataset ``d``, serial gatekeeping controls dataset FWER <= alpha / D; by Boole's inequality
-    across the D datasets, total FWER <= sum_d (alpha / D) = alpha under all 2^M null configurations.
-
-    Also exports ``per_dataset_gatekeeping_p_values`` (dataset-scoped FWER <= alpha, D = 1) and
-    ``flat_holm_bonferroni_p_values`` (flat Holm across all <= 16 hypotheses) for transparency.
+    Taking ``max_m p_m`` is an intersection-union test (Berger 1982) that preserves level <= alpha/D
+    without inflating FWER; within each dataset ``d``, serial gatekeeping controls dataset FWER <= alpha/D;
+    by Boole's inequality across the D datasets, total FWER <= sum_d (alpha / D) = alpha under all null configs.
     """
     d_count = max(1, len(datasets_present))
-    exp_wide_adj: dict[str, float] = {}
-    per_ds_adj: dict[str, float] = {}
-    stage1_passed_exp: dict[str, bool] = {}
-    stage1_passed_per_ds: dict[str, bool] = {}
 
-    for ds in datasets_present:
-        gate_key = f"{ds}/atsa_unbalanced/all"
-        ds_prefix = f"{ds}/"
-        ds_keys = [k for k in raw_p_family if k.startswith(ds_prefix)]
-        if gate_key in raw_p_family:
-            p_gate_raw = float(raw_p_family[gate_key])
-            p_gate_exp = min(1.0, p_gate_raw * d_count)
-            per_ds_adj[gate_key] = p_gate_raw
-            exp_wide_adj[gate_key] = p_gate_exp
-            stage1_passed_per_ds[ds] = bool(p_gate_raw < alpha)
-            stage1_passed_exp[ds] = bool(p_gate_exp < alpha)
-        else:
-            p_gate_raw = 1.0
-            p_gate_exp = 1.0
-            stage1_passed_per_ds[ds] = False
-            stage1_passed_exp[ds] = False
+    def _run_single_gatekeeping(p_map: Mapping[str, float]) -> dict[str, Any]:
+        exp_adj: dict[str, float] = {}
+        pds_adj: dict[str, float] = {}
+        s1_exp: dict[str, bool] = {}
+        s1_pds: dict[str, bool] = {}
+        for ds in datasets_present:
+            gate_key = f"{ds}/atsa_unbalanced/all"
+            ds_prefix = f"{ds}/"
+            ds_keys = [k for k in p_map if k.startswith(ds_prefix)]
+            if gate_key in p_map:
+                p_gate_raw = float(p_map[gate_key])
+                p_gate_exp = min(1.0, p_gate_raw * d_count)
+                pds_adj[gate_key] = p_gate_raw
+                exp_adj[gate_key] = p_gate_exp
+                s1_pds[ds] = bool(p_gate_raw < alpha)
+                s1_exp[ds] = bool(p_gate_exp < alpha)
+            else:
+                p_gate_raw = 1.0
+                p_gate_exp = 1.0
+                s1_pds[ds] = False
+                s1_exp[ds] = False
 
-        sec_raw = {k: float(raw_p_family[k]) for k in ds_keys if k != gate_key}
-        sec_holm = holm_bonferroni_adjust(sec_raw)
-        for k, adj_p in sec_holm.items():
-            # Per-dataset serial gate (FWER <= alpha per dataset)
-            per_ds_adj[k] = max(p_gate_raw, adj_p)
-            # Experiment-wide Bonferroni-split serial gate (FWER <= alpha across all D datasets)
-            exp_wide_adj[k] = max(p_gate_exp, min(1.0, adj_p * d_count))
+            sec_raw = {k: float(p_map[k]) for k in ds_keys if k != gate_key}
+            sec_holm = holm_bonferroni_adjust(sec_raw)
+            for k, adj_p in sec_holm.items():
+                pds_adj[k] = max(p_gate_raw, adj_p)
+                exp_adj[k] = max(p_gate_exp, min(1.0, adj_p * d_count))
+        return {
+            "exp_wide": exp_adj,
+            "per_ds": pds_adj,
+            "s1_exp": s1_exp,
+            "s1_per_ds": s1_pds,
+            "flat_holm": holm_bonferroni_adjust(p_map),
+        }
 
-    flat_holm = holm_bonferroni_adjust(raw_p_family)
+    if per_model_raw_p:
+        model_names = list(per_model_raw_p.keys())
+        all_keys: set[str] = set(raw_p_family.keys())
+        for m_map in per_model_raw_p.values():
+            all_keys.update(m_map.keys())
+        max_over_models: dict[str, float] = {
+            k: max(float(per_model_raw_p[m].get(k, 1.0)) for m in model_names)
+            for k in sorted(all_keys)
+        }
+        per_model_gatekeeping: dict[str, dict[str, float]] = {
+            m: _run_single_gatekeeping(per_model_raw_p[m])["exp_wide"]
+            for m in model_names
+        }
+        per_model_stage1_passed: dict[str, dict[str, bool]] = {
+            m: _run_single_gatekeeping(per_model_raw_p[m])["s1_exp"]
+            for m in model_names
+        }
+        effective_p_map = max_over_models
+    else:
+        model_names = []
+        max_over_models = {k: float(v) for k, v in raw_p_family.items()}
+        per_model_gatekeeping = {}
+        per_model_stage1_passed = {}
+        effective_p_map = raw_p_family
+
+    main_gate = _run_single_gatekeeping(effective_p_map)
     return {
         "datasets_in_experiment_wide_split": d_count,
-        "hierarchical_gatekeeping_p_values": exp_wide_adj,
-        "experiment_wide_gatekeeping_p_values": exp_wide_adj,
-        "per_dataset_gatekeeping_p_values": per_ds_adj,
-        "stage1_gate_passed_by_dataset": stage1_passed_exp,
-        "stage1_gate_passed_per_dataset_unsplit": stage1_passed_per_ds,
-        "flat_holm_bonferroni_p_values": flat_holm,
+        "confirmatory_models_evaluated": model_names,
+        "per_model_raw_p_values": (
+            {m: {k: float(v) for k, v in pm.items()} for m, pm in per_model_raw_p.items()}
+            if per_model_raw_p
+            else {}
+        ),
+        "per_model_gatekeeping_p_values": per_model_gatekeeping,
+        "per_model_stage1_gate_passed": per_model_stage1_passed,
+        "max_over_models_raw_p_values": max_over_models,
+        "hierarchical_gatekeeping_p_values": main_gate["exp_wide"],
+        "experiment_wide_gatekeeping_p_values": main_gate["exp_wide"],
+        "per_dataset_gatekeeping_p_values": main_gate["per_ds"],
+        "stage1_gate_passed_by_dataset": main_gate["s1_exp"],
+        "stage1_gate_passed_per_dataset_unsplit": main_gate["s1_per_ds"],
+        "flat_holm_bonferroni_p_values": main_gate["flat_holm"],
     }
 
 
@@ -731,13 +775,20 @@ def _get_triggered_pair_keys(records: Sequence[Mapping[str, Any]]) -> set[tuple[
     }
 
 
-def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[str, Any]:
-    """Generate booktabs LaTeX main comparison table with All & Triggered subsets and Holm-Bonferroni."""
+def generate_table_main(
+    records: list[dict[str, Any]],
+    out_path: Path,
+    confirmatory_models: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Generate booktabs LaTeX main comparison table with All & Triggered subsets and multi-model gatekeeping."""
     main_recs = [r for r in records if r.get("suite") == "main"]
     if not main_recs:
         main_recs = list(records)
 
     datasets_present = sorted({str(r["dataset"]) for r in main_recs})
+    models_present = sorted({str(r.get("model_tag", "default")) for r in main_recs})
+    eval_models = list(confirmatory_models) if confirmatory_models else models_present
+
     nr_by_key = {
         _pair_key(r): float(r["cpd"])
         for r in main_recs
@@ -750,9 +801,11 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
     }
     triggered_pair_keys = _get_triggered_pair_keys(main_recs)
 
-    # First pass: compute all stats and collect raw p-values for Holm-Bonferroni adjustment
+    # First pass: compute pooled display stats and per-model raw p-values for intersection-union gatekeeping
     computed: dict[tuple[str, str], dict[str, Any]] = {}
     raw_p_family: dict[str, float] = {}
+    per_model_raw_p: dict[str, dict[str, float]] = {m: {} for m in eval_models}
+    per_model_mean_delta: dict[str, dict[str, float]] = {m: {} for m in eval_models}
 
     for ds in datasets_present:
         ds_recs = [r for r in main_recs if str(r["dataset"]) == ds]
@@ -774,7 +827,8 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
                 )
                 raw_p_family[f"{ds}/{var}/all"] = p_raw_all
 
-                if st_trig["n_runs"] > 0:
+                has_trig = st_trig["n_runs"] > 0
+                if has_trig:
                     d_tr = st_trig["delta_ci"]
                     p_raw_tr = (
                         max(d_tr["bootstrap_p"], d_tr["wilcoxon_p"])
@@ -783,7 +837,54 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
                     )
                     raw_p_family[f"{ds}/{var}/trig"] = p_raw_tr
 
-    gate_res = hierarchical_gatekeeping_adjust(raw_p_family, datasets_present, alpha=0.05)
+                # Compute per-model p_m = max(p_boot, p_wilcoxon) for multi-model intersection-union rule
+                for m_tag in eval_models:
+                    m_all = [r for r in v_all if str(r.get("model_tag", "default")) == m_tag]
+                    if m_all:
+                        mst_all = _summarize_variant_subset(
+                            m_all, nr_by_key, nr_dist_by_key, triggered_pair_keys
+                        )
+                        md_all = mst_all["delta_ci"]
+                        mp_all = (
+                            max(md_all["bootstrap_p"], md_all["wilcoxon_p"])
+                            if md_all["n_clusters"] >= 5
+                            else md_all["bootstrap_p"]
+                        )
+                        # Directional improvement guard: negative/zero mean delta cannot pass an improvement gate.
+                        per_model_mean_delta[m_tag][f"{ds}/{var}/all"] = round(md_all["mean"], 6)
+                        per_model_raw_p[m_tag][f"{ds}/{var}/all"] = (
+                            mp_all if md_all["mean"] > 0.0 else 1.0
+                        )
+                    else:
+                        per_model_mean_delta[m_tag][f"{ds}/{var}/all"] = 0.0
+                        per_model_raw_p[m_tag][f"{ds}/{var}/all"] = 1.0
+
+                    if has_trig:
+                        m_tr = [r for r in v_trig if str(r.get("model_tag", "default")) == m_tag]
+                        if m_tr:
+                            mst_tr = _summarize_variant_subset(
+                                m_tr, nr_by_key, nr_dist_by_key, triggered_pair_keys
+                            )
+                            md_tr = mst_tr["delta_ci"]
+                            mp_tr = (
+                                max(md_tr["bootstrap_p"], md_tr["wilcoxon_p"])
+                                if md_tr["n_clusters"] >= 5
+                                else md_tr["bootstrap_p"]
+                            )
+                            per_model_mean_delta[m_tag][f"{ds}/{var}/trig"] = round(md_tr["mean"], 6)
+                            per_model_raw_p[m_tag][f"{ds}/{var}/trig"] = (
+                                mp_tr if md_tr["mean"] > 0.0 else 1.0
+                            )
+                        else:
+                            per_model_mean_delta[m_tag][f"{ds}/{var}/trig"] = 0.0
+                            per_model_raw_p[m_tag][f"{ds}/{var}/trig"] = 1.0
+
+    gate_res = hierarchical_gatekeeping_adjust(
+        raw_p_family,
+        datasets_present,
+        alpha=0.05,
+        per_model_raw_p=per_model_raw_p if eval_models else None,
+    )
     hier_adjusted = gate_res["hierarchical_gatekeeping_p_values"]
 
     lines: list[str] = [
@@ -873,6 +974,12 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
 
     return {
         "raw_p_values": raw_p_family,
+        "confirmatory_models_evaluated": gate_res["confirmatory_models_evaluated"],
+        "per_model_raw_p_values": gate_res["per_model_raw_p_values"],
+        "per_model_mean_delta": per_model_mean_delta,
+        "per_model_gatekeeping_p_values": gate_res["per_model_gatekeeping_p_values"],
+        "per_model_stage1_gate_passed": gate_res["per_model_stage1_gate_passed"],
+        "max_over_models_raw_p_values": gate_res["max_over_models_raw_p_values"],
         "datasets_in_experiment_wide_split": gate_res["datasets_in_experiment_wide_split"],
         "holm_bonferroni_p_values": hier_adjusted,
         "hierarchical_gatekeeping_p_values": hier_adjusted,
@@ -1874,6 +1981,7 @@ def generate_all_artifacts(
     results_dirs: Sequence[str | Path],
     out_dir: str | Path = "paper_artifacts",
     strict_model_check: bool = True,
+    confirmatory_models: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Generate LaTeX tables, figures, error analysis JSONL, and statistical_report.json."""
     _configure_matplotlib()
@@ -1895,7 +2003,11 @@ def generate_all_artifacts(
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
-    sig_summary = generate_table_main(records, out_path / "table_main.tex")
+    sig_summary = generate_table_main(
+        records,
+        out_path / "table_main.tex",
+        confirmatory_models=confirmatory_models,
+    )
     generate_table_schema_ablation(records, out_path / "table_schema_ablation.tex")
     token_overhead = generate_token_overhead_table(records, out_path / "table_token_overhead.tex")
     generate_fig1_pareto_tau(records, out_path)
@@ -2028,6 +2140,12 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Warn instead of aborting if a single non-heterogeneous model_tag/run observes >1 server response_model.",
     )
+    parser.add_argument(
+        "--confirmatory-models",
+        nargs="+",
+        default=None,
+        help="Optional explicit list of confirmatory model_tags for the multi-model intersection-union max_m p_m rule.",
+    )
     return parser.parse_args(argv)
 
 
@@ -2037,6 +2155,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         results_dirs=args.results_dirs,
         out_dir=args.out_dir,
         strict_model_check=(not args.allow_mixed_models),
+        confirmatory_models=args.confirmatory_models,
     )
 
 

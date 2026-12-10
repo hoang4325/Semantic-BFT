@@ -329,6 +329,12 @@ def simulate_decision_rule_power_analysis(
             "Observed holdout sigma_delta, effective non-zero cluster count G_nz, and 95% cluster CIs "
             "are reported post-run alongside Stage 2 Triggered Subset CPD."
         ),
+        "multi_model_power_note": (
+            "Single-model standardized MDEs above are unchanged analytically under the multi-model "
+            "intersection-union rule p(h, d) = max_{m in confirmatory_models} p_m(h, d). Because taking "
+            "the maximum p-value across models is an intersection-union test (Berger 1982), it never "
+            "inflates FWER and is strictly more conservative in power (joint power <= min_m power_m)."
+        ),
         "dbpedia_power_and_null_interpretation_policy": (
             f"At G={dbpedia_g} and expected 10-30% trigger rate on DBpedia @ 5:1, only ~{int(0.10*dbpedia_g)}-"
             f"{int(0.30*dbpedia_g)} clusters are expected to carry non-zero Phase-1 refinement signal. "
@@ -465,6 +471,12 @@ def create_preregistration_manifest(
         seed=sample_seed,
     )
 
+    confirmatory_models: list[str] = []
+    for candidate_m in (resolved_model, *co_primary_open_models):
+        cm = str(candidate_m).strip()
+        if cm and cm != "unset" and cm not in confirmatory_models:
+            confirmatory_models.append(cm)
+
     manifest: dict[str, Any] = {
         "schema_version": "1.4",
         "created_utc": datetime.now(timezone.utc).isoformat(),
@@ -508,10 +520,13 @@ def create_preregistration_manifest(
         },
         "primary_endpoint": (
             "all_samples_cpd: atsa_unbalanced vs nowak_rybicki_pure @ 5:1 "
-            "(Experiment-Wide Two-Stage Parallel-Split Serial Gatekeeping, alpha/2 = 0.025 per dataset, exact FWER <= 0.05)"
+            "(Multi-Model Intersection-Union max_m p_m + Experiment-Wide Two-Stage Parallel-Split Serial Gatekeeping, "
+            "alpha/2 = 0.025 per dataset, exact FWER <= 0.05)"
         ),
         "primary_endpoint_spec": {
             "comparison": "atsa_unbalanced vs nowak_rybicki_pure",
+            "confirmatory_models": confirmatory_models,
+            "multi_model_rule": "intersection_union_max_over_models",
             "metric": "All Samples CPD (paired by sample_id); Triggered Subset CPD evaluated in Stage 2 (shared structural_triggered)",
             "datasets_and_schemas": ["rcaeval:T_B", "rcaeval:T_A", "dbpedia:dbpedia_3level"],
             "quorum_config": "5:1",
@@ -524,26 +539,32 @@ def create_preregistration_manifest(
                 "trigger_spam",
             ],
             "decision_rule": (
-                "Experiment-wide two-stage parallel-split serial gatekeeping controlling exact strong-sense "
-                "experiment-wide FWER <= alpha = 0.05 across all D = 2 datasets under EVERY partial-null configuration. "
-                "Per-hypothesis raw p-value: conservative union-intersection p_raw = max(p_cluster_bootstrap_10k, p_wilcoxon) "
-                "for G >= 5 clusters (p_cluster_bootstrap_10k for G < 5), clustered by (dataset, sample_id). "
+                "Multi-model intersection-union replication combined with experiment-wide two-stage parallel-split "
+                "serial gatekeeping controlling exact strong-sense experiment-wide FWER <= alpha = 0.05 across all "
+                "D = 2 datasets and all confirmatory models under EVERY partial-null configuration. "
+                "For each model m in confirmatory_models, hypothesis h, and dataset d: compute "
+                "p_m(h, d) = max(p_cluster_bootstrap_10k, p_wilcoxon) for G >= 5 clusters (1.0 if mean delta <= 0 or model missing), "
+                "clustered by (dataset, sample_id). Combine across models via intersection-union: "
+                "p_iu(h, d) = max_{m in confirmatory_models} p_m(h, d) — the confirmatory claim 'ATSA improves' holds "
+                "ONLY if EVERY confirmatory model passes. "
                 "Each dataset receives budget alpha / D (= 0.025 for D = 2; equivalent to multiplying p-values by D): "
-                "Stage 1 (Primary Confirmatory Gate per dataset d): p_adj(H_{1,d}) = min(1.0, D * p_raw(d / atsa_unbalanced / all)), "
+                "Stage 1 (Primary Confirmatory Gate per dataset d): p_adj(H_{1,d}) = min(1.0, D * p_iu(d / atsa_unbalanced / all)), "
                 "rejecting iff p_adj < 0.05 (unpenalized by ablations). "
                 "Stage 2 (Secondary Mechanistic & Ablation Holm Family per dataset d, m_2 <= 7): tested for confirmatory "
                 "rejection iff dataset d's Stage 1 gate rejects, with closed-testing adjusted p-value "
                 "p_adj(H_{2,d,j}) = max(p_adj(H_{1,d}), min(1.0, D * p_Holm_Stage2_d(H_{2,d,j}))). "
-                "Dataset-scoped unsplit gatekeeping (D=1) and legacy flat Holm (m<=16) are exported in statistical_report.json "
-                "as sensitivity checks only."
+                "Per-model p-values, dataset-scoped unsplit gatekeeping (D=1), and legacy flat Holm (m<=16) are exported "
+                "in statistical_report.json for full transparency."
             ),
             "hierarchical_testing_design": {
                 "experiment_wide_alpha": 0.05,
                 "datasets_split_D": 2,
                 "per_dataset_alpha_budget": 0.025,
+                "confirmatory_models": confirmatory_models,
+                "multi_model_aggregation": "intersection_union: p(h, d) = max_{m in confirmatory_models} p_m(h, d)",
                 "stage1_primary_gate_per_dataset": [
-                    "(rcaeval, atsa_unbalanced, all_samples) @ alpha/2 = 0.025",
-                    "(dbpedia, atsa_unbalanced, all_samples) @ alpha/2 = 0.025",
+                    "(rcaeval, atsa_unbalanced, all_samples) @ alpha/2 = 0.025 across ALL confirmatory_models",
+                    "(dbpedia, atsa_unbalanced, all_samples) @ alpha/2 = 0.025 across ALL confirmatory_models",
                 ],
                 "stage2_gated_holm_family_per_dataset": [
                     "(dataset, atsa_unbalanced, triggered_subset)",
@@ -555,12 +576,14 @@ def create_preregistration_manifest(
                     "(dataset, atsa_no_projection, triggered_subset)",
                 ],
                 "fwer_control": (
-                    "Exact strong-sense experiment-wide FWER <= 0.05 across both datasets and all 2^16 null configurations "
-                    "by Bonferroni split (alpha/2 per dataset) + closed-testing serial gatekeeping within each dataset."
+                    "Exact strong-sense experiment-wide FWER <= 0.05 across all confirmatory_models, both datasets, "
+                    "and all null configurations via intersection-union max_m p_m (Berger 1982) + Bonferroni split "
+                    "(alpha/2 per dataset) + closed-testing serial gatekeeping within each dataset."
                 ),
             },
             "primary_holm_family": (
-                "Experiment-wide parallel-split two-stage family in table_main.tex (D=2 datasets, alpha/2=0.025 per dataset): "
+                "Multi-model intersection-union (max_m p_m over confirmatory_models) + experiment-wide parallel-split "
+                "two-stage family in table_main.tex (D=2 datasets, alpha/2=0.025 per dataset): "
                 "Stage 1 Primary Gate = {(dataset, atsa_unbalanced, all_samples)} at alpha/2=0.025; "
                 "Stage 2 Gated Holm-Bonferroni Family = {(dataset, atsa_unbalanced, triggered_subset)} U "
                 "({atsa_balanced, atsa_no_peer_evidence, atsa_no_projection} x {all_samples, triggered_subset}) "

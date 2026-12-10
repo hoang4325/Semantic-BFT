@@ -515,6 +515,109 @@ def test_pilot_holdout_exclusion_and_statistical_helpers(tmp_path: Path) -> None
     # Flat Holm would have penalized rcaeval/atsa_unbalanced/all much more heavily
     assert h_res["flat_holm_bonferroni_p_values"]["rcaeval/atsa_unbalanced/all"] > 0.03
 
+    # 5b. Multi-model intersection-union rule: p(h, d) = max_m p_m(h, d); if ANY model fails, Stage 1 fails!
+    per_model_one_fails = {
+        "model_primary": {
+            "rcaeval/atsa_unbalanced/all": 0.001,
+            "rcaeval/atsa_unbalanced/trig": 0.0005,
+            "dbpedia/atsa_unbalanced/all": 0.002,
+        },
+        "model_open_1": {
+            "rcaeval/atsa_unbalanced/all": 0.002,
+            "rcaeval/atsa_unbalanced/trig": 0.001,
+            "dbpedia/atsa_unbalanced/all": 0.004,
+        },
+        "model_open_2": {
+            # Fails Stage 1 on rcaeval (0.08 * 2 = 0.16 >= 0.05), passes on dbpedia (0.010 * 2 = 0.020 < 0.05)
+            "rcaeval/atsa_unbalanced/all": 0.080,
+            "rcaeval/atsa_unbalanced/trig": 0.0001,
+            "dbpedia/atsa_unbalanced/all": 0.010,
+        },
+    }
+    mm_fail = hierarchical_gatekeeping_adjust(
+        {}, ["rcaeval", "dbpedia"], alpha=0.05, per_model_raw_p=per_model_one_fails
+    )
+    assert mm_fail["max_over_models_raw_p_values"]["rcaeval/atsa_unbalanced/all"] == pytest.approx(0.080)
+    assert mm_fail["max_over_models_raw_p_values"]["dbpedia/atsa_unbalanced/all"] == pytest.approx(0.010)
+    assert mm_fail["stage1_gate_passed_by_dataset"] == {"rcaeval": False, "dbpedia": True}
+    # Because model_open_2 failed Stage 1 on rcaeval, Stage 2 on rcaeval MUST be gated >= 0.160
+    assert mm_fail["hierarchical_gatekeeping_p_values"]["rcaeval/atsa_unbalanced/trig"] == pytest.approx(0.160)
+    # Individual model p-values are still exported transparently
+    assert mm_fail["per_model_stage1_gate_passed"]["model_primary"]["rcaeval"] is True
+    assert mm_fail["per_model_stage1_gate_passed"]["model_open_2"]["rcaeval"] is False
+
+    # End-to-end generate_all_artifacts with 2 models where Model B fails -> combined Stage 1 MUST fail
+    mm_dir = tmp_path / "multi_model_iu"
+    mm_dir.mkdir()
+    mm_rows = []
+    for i in range(10):
+        # Model A: ATSA strongly beats NR (+0.5 on every cluster)
+        for var, cpd_v in (("nowak_rybicki_pure", 0.3), ("atsa_unbalanced", 0.8)):
+            mm_rows.append(
+                {
+                    "suite": "main",
+                    "dataset": "rcaeval",
+                    "schema_name": "T_B",
+                    "sample_id": f"rca_{i}",
+                    "config_id": "n5_f1",
+                    "wait_mode": "strict",
+                    "tau": 2,
+                    "attack": "crash_silent",
+                    "variant": var,
+                    "seed": 42,
+                    "model_tag": "model_A",
+                    "response_models": ["model_A"],
+                    "cpd": cpd_v,
+                    "structural_triggered": True,
+                    "triggered": (var == "atsa_unbalanced"),
+                    "honest_count": 4,
+                    "honest_llm_calls": 8 if var == "atsa_unbalanced" else 4,
+                    "total_tokens": 100,
+                    "safety_viol": False,
+                    "agree_viol": False,
+                }
+            )
+        # Model B: ATSA == NR (0.0 effect -> fails Stage 1)
+        for var, cpd_v in (("nowak_rybicki_pure", 0.5), ("atsa_unbalanced", 0.5)):
+            mm_rows.append(
+                {
+                    "suite": "main",
+                    "dataset": "rcaeval",
+                    "schema_name": "T_B",
+                    "sample_id": f"rca_{i}",
+                    "config_id": "n5_f1",
+                    "wait_mode": "strict",
+                    "tau": 2,
+                    "attack": "crash_silent",
+                    "variant": var,
+                    "seed": 42,
+                    "model_tag": "model_B",
+                    "response_models": ["model_B"],
+                    "cpd": cpd_v,
+                    "structural_triggered": True,
+                    "triggered": (var == "atsa_unbalanced"),
+                    "honest_count": 4,
+                    "honest_llm_calls": 8 if var == "atsa_unbalanced" else 4,
+                    "total_tokens": 100,
+                    "safety_viol": False,
+                    "agree_viol": False,
+                }
+            )
+    (mm_dir / "full_summary.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in mm_rows) + "\n", encoding="utf-8"
+    )
+    mm_art = generate_all_artifacts(
+        results_dirs=[mm_dir],
+        out_dir=tmp_path / "mm_art_out",
+        confirmatory_models=["model_A", "model_B"],
+    )
+    mm_stat = json.loads((tmp_path / "mm_art_out" / "statistical_report.json").read_text(encoding="utf-8"))
+    assert mm_stat["confirmatory_models_evaluated"] == ["model_A", "model_B"]
+    assert mm_stat["per_model_stage1_gate_passed"]["model_A"]["rcaeval"] is True
+    assert mm_stat["per_model_stage1_gate_passed"]["model_B"]["rcaeval"] is False
+    assert mm_stat["stage1_gate_passed_by_dataset"]["rcaeval"] is False
+    assert mm_stat["max_over_models_raw_p_values"]["rcaeval/atsa_unbalanced/all"] == pytest.approx(1.0)
+
     # 6. Alias normalization & real-time mid-run response_model drift guard in LLMClient
     assert normalize_model_id("ag/gemini-4-hydrogen") == "gemini-4-hydrogen"
     assert normalize_model_id("models/gemini-4-hydrogen") == "gemini-4-hydrogen"
@@ -1023,6 +1126,10 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
     assert "Experiment-Wide" in manifest["primary_endpoint"]
     assert manifest["primary_endpoint_spec"]["alpha"] == 0.05
     assert "decision_rule" in manifest["primary_endpoint_spec"]
+    assert "confirmatory_models" in manifest["primary_endpoint_spec"]
+    assert len(manifest["primary_endpoint_spec"]["confirmatory_models"]) == 3
+    assert manifest["primary_endpoint_spec"]["multi_model_rule"] == "intersection_union_max_over_models"
+    assert "multi_model_power_note" in manifest["primary_endpoint_spec"]["power_and_mde_analysis"]
     assert "hierarchical_testing_design" in manifest["primary_endpoint_spec"]
     pma = manifest["primary_endpoint_spec"]["power_and_mde_analysis"]
     assert pma["pilot_independent"] is True
