@@ -1,9 +1,9 @@
 {
-  "schema_version": "1.3",
-  "created_utc": "2026-12-10T07:22:34.065173+00:00",
-  "git_commit_hash": "5db0174021ee35da4c4db8f1743dce7b468ad114",
+  "schema_version": "1.4",
+  "created_utc": "2026-12-10T07:34:30.233950+00:00",
+  "git_commit_hash": "99ac9eca8f0f7ae81490a862a0a711c2ca72d06e",
   "git_working_tree_dirty": false,
-  "recommended_git_tag": "v1.3-prereg-freeze",
+  "recommended_git_tag": "v1.4-prereg-freeze",
   "model_id": "ag/gemini-4-hydrogen",
   "co_primary_open_models": [
     {
@@ -65,7 +65,7 @@
       "centralized_zscore_heuristic"
     ]
   },
-  "primary_endpoint": "all_samples_cpd: atsa_unbalanced vs nowak_rybicki_pure @ 5:1 (Stage 1 Hierarchical Gate, alpha=0.05 per dataset)",
+  "primary_endpoint": "all_samples_cpd: atsa_unbalanced vs nowak_rybicki_pure @ 5:1 (Experiment-Wide Two-Stage Parallel-Split Serial Gatekeeping, alpha/2 = 0.025 per dataset, exact FWER <= 0.05)",
   "primary_endpoint_spec": {
     "comparison": "atsa_unbalanced vs nowak_rybicki_pure",
     "metric": "All Samples CPD (paired by sample_id); Triggered Subset CPD evaluated in Stage 2 (shared structural_triggered)",
@@ -86,10 +86,14 @@
       "static_whitebox_luring",
       "trigger_spam"
     ],
-    "decision_rule": "Two-stage fixed-sequence hierarchical gatekeeping (exact strong-sense FWER <= alpha=0.05 per dataset) using conservative per-hypothesis union-intersection p-value p_raw = max(p_cluster_bootstrap_10k, p_wilcoxon) for G >= 5 clusters (p_cluster_bootstrap_10k for G < 5), clustered by (dataset, sample_id). Stage 1 (Primary Confirmatory Gate, m_1=1 per dataset): test (dataset, atsa_unbalanced, all_samples) directly at alpha=0.05 without ablation penalty. Stage 2 (Secondary Mechanistic & Ablation Holm Family, m_2 <= 7 per dataset): tested for confirmatory rejection iff Stage 1 rejects, via step-down Holm-Bonferroni closed-testing adjusted p-value p_adj(H_2) = max(p_Stage1, p_Holm_Stage2(H_2)). Experiment-wide Stage 1 Holm across m_1=2 datasets (alpha/2=0.025, alpha=0.05) and legacy flat Holm (m<=16) are additionally exported in statistical_report.json as sensitivity checks.",
+    "decision_rule": "Experiment-wide two-stage parallel-split serial gatekeeping controlling exact strong-sense experiment-wide FWER <= alpha = 0.05 across all D = 2 datasets under EVERY partial-null configuration. Per-hypothesis raw p-value: conservative union-intersection p_raw = max(p_cluster_bootstrap_10k, p_wilcoxon) for G >= 5 clusters (p_cluster_bootstrap_10k for G < 5), clustered by (dataset, sample_id). Each dataset receives budget alpha / D (= 0.025 for D = 2; equivalent to multiplying p-values by D): Stage 1 (Primary Confirmatory Gate per dataset d): p_adj(H_{1,d}) = min(1.0, D * p_raw(d / atsa_unbalanced / all)), rejecting iff p_adj < 0.05 (unpenalized by ablations). Stage 2 (Secondary Mechanistic & Ablation Holm Family per dataset d, m_2 <= 7): tested for confirmatory rejection iff dataset d's Stage 1 gate rejects, with closed-testing adjusted p-value p_adj(H_{2,d,j}) = max(p_adj(H_{1,d}), min(1.0, D * p_Holm_Stage2_d(H_{2,d,j}))). Dataset-scoped unsplit gatekeeping (D=1) and legacy flat Holm (m<=16) are exported in statistical_report.json as sensitivity checks only.",
     "hierarchical_testing_design": {
+      "experiment_wide_alpha": 0.05,
+      "datasets_split_D": 2,
+      "per_dataset_alpha_budget": 0.025,
       "stage1_primary_gate_per_dataset": [
-        "(dataset, atsa_unbalanced, all_samples) @ alpha=0.05 (m_1=1 per dataset; m_1=2 experiment-wide sensitivity)"
+        "(rcaeval, atsa_unbalanced, all_samples) @ alpha/2 = 0.025",
+        "(dbpedia, atsa_unbalanced, all_samples) @ alpha/2 = 0.025"
       ],
       "stage2_gated_holm_family_per_dataset": [
         "(dataset, atsa_unbalanced, triggered_subset)",
@@ -100,11 +104,12 @@
         "(dataset, atsa_no_projection, all_samples)",
         "(dataset, atsa_no_projection, triggered_subset)"
       ],
-      "fwer_control": "Strong-sense FWER <= 0.05 per dataset via closed-testing serial gatekeeping."
+      "fwer_control": "Exact strong-sense experiment-wide FWER <= 0.05 across both datasets and all 2^16 null configurations by Bonferroni split (alpha/2 per dataset) + closed-testing serial gatekeeping within each dataset."
     },
-    "primary_holm_family": "Hierarchical two-stage family in table_main.tex per dataset: Stage 1 Primary Gate = {(dataset, atsa_unbalanced, all_samples)} at alpha=0.05 (m_1=1); Stage 2 Gated Holm-Bonferroni Family = {(dataset, atsa_unbalanced, triggered_subset)} U ({atsa_balanced, atsa_no_peer_evidence, atsa_no_projection} x {all_samples, triggered_subset}) (m_2 <= 7 per dataset; pooled over preregistered attacks).",
+    "primary_holm_family": "Experiment-wide parallel-split two-stage family in table_main.tex (D=2 datasets, alpha/2=0.025 per dataset): Stage 1 Primary Gate = {(dataset, atsa_unbalanced, all_samples)} at alpha/2=0.025; Stage 2 Gated Holm-Bonferroni Family = {(dataset, atsa_unbalanced, triggered_subset)} U ({atsa_balanced, atsa_no_peer_evidence, atsa_no_projection} x {all_samples, triggered_subset}) (m_2 <= 7 per dataset; pooled over preregistered attacks).",
     "alpha": 0.05,
     "power_and_mde_analysis": {
+      "pilot_independent": true,
       "simulation_config": {
         "decision_rule_simulated": "max(p_cluster_bootstrap, p_wilcoxon) < alpha",
         "target_power": 0.8,
@@ -114,32 +119,32 @@
       },
       "standardized_mde_in_sigma_by_dataset": {
         "rcaeval": {
-          "stage1_primary_per_dataset_alpha_0.05": {
-            "G": 80,
-            "alpha_step": 0.05,
-            "analytical_normal_factor": 2.802,
-            "analytical_mde_in_sigma": 0.3132,
-            "simulated_max_rule_factor": 2.909,
-            "simulated_max_rule_mde_in_sigma": 0.3252,
-            "family_size_m": 1
-          },
-          "stage1_experiment_wide_holm_m2_alpha_0.025": {
+          "stage1_experiment_wide_primary_alpha_0.025": {
             "G": 80,
             "alpha_step": 0.025,
             "analytical_normal_factor": 3.083,
             "analytical_mde_in_sigma": 0.3447,
-            "simulated_max_rule_factor": 3.163,
-            "simulated_max_rule_mde_in_sigma": 0.3536,
-            "family_size_m": 2
+            "simulated_max_rule_factor": 3.244,
+            "simulated_max_rule_mde_in_sigma": 0.3627,
+            "effective_divisor_m": 2
           },
-          "stage2_secondary_holm_m7_first_step": {
+          "stage2_experiment_wide_holm_m7_first_step": {
             "G": 80,
-            "alpha_step": 0.007143,
-            "analytical_normal_factor": 3.532,
-            "analytical_mde_in_sigma": 0.3949,
-            "simulated_max_rule_factor": 3.706,
-            "simulated_max_rule_mde_in_sigma": 0.4143,
-            "family_size_m": 7
+            "alpha_step": 0.003571,
+            "analytical_normal_factor": 3.755,
+            "analytical_mde_in_sigma": 0.4199,
+            "simulated_max_rule_factor": 3.952,
+            "simulated_max_rule_mde_in_sigma": 0.4418,
+            "effective_divisor_m": 14
+          },
+          "sensitivity_per_dataset_primary_alpha_0.05": {
+            "G": 80,
+            "alpha_step": 0.05,
+            "analytical_normal_factor": 2.802,
+            "analytical_mde_in_sigma": 0.3132,
+            "simulated_max_rule_factor": 2.948,
+            "simulated_max_rule_mde_in_sigma": 0.3296,
+            "effective_divisor_m": 1
           },
           "reference_legacy_flat_holm_m16_first_step": {
             "G": 80,
@@ -148,36 +153,36 @@
             "analytical_mde_in_sigma": 0.4245,
             "simulated_max_rule_factor": 4.096,
             "simulated_max_rule_mde_in_sigma": 0.458,
-            "family_size_m": 16
+            "effective_divisor_m": 16
           }
         },
         "dbpedia": {
-          "stage1_primary_per_dataset_alpha_0.05": {
+          "stage1_experiment_wide_primary_alpha_0.025": {
+            "G": 200,
+            "alpha_step": 0.025,
+            "analytical_normal_factor": 3.083,
+            "analytical_mde_in_sigma": 0.218,
+            "simulated_max_rule_factor": 3.201,
+            "simulated_max_rule_mde_in_sigma": 0.2263,
+            "effective_divisor_m": 2
+          },
+          "stage2_experiment_wide_holm_m7_first_step": {
+            "G": 200,
+            "alpha_step": 0.003571,
+            "analytical_normal_factor": 3.755,
+            "analytical_mde_in_sigma": 0.2655,
+            "simulated_max_rule_factor": 3.975,
+            "simulated_max_rule_mde_in_sigma": 0.2811,
+            "effective_divisor_m": 14
+          },
+          "sensitivity_per_dataset_primary_alpha_0.05": {
             "G": 200,
             "alpha_step": 0.05,
             "analytical_normal_factor": 2.802,
             "analytical_mde_in_sigma": 0.1981,
             "simulated_max_rule_factor": 2.904,
             "simulated_max_rule_mde_in_sigma": 0.2054,
-            "family_size_m": 1
-          },
-          "stage1_experiment_wide_holm_m2_alpha_0.025": {
-            "G": 200,
-            "alpha_step": 0.025,
-            "analytical_normal_factor": 3.083,
-            "analytical_mde_in_sigma": 0.218,
-            "simulated_max_rule_factor": 3.254,
-            "simulated_max_rule_mde_in_sigma": 0.2301,
-            "family_size_m": 2
-          },
-          "stage2_secondary_holm_m7_first_step": {
-            "G": 200,
-            "alpha_step": 0.007143,
-            "analytical_normal_factor": 3.532,
-            "analytical_mde_in_sigma": 0.2497,
-            "simulated_max_rule_factor": 3.661,
-            "simulated_max_rule_mde_in_sigma": 0.2589,
-            "family_size_m": 7
+            "effective_divisor_m": 1
           },
           "reference_legacy_flat_holm_m16_first_step": {
             "G": 200,
@@ -186,48 +191,15 @@
             "analytical_mde_in_sigma": 0.2685,
             "simulated_max_rule_factor": 3.972,
             "simulated_max_rule_mde_in_sigma": 0.2808,
-            "family_size_m": 16
+            "effective_divisor_m": 16
           }
         }
       },
-      "pilot_calibrated_estimates": {
-        "rcaeval": {
-          "n_pilot_clusters": 10,
-          "pilot_mean_delta": 0.0226,
-          "pilot_sigma_delta": 0.1198,
-          "pilot_zero_cluster_frac": 0.5,
-          "pilot_trigger_rate": 0.5656,
-          "stage1_gaussian_mde_cpd": 0.039,
-          "stage2_holm_first_step_gaussian_mde_cpd": 0.0496,
-          "stage1_zero_inflated_simulated_power_alpha_0.05": {
-            "delta_cpd_0.03": 0.558,
-            "delta_cpd_0.05": 0.95,
-            "delta_cpd_0.08": 1.0,
-            "delta_cpd_0.10": 1.0
-          },
-          "caveat": "Pilot estimate uses only G=10 clusters; pilot_sigma_delta and pilot_zero_cluster_frac have wide sampling uncertainty and are reported for planning calibration only (holdout sigma_delta reported post-run)."
-        },
-        "dbpedia": {
-          "n_pilot_clusters": 10,
-          "pilot_mean_delta": 0.0333,
-          "pilot_sigma_delta": 0.1054,
-          "pilot_zero_cluster_frac": 0.9,
-          "pilot_trigger_rate": 0.3,
-          "stage1_gaussian_mde_cpd": 0.0216,
-          "stage2_holm_first_step_gaussian_mde_cpd": 0.0273,
-          "stage1_zero_inflated_simulated_power_alpha_0.05": {
-            "delta_cpd_0.03": 0.95,
-            "delta_cpd_0.05": 1.0,
-            "delta_cpd_0.08": 1.0,
-            "delta_cpd_0.10": 1.0
-          },
-          "caveat": "Pilot estimate uses only G=10 clusters; pilot_sigma_delta and pilot_zero_cluster_frac have wide sampling uncertainty and are reported for planning calibration only (holdout sigma_delta reported post-run)."
-        }
-      },
-      "all_samples_dilution_note": "All-Samples effect scales approximately as trigger_rate * triggered_effect and is further diluted when pooling crash_silent and silent_adversarial_slice runs where ATSA ~= NR. Placing the primary confirmatory hypothesis (atsa_unbalanced vs NR on All Samples) in Stage 1 at alpha=0.05 avoids the ~35% MDE inflation of a flat 16-hypothesis Holm family (alpha/16 = 0.003125, analytical factor ~3.80 vs ~2.80 at alpha=0.05)."
+      "all_samples_dilution_note": "All-Samples effect scales approximately as trigger_rate * triggered_effect and is further diluted when pooling crash_silent and silent_adversarial_slice runs where ATSA ~= NR. No pilot-calibrated CPD MDE is claimed as preregistered power evidence (pre-patch pilot runs had only 1 non-zero cluster on DBpedia and 5 on RCAEval; see non_binding_pilot_appendix). Observed holdout sigma_delta, effective non-zero cluster count G_nz, and 95% cluster CIs are reported post-run alongside Stage 2 Triggered Subset CPD.",
+      "dbpedia_power_and_null_interpretation_policy": "At G=200 and expected 10-30% trigger rate on DBpedia @ 5:1, only ~20-60 clusters are expected to carry non-zero Phase-1 refinement signal. Because non-triggered clusters incur zero Phase-1 refine calls, G_dbpedia may only be increased via a new preregistered freeze prior to Holdout execution. At frozen G, a non-significant Stage 1 result on DBpedia MUST be interpreted as underpowered / inconclusive (reporting G_nz and observed 95% cluster CI), NOT as evidence that ATSA has no effect."
     },
     "parse_and_api_error_policy": "1-step format-repair retry is tracked separately in logical_calls_with_format_repair (deterministic bound <= 4|H| for ATSA); true wire-level HTTP requests across all retries (429/5xx/timeout up to max_retries=5) and decoding-mode downgrades are counted inside _chat_completion_raw as http_attempts (no 4|H| bound claimed; measured identically for centralized baselines). Persistent invalid vertices fall back deterministically to ROOT (init) or shallow_center(H_i) (refine) and are retained (never dropped) with parse_error=True; runs exhausting retries halt and resume via --resume.",
-    "model_consistency_policy": "Every LLM call records server-returned response_model in *_llm_calls.jsonl, all 5 cache files (init/refine/attack/oracle/bla), and full_summary.jsonl. generate_paper_artifacts.py runs audit_response_models() and aborts by default (unless --allow-mixed-models is explicitly passed) if any single non-heterogeneous run/model_tag observes >1 distinct response_model."
+    "model_consistency_policy": "Every LLM call records server-returned response_model in *_llm_calls.jsonl, all 5 cache files (init/refine/attack/oracle/bla), and full_summary.jsonl. Both live runs (LLMClient fail_on_model_drift=True by default in run_full_benchmark.py, including cross-wave --resume baseline anchoring) and post-hoc artifact generation (audit_response_models in generate_paper_artifacts.py) normalize harmless gateway aliases (routing prefixes and :free/-free tier tags) while preserving model/version/snapshot identifiers, and abort immediately if canonical response_model drifts mid-run."
   },
   "secondary_endpoints": [
     "triggered_subset_cpd: atsa_unbalanced vs nowak_rybicki_pure & atsa_no_peer_evidence (Stage 2 gated Holm, shared structural_triggered)",
@@ -242,11 +214,34 @@
     "Update Lemma 2 proof to cover Phase-1 non-trigger pass-through (x_prime = x_i, Exact Non-Degradation Fallback).",
     "Replace 'tree width w = 2' with 'clique number omega(T) = 2' (trees have treewidth 1 and clique number 2).",
     "Distinguish Lemma 3 logical protocol calls (<= 2|H|), logical_calls_with_format_repair (<= 4|H|), true wire-level http_attempts (counting 429/5xx retries & decoding downgrades), and descriptive token overhead (capped via truncate_words(80)).",
-    "Describe static_whitebox_luring threat model accurately (static colluding target/evidence, content-independent delays) and report model_consistency_audit verifying single server-returned response_model per run.",
-    "Report net_excess_degrad_vs_crash_pct strictly as descriptive diagnostic (unpaired, no CI) and use two-stage hierarchical gatekeeping in Table 1."
+    "Describe static_whitebox_luring threat model accurately (static colluding target/evidence, content-independent delays) and report model_consistency_audit verifying single canonical server-returned response_model per run.",
+    "Report net_excess_degrad_vs_crash_pct strictly as descriptive diagnostic (unpaired, no CI), use experiment-wide two-stage parallel-split serial gatekeeping (FWER <= 0.05) in Table 1, and treat any non-significant DBpedia Stage 1 result at G=200 as underpowered/inconclusive rather than evidence of absence."
   ],
+  "non_binding_pilot_appendix": {
+    "status": "NON_BINDING_EXPLORATORY_APPENDIX_NOT_POWER_EVIDENCE",
+    "valid_for_power_calibration": false,
+    "reason": "Pilot runs were collected on pre-patch code (prior to v1.1/v1.2 attack and silent_adversarial_slice fixes) and contain very few non-zero paired clusters (1 non-zero cluster on DBpedia, 5 on RCAEval). These raw descriptives are archived strictly for transparency of excluded Pilot IDs and are NOT used as preregistered power or MDE calibration.",
+    "raw_pilot_descriptives": {
+      "rcaeval": {
+        "n_pilot_clusters": 10,
+        "n_nonzero_pilot_clusters": 5,
+        "pilot_mean_delta": 0.0226,
+        "pilot_sigma_delta": 0.1198,
+        "pilot_zero_cluster_frac": 0.5,
+        "pilot_trigger_rate": 0.5656
+      },
+      "dbpedia": {
+        "n_pilot_clusters": 10,
+        "n_nonzero_pilot_clusters": 1,
+        "pilot_mean_delta": 0.0333,
+        "pilot_sigma_delta": 0.1054,
+        "pilot_zero_cluster_frac": 0.9,
+        "pilot_trigger_rate": 0.3
+      }
+    }
+  },
   "artifact_generator_script": "scripts/generate_paper_artifacts.py",
-  "artifact_generator_sha256": "0bd9993913cab9bdff5b523a02bfe3e33907249221bb69255c6ac5a4bc6aec39",
+  "artifact_generator_sha256": "939b462bb7f6656a0c9e426d8beaf6e57b5fb129266e8efacdfd212868552afe",
   "script_sha256s": {
     "requirements.txt": "ed1e397c171a30969bdec430e5bb1808d92afb30153635f723c084ab306583bb",
     "src/tree_ops.py": "d652f9f9066d00d69fdd9944e269100001e458a339d0620a389e9edbb90953b1",
@@ -256,9 +251,9 @@
     "src/attacks.py": "4c724a58c734c936aff377bceee6cf7dce9f062dbab381ddddb324d8a7e5d3ee",
     "src/baselines.py": "371749b054ac6b9a1e33665a8735db498c8358a62f064bce68ab639c9ad2623a",
     "src/datasets.py": "087d227f6ef912d6d42550734bc49ee2c57adf42fab4bf6596a7b2d9106fcabf",
-    "src/llm_client.py": "7780f277e9477fba35ad43546bacd55779d5fb3495d9cb6092c739766114dda2",
-    "scripts/run_full_benchmark.py": "627e7233553b3f53eac4a00b44f6a8cd57c8a2b9ca920bcc49adfc7d3f564f49",
-    "scripts/generate_paper_artifacts.py": "0bd9993913cab9bdff5b523a02bfe3e33907249221bb69255c6ac5a4bc6aec39"
+    "src/llm_client.py": "d4e75cf8a39c69f1584b06f5f271da5f11cf688b8143b893d7d91d70673f899e",
+    "scripts/run_full_benchmark.py": "94c17ab326c97195740bc6f4ab4d4365997ebf4a7cf325fdcd374a05614f274c",
+    "scripts/generate_paper_artifacts.py": "939b462bb7f6656a0c9e426d8beaf6e57b5fb129266e8efacdfd212868552afe"
   },
   "sample_seed": 42,
   "excluded_pilot_sources": [
