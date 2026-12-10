@@ -15,10 +15,11 @@ Statistical guarantees implemented:
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import json
 import math
 from pathlib import Path
+import sys
 from typing import Any, Mapping, Sequence
 
 import matplotlib
@@ -212,6 +213,206 @@ def holm_bonferroni_adjust(p_values: Mapping[str, float]) -> dict[str, float]:
         running_max = max(running_max, adj)
         adjusted[key] = running_max
     return adjusted
+
+
+def hierarchical_gatekeeping_adjust(
+    raw_p_family: Mapping[str, float],
+    datasets_present: Sequence[str],
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Two-stage fixed-sequence hierarchical gatekeeping (exact strong-sense FWER <= alpha).
+
+    Per-dataset primary procedure (matches preregistration v1.3):
+    - Stage 1 (Primary Confirmatory Gate, m_1 = 1 per dataset):
+      ``{ds}/atsa_unbalanced/all`` tested directly at ``alpha = 0.05`` without ablation penalty.
+    - Stage 2 (Secondary Mechanistic & Ablation Holm Family, m_2 <= 7 per dataset):
+      ``{ds}/atsa_unbalanced/trig`` plus ``{atsa_balanced, atsa_no_peer_evidence, atsa_no_projection}``
+      (all & trig) are step-down Holm-Bonferroni adjusted within dataset ``ds`` and gated on Stage 1
+      via closed testing: ``p_adj(H_2) = max(p_gate_ds, p_Holm_stage2(H_2))``.
+
+    Also returns ``experiment_wide_gatekeeping_p_values`` (Stage 1 Holm across all datasets, then
+    gated Stage 2 Holm across all remaining secondary hypotheses) and ``flat_holm_bonferroni_p_values``
+    for sensitivity transparency.
+    """
+    per_ds_adj: dict[str, float] = {}
+    stage1_passed: dict[str, bool] = {}
+
+    stage1_raw_all_ds: dict[str, float] = {}
+    stage2_raw_all_ds: dict[str, float] = {}
+
+    for ds in datasets_present:
+        gate_key = f"{ds}/atsa_unbalanced/all"
+        ds_prefix = f"{ds}/"
+        ds_keys = [k for k in raw_p_family if k.startswith(ds_prefix)]
+        if gate_key in raw_p_family:
+            p_gate = float(raw_p_family[gate_key])
+            per_ds_adj[gate_key] = p_gate
+            stage1_passed[ds] = bool(p_gate < alpha)
+            stage1_raw_all_ds[gate_key] = p_gate
+        else:
+            p_gate = 1.0
+            stage1_passed[ds] = False
+
+        sec_raw = {k: float(raw_p_family[k]) for k in ds_keys if k != gate_key}
+        sec_holm = holm_bonferroni_adjust(sec_raw)
+        for k, adj_p in sec_holm.items():
+            # Closed-testing gate: if Stage 1 does not reject, Stage 2 cannot reject at alpha.
+            per_ds_adj[k] = max(p_gate, adj_p)
+            stage2_raw_all_ds[k] = float(raw_p_family[k])
+
+    # Experiment-wide sensitivity: Stage 1 Holm over m_1 = |datasets|, then gated Stage 2 Holm over all secondary.
+    exp_wide_adj: dict[str, float] = {}
+    stage1_holm_exp = holm_bonferroni_adjust(stage1_raw_all_ds)
+    exp_wide_adj.update(stage1_holm_exp)
+    stage2_holm_exp = holm_bonferroni_adjust(stage2_raw_all_ds)
+    for k, adj_p in stage2_holm_exp.items():
+        ds = k.split("/", 1)[0]
+        p_gate_exp = stage1_holm_exp.get(f"{ds}/atsa_unbalanced/all", 1.0)
+        exp_wide_adj[k] = max(p_gate_exp, adj_p)
+
+    flat_holm = holm_bonferroni_adjust(raw_p_family)
+    return {
+        "hierarchical_gatekeeping_p_values": per_ds_adj,
+        "stage1_gate_passed_by_dataset": stage1_passed,
+        "experiment_wide_gatekeeping_p_values": exp_wide_adj,
+        "flat_holm_bonferroni_p_values": flat_holm,
+    }
+
+
+def audit_response_models(
+    records: Sequence[Mapping[str, Any]],
+    results_dirs: Sequence[str | Path],
+) -> dict[str, Any]:
+    """Verify server-returned ``response_model`` consistency across summary, call logs, and caches.
+
+    Flags silent mid-run backend model rotation (e.g., on ``-free`` routers) whenever any single
+    non-heterogeneous ``model_tag`` or single-model results directory observes >1 distinct non-empty
+    ``response_model``.
+    """
+    by_model_tag: dict[str, Counter[str]] = defaultdict(Counter)
+    by_source_dir: dict[str, Counter[str]] = defaultdict(Counter)
+    dir_requested_tags: dict[str, set[str]] = defaultdict(set)
+
+    # 1. Inspect full_summary.jsonl records
+    for rec in records:
+        mtag = str(rec.get("model_tag", "default"))
+        src = str(rec.get("source_dir", "unknown"))
+        dir_requested_tags[src].add(mtag)
+        rmodels = rec.get("response_models")
+        if isinstance(rmodels, (list, tuple)):
+            for rm in rmodels:
+                s = str(rm).strip()
+                if s:
+                    by_model_tag[mtag][s] += 1
+                    by_source_dir[src][s] += 1
+        elif isinstance(rec.get("response_model"), str) and rec["response_model"].strip():
+            s = rec["response_model"].strip()
+            by_model_tag[mtag][s] += 1
+            by_source_dir[src][s] += 1
+
+    # 2. Inspect companion *_llm_calls.jsonl and all 5 cache JSONL files in each results directory
+    companion_files = (
+        "full_llm_calls.jsonl",
+        "pilot_llm_calls.jsonl",
+        "init_cache.jsonl",
+        "refine_cache.jsonl",
+        "attack_cache.jsonl",
+        "oracle_cache.jsonl",
+        "bla_cache.jsonl",
+    )
+    for raw_d in results_dirs:
+        p = Path(raw_d)
+        base_dir = p.parent if p.is_file() else p
+        if not base_dir.is_dir():
+            continue
+        src_key = str(p)
+        for fname in companion_files:
+            fp = base_dir / fname
+            if not fp.is_file():
+                continue
+            try:
+                with fp.open("r", encoding="utf-8") as fh:
+                    for line in fh:
+                        s = line.strip()
+                        if not s:
+                            continue
+                        obj = json.loads(s)
+                        mtag = str(
+                            obj.get("model_tag")
+                            or obj.get("model")
+                            or (
+                                next(iter(dir_requested_tags[src_key]))
+                                if len(dir_requested_tags[src_key]) == 1
+                                else "default"
+                            )
+                        )
+                        rm_single = obj.get("response_model")
+                        if isinstance(rm_single, str) and rm_single.strip():
+                            rm_clean = rm_single.strip()
+                            by_source_dir[src_key][rm_clean] += 1
+                            if mtag != "default" or len(dir_requested_tags[src_key]) <= 1:
+                                by_model_tag[mtag][rm_clean] += 1
+                        rm_list = obj.get("response_models")
+                        if isinstance(rm_list, list):
+                            for item in rm_list:
+                                rm_clean = str(item).strip()
+                                if rm_clean:
+                                    by_source_dir[src_key][rm_clean] += 1
+                                    if mtag != "default" or len(dir_requested_tags[src_key]) <= 1:
+                                        by_model_tag[mtag][rm_clean] += 1
+            except (OSError, json.JSONDecodeError):
+                continue
+
+    inconsistent_groups: list[dict[str, Any]] = []
+    tag_report: dict[str, Any] = {}
+    for mtag, cnt in sorted(by_model_tag.items()):
+        observed = sorted(cnt.keys())
+        is_hetero = mtag.startswith("hetero:")
+        consistent = is_hetero or len(observed) <= 1
+        tag_report[mtag] = {
+            "observed_response_models": observed,
+            "counts": dict(sorted(cnt.items())),
+            "is_heterogeneous_profile": is_hetero,
+            "consistent": consistent,
+        }
+        if not consistent:
+            inconsistent_groups.append(
+                {
+                    "scope": "model_tag",
+                    "key": mtag,
+                    "observed_response_models": observed,
+                    "counts": dict(sorted(cnt.items())),
+                }
+            )
+
+    dir_report: dict[str, Any] = {}
+    for src_key, cnt in sorted(by_source_dir.items()):
+        observed = sorted(cnt.keys())
+        req_tags = sorted(dir_requested_tags.get(src_key, set()))
+        is_multi_intentional = len(req_tags) > 1 or any(t.startswith("hetero:") for t in req_tags)
+        consistent = is_multi_intentional or len(observed) <= 1
+        dir_report[src_key] = {
+            "requested_model_tags": req_tags,
+            "observed_response_models": observed,
+            "counts": dict(sorted(cnt.items())),
+            "consistent": consistent,
+        }
+        if not consistent:
+            inconsistent_groups.append(
+                {
+                    "scope": "results_dir",
+                    "key": src_key,
+                    "observed_response_models": observed,
+                    "counts": dict(sorted(cnt.items())),
+                }
+            )
+
+    return {
+        "ok": len(inconsistent_groups) == 0,
+        "by_model_tag": tag_report,
+        "by_source_dir": dir_report,
+        "inconsistent_groups": inconsistent_groups,
+    }
 
 
 def cluster_bootstrap_ci(
@@ -553,13 +754,14 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
                     )
                     raw_p_family[f"{ds}/{var}/trig"] = p_raw_tr
 
-    holm_adjusted = holm_bonferroni_adjust(raw_p_family)
+    gate_res = hierarchical_gatekeeping_adjust(raw_p_family, datasets_present, alpha=0.05)
+    hier_adjusted = gate_res["hierarchical_gatekeeping_p_values"]
 
     lines: list[str] = [
         r"\begin{table*}[t]",
         r"\centering",
         r"\scriptsize",
-        r"\caption{Main benchmark results reporting \textbf{All Samples} and \textbf{Triggered Subset} in parallel. Primary ATSA is separated from Phase-1 ablations, distributed baselines, and centralized references. 95\% CIs on CPD / $\Delta$CPD use 10,000-resample Cluster Bootstrap by \texttt{sample\_id}; Directional Luring Rate is evaluated strictly on triggered targeted-attack runs ($d_T(y, v_{\text{target}}) < d_T(y_{\text{NR}}, v_{\text{target}})$) with exact 95\% Clopper--Pearson CIs; significance stars vs.\ Nowak--Rybicki Pure are Holm--Bonferroni adjusted ($^{*} p_{\text{Holm}}<0.05$, $^{**} p_{\text{Holm}}<0.01$).}",
+        r"\caption{Main benchmark results reporting \textbf{All Samples} and \textbf{Triggered Subset} in parallel. Primary ATSA is separated from Phase-1 ablations, distributed baselines, and centralized references. 95\% CIs on CPD / $\Delta$CPD use 10,000-resample Cluster Bootstrap by \texttt{sample\_id}; Directional Luring Rate is evaluated strictly on triggered targeted-attack runs ($d_T(y, v_{\text{target}}) < d_T(y_{\text{NR}}, v_{\text{target}})$) with exact 95\% Clopper--Pearson CIs; significance stars vs.\ Nowak--Rybicki Pure use two-stage hierarchical gatekeeping per dataset (Stage~1 primary gate \texttt{atsa\_unbalanced} All Samples at $\alpha=0.05$; Stage~2 gated step-down Holm--Bonferroni over the remaining secondary/ablation cells, $^{*} p_{\text{adj}}<0.05$, $^{**} p_{\text{adj}}<0.01$).}",
         r"\label{tab:main_results}",
         r"\begin{tabular}{llcccccccc}",
         r"\toprule",
@@ -586,7 +788,7 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
 
                 ca = st_a["cpd_ci"]
                 da = st_a["delta_ci"]
-                adj_p_a = holm_adjusted.get(f"{ds}/{var}/all", 1.0)
+                adj_p_a = hier_adjusted.get(f"{ds}/{var}/all", 1.0)
                 stars_a = _sig_stars(adj_p_a, da["mean"]) if var in PRIMARY_VARIANTS + ABLATION_VARIANTS else ""
 
                 all_cpd_str = f"${ca['mean']:.3f}$ $[{ca['ci_low']:.3f},{ca['ci_high']:.3f}]$"
@@ -599,7 +801,7 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
                 if st_t["n_runs"] > 0 and var not in ("centralized_oracle", "centralized_zscore_heuristic"):
                     ct = st_t["cpd_ci"]
                     dt = st_t["delta_ci"]
-                    adj_p_t = holm_adjusted.get(f"{ds}/{var}/trig", 1.0)
+                    adj_p_t = hier_adjusted.get(f"{ds}/{var}/trig", 1.0)
                     stars_t = _sig_stars(adj_p_t, dt["mean"]) if var in PRIMARY_VARIANTS + ABLATION_VARIANTS else ""
                     trig_cpd_str = f"${ct['mean']:.3f}$ $[{ct['ci_low']:.3f},{ct['ci_high']:.3f}]$"
                     trig_dl_str = (
@@ -642,7 +844,11 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
 
     return {
         "raw_p_values": raw_p_family,
-        "holm_bonferroni_p_values": holm_adjusted,
+        "holm_bonferroni_p_values": hier_adjusted,
+        "hierarchical_gatekeeping_p_values": hier_adjusted,
+        "stage1_gate_passed_by_dataset": gate_res["stage1_gate_passed_by_dataset"],
+        "experiment_wide_gatekeeping_p_values": gate_res["experiment_wide_gatekeeping_p_values"],
+        "flat_holm_bonferroni_p_values": gate_res["flat_holm_bonferroni_p_values"],
         "per_dataset_variant": {
             f"{ds}/{var}": {
                 "all_n_runs": val["all"]["n_runs"],
@@ -1467,11 +1673,11 @@ def generate_token_overhead_table(
         r"\begin{table*}[t]",
         r"\centering",
         r"\scriptsize",
-        r"\caption{Structural regression check for Lemma~3 logical LLM calls ($\max \text{honest\_llm\_calls} \le 2|H|$ per run, 0 violations) alongside raw HTTP API requests (including optional 1-step format-repair retries, up to $4|H|$) and descriptive empirical token cost (95\% Cluster Bootstrap CI by \texttt{sample\_id}). Per-peer prompt evidence is capped at 80 words (\texttt{truncate\_words(80)} in \texttt{llm\_client.py}).}",
+        r"\caption{Structural regression check for Lemma~3 logical LLM calls ($\max \text{honest\_llm\_calls} \le 2|H|$ per run, 0 violations), alongside logical calls with optional 1-step format-repair retries (\texttt{logical\_calls\_with\_format\_repair}, deterministic bound $\le 4|H|$), true wire-level HTTP attempts (\texttt{http\_attempts}, counting transient 429/5xx retries and decoding downgrades; no $4|H|$ bound claimed), and descriptive empirical token cost (95\% Cluster Bootstrap CI by \texttt{sample\_id}; per-peer evidence capped via \texttt{truncate\_words(80)}).}",
         r"\label{tab:token_overhead}",
-        r"\begin{tabular}{llccccccc}",
+        r"\begin{tabular}{llcccccccc}",
         r"\toprule",
-        r"Attack & Variant & $N$ ($G$) & Max Logical/$|H|$ (Viol.) & Max Raw Req/$|H|$ & Mean Total Tokens [95\% CI] & Empirical Token Ratio [95\% CI] & Max Token Ratio \\",
+        r"Attack & Variant & $N$ ($G$) & Max Logical/$|H|$ (Viol.) & Max w/Repair/$|H|$ & Max HTTP/$|H|$ & Mean Total Tokens [95\% CI] & Empirical Token Ratio [95\% CI] & Max Token Ratio \\",
         r"\midrule",
     ]
 
@@ -1486,14 +1692,17 @@ def generate_token_overhead_table(
             ratio_clusters: dict[tuple[str, str], list[float]] = defaultdict(list)
             all_ratios: list[float] = []
             call_ratios: list[float] = []
-            raw_req_ratios: list[float] = []
+            repair_ratios: list[float] = []
+            http_ratios: list[float] = []
             call_bound_viols = 0
             for r in sub:
                 h_cnt = max(1, int(r.get("honest_count", 1)))
                 h_calls = int(r.get("honest_llm_calls", 0))
-                raw_reqs = int(r.get("raw_api_requests", h_calls))
+                rep_calls = int(r.get("logical_calls_with_format_repair", h_calls))
+                http_reqs = int(r.get("http_attempts", r.get("raw_api_requests", rep_calls)))
                 call_ratios.append(h_calls / float(h_cnt))
-                raw_req_ratios.append(raw_reqs / float(h_cnt))
+                repair_ratios.append(rep_calls / float(h_cnt))
+                http_ratios.append(http_reqs / float(h_cnt))
                 if h_calls > 2 * h_cnt:
                     call_bound_viols += 1
                 cid = _cluster_id(r)
@@ -1509,7 +1718,8 @@ def generate_token_overhead_table(
             rat_ci = cluster_bootstrap_ci(ratio_clusters, n_bootstrap=10_000, seed=seed + 7)
             max_rat = float(max(all_ratios)) if all_ratios else 1.0
             max_call_rat = float(max(call_ratios)) if call_ratios else 0.0
-            max_raw_rat = float(max(raw_req_ratios)) if raw_req_ratios else 0.0
+            max_rep_rat = float(max(repair_ratios)) if repair_ratios else 0.0
+            max_http_rat = float(max(http_ratios)) if http_ratios else 0.0
             lemma3_ok = bool(call_bound_viols == 0 and max_call_rat <= 2.0 + 1e-9)
             report[f"{atk}/{var}"] = {
                 "n_runs": len(sub),
@@ -1517,7 +1727,9 @@ def generate_token_overhead_table(
                 "lemma3_max_logical_calls_per_honest": round(max_call_rat, 4),
                 "lemma3_call_bound_violations": call_bound_viols,
                 "lemma3_deterministic_2x_call_bound_satisfied": lemma3_ok,
-                "max_raw_api_requests_per_honest": round(max_raw_rat, 4),
+                "max_logical_calls_with_format_repair_per_honest": round(max_rep_rat, 4),
+                "max_http_attempts_per_honest": round(max_http_rat, 4),
+                "max_raw_api_requests_per_honest": round(max_http_rat, 4),
                 "total_tokens_cluster_ci": tok_ci,
                 "empirical_token_overhead_ratio_cluster_ci": rat_ci,
                 "max_empirical_token_ratio": round(max_rat, 4),
@@ -1527,7 +1739,8 @@ def generate_token_overhead_table(
             lines.append(
                 f"{atk_lbl} & {var_lbl} & {len(sub)} ({int(tok_ci['n_clusters'])}) & "
                 f"${max_call_rat:.2f}\\times$ ({call_bound_viols}) & "
-                f"${max_raw_rat:.2f}\\times$ & "
+                f"${max_rep_rat:.2f}\\times$ & "
+                f"${max_http_rat:.2f}\\times$ & "
                 f"${tok_ci['mean']:.0f}$ $[{tok_ci['ci_low']:.0f}, {tok_ci['ci_high']:.0f}]$ & "
                 f"${rat_ci['mean']:.3f}\\times$ $[{rat_ci['ci_low']:.3f}, {rat_ci['ci_high']:.3f}]$ & "
                 f"${max_rat:.3f}\\times$ \\\\"
@@ -1628,12 +1841,24 @@ def _compute_slice_vs_luring_decomposition(
 def generate_all_artifacts(
     results_dirs: Sequence[str | Path],
     out_dir: str | Path = "paper_artifacts",
+    strict_model_check: bool = True,
 ) -> dict[str, Any]:
     """Generate LaTeX tables, figures, error analysis JSONL, and statistical_report.json."""
     _configure_matplotlib()
     records = load_benchmark_records(results_dirs)
     if not records:
         raise ValueError("Loaded 0 records from provided results directories.")
+
+    model_audit = audit_response_models(records, results_dirs)
+    if not model_audit["ok"]:
+        msg = (
+            "[WARNING] Model consistency audit FAILED: multiple server-returned response_model "
+            f"values observed within a single run/model_tag: {model_audit['inconsistent_groups']}. "
+            "Pass --allow-mixed-models (strict_model_check=False) only if mixing models is intentional."
+        )
+        print(msg, file=sys.stderr, flush=True)
+        if strict_model_check:
+            raise ValueError(msg)
 
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -1659,8 +1884,21 @@ def generate_all_artifacts(
         int(r.get("honest_llm_calls", 0)) / float(max(1, int(r.get("honest_count", 1))))
         for r in atsa_p1
     ]
-    lemma3_raw_req_ratios = [
-        int(r.get("raw_api_requests", r.get("honest_llm_calls", 0)))
+    lemma3_repair_ratios = [
+        int(r.get("logical_calls_with_format_repair", r.get("honest_llm_calls", 0)))
+        / float(max(1, int(r.get("honest_count", 1))))
+        for r in atsa_p1
+    ]
+    lemma3_http_ratios = [
+        int(
+            r.get(
+                "http_attempts",
+                r.get(
+                    "raw_api_requests",
+                    r.get("logical_calls_with_format_repair", r.get("honest_llm_calls", 0)),
+                ),
+            )
+        )
         / float(max(1, int(r.get("honest_count", 1))))
         for r in atsa_p1
     ]
@@ -1668,9 +1906,10 @@ def generate_all_artifacts(
         1 for r in atsa_p1 if int(r.get("honest_llm_calls", 0)) > 2 * int(r.get("honest_count", 1))
     )
     lemma3_max_calls_per_honest = round(max(lemma3_call_ratios), 4) if lemma3_call_ratios else 0.0
-    lemma3_max_raw_reqs_per_honest = (
-        round(max(lemma3_raw_req_ratios), 4) if lemma3_raw_req_ratios else 0.0
+    lemma3_max_repair_per_honest = (
+        round(max(lemma3_repair_ratios), 4) if lemma3_repair_ratios else 0.0
     )
+    lemma3_max_http_per_honest = round(max(lemma3_http_ratios), 4) if lemma3_http_ratios else 0.0
 
     zscore_vs_oracle = _compute_zscore_vs_oracle_check(records)
     slice_vs_luring = _compute_slice_vs_luring_decomposition(records)
@@ -1682,17 +1921,21 @@ def generate_all_artifacts(
 
     stat_report = {
         "records_loaded": len(records),
+        "model_consistency_audit": model_audit,
         "lemma3_falsifiable_check": {
             "check_nature": (
-                "Structural regression check on logical protocol LLM calls (refine_calls <= |H| by construction); "
-                "raw HTTP API requests may reach up to 4|H| when 1-step format-repair retries fire."
+                "Structural regression check on logical protocol LLM calls (honest_llm_calls <= 2|H| by construction); "
+                "logical_calls_with_format_repair is deterministically bounded by <= 4|H|; "
+                "http_attempts counts true wire-level HTTP requests (including transient 429/5xx retries and decoding downgrades, with no 4|H| bound)."
             ),
             "eligible_lca_ge_tau_runs": len(lemma3_elig),
             "triggers_when_lca_ge_tau": lemma3_viol,
             "triggers_when_lca_ge_tau_trigger_spam": lemma3_spam_viol,
             "total_atsa_runs_checked": len(atsa_p1),
             "max_logical_calls_per_honest": lemma3_max_calls_per_honest,
-            "max_raw_api_requests_per_honest": lemma3_max_raw_reqs_per_honest,
+            "max_logical_calls_with_format_repair_per_honest": lemma3_max_repair_per_honest,
+            "max_http_attempts_per_honest": lemma3_max_http_per_honest,
+            "max_raw_api_requests_per_honest": lemma3_max_http_per_honest,
             "call_bound_violations_gt_2x": lemma3_call_bound_viols,
             "deterministic_2x_call_bound_satisfied": bool(
                 lemma3_call_bound_viols == 0 and lemma3_max_calls_per_honest <= 2.0 + 1e-9
@@ -1715,6 +1958,7 @@ def generate_all_artifacts(
         f"[artifacts] Generated {len(generated_files)} files in '{out_path.resolve()}' "
         f"from {len(records)} records ({len(candidates)} error-analysis candidates; "
         f"triggers_when_lca_ge_tau={lemma3_viol}; "
+        f"model_consistency_ok={model_audit['ok']}; "
         f"zscore_beats_oracle={stat_report['zscore_beats_oracle']}).",
         flush=True,
     )
@@ -1722,6 +1966,7 @@ def generate_all_artifacts(
         "records_loaded": len(records),
         "out_dir": str(out_path),
         "files": generated_files,
+        "model_consistency_audit": model_audit,
         "significance": sig_summary,
         "token_overhead": token_overhead,
         "zscore_beats_oracle": stat_report["zscore_beats_oracle"],
@@ -1746,12 +1991,21 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="paper_artifacts",
         help="Output directory for LaTeX tables, figures, and statistical report.",
     )
+    parser.add_argument(
+        "--allow-mixed-models",
+        action="store_true",
+        help="Warn instead of aborting if a single non-heterogeneous model_tag/run observes >1 server response_model.",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = _parse_args(argv)
-    generate_all_artifacts(results_dirs=args.results_dirs, out_dir=args.out_dir)
+    generate_all_artifacts(
+        results_dirs=args.results_dirs,
+        out_dir=args.out_dir,
+        strict_model_check=(not args.allow_mixed_models),
+    )
 
 
 if __name__ == "__main__":

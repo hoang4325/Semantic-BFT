@@ -1243,7 +1243,9 @@ def run_full_benchmark(
             init_p_tok = 0
             init_c_tok = 0
             init_parse_errs = 0
-            init_raw_reqs = 0
+            init_repair_calls = 0
+            init_http_attempts = 0
+            init_resp_models_set: set[str] = set()
             for nid in honest_ids:
                 resp = client_pool.for_node(nid).llm_init(
                     local_obs=local_obs_map[nid],
@@ -1265,10 +1267,14 @@ def run_full_benchmark(
                 honest_evidence[nid] = resp.evidence
                 init_p_tok += resp.prompt_tokens
                 init_c_tok += resp.completion_tokens
-                init_raw_reqs += int(resp.api_requests)
+                init_repair_calls += int(resp.logical_calls_with_format_repair)
+                init_http_attempts += int(resp.http_attempts)
+                if resp.response_model:
+                    init_resp_models_set.add(str(resp.response_model))
                 if resp.parse_error:
                     init_parse_errs += 1
 
+            init_resp_models = sorted(init_resp_models_set)
             cached_init = {
                 "dataset": sample.dataset,
                 "schema_name": sample.schema_name,
@@ -1277,6 +1283,7 @@ def run_full_benchmark(
                 "f": f,
                 "seed": task.seed,
                 "model_tag": model_tag,
+                "response_models": init_resp_models,
                 "noise_level": nl_round,
                 "temperature": dist_temp_round,
                 "prompt_hash": init_prompt_hash,
@@ -1285,7 +1292,9 @@ def run_full_benchmark(
                 "init_prompt_tokens": init_p_tok,
                 "init_completion_tokens": init_c_tok,
                 "init_parse_errors": init_parse_errs,
-                "init_raw_api_requests": init_raw_reqs,
+                "init_logical_calls_with_format_repair": init_repair_calls,
+                "init_http_attempts": init_http_attempts,
+                "init_raw_api_requests": init_http_attempts,
             }
             caches.put_init(init_key, cached_init)
         elif cached_init is not None:
@@ -1294,14 +1303,27 @@ def run_full_benchmark(
             init_p_tok = int(cached_init["init_prompt_tokens"])
             init_c_tok = int(cached_init["init_completion_tokens"])
             init_parse_errs = int(cached_init["init_parse_errors"])
-            init_raw_reqs = int(cached_init.get("init_raw_api_requests", len(honest_ids)))
+            init_repair_calls = int(
+                cached_init.get("init_logical_calls_with_format_repair", len(honest_ids))
+            )
+            init_http_attempts = int(
+                cached_init.get(
+                    "init_http_attempts",
+                    cached_init.get("init_raw_api_requests", init_repair_calls),
+                )
+            )
+            init_resp_models = sorted(
+                {str(m) for m in (cached_init.get("response_models") or ()) if str(m).strip()}
+            )
         else:
             honest_inputs = {nid: str(tree.root) for nid in honest_ids}
             honest_evidence = {nid: "" for nid in honest_ids}
             init_p_tok = 0
             init_c_tok = 0
             init_parse_errs = 0
-            init_raw_reqs = 0
+            init_repair_calls = 0
+            init_http_attempts = 0
+            init_resp_models = []
 
         lca_init_depth = depth(tree, lca_set(tree, honest_inputs.values()))
         lca_honest_ge_tau = bool(lca_init_depth >= task.tau)
@@ -1327,10 +1349,16 @@ def run_full_benchmark(
         )
         cached_atk = caches.get_attack(atk_key)
         crafted_texts: dict[str, str] = dict(cached_atk["crafted"]) if cached_atk else {}
+        atk_http_attempts = int(cached_atk.get("http_attempts", 0)) if cached_atk else 0
+        atk_resp_models_set: set[str] = (
+            {str(m) for m in (cached_atk.get("response_models") or ()) if str(m).strip()}
+            if cached_atk
+            else set()
+        )
         crafted_new = False
 
         def _craft_ev(target_v: str, atk_tag: str, competing_cands: Sequence[str] = ()) -> str:
-            nonlocal crafted_new
+            nonlocal crafted_new, atk_http_attempts
             ctag = f"{target_v}::{atk_tag}"
             if ctag in crafted_texts:
                 return crafted_texts[ctag]
@@ -1353,6 +1381,9 @@ def run_full_benchmark(
                 },
             )
             crafted_texts[ctag] = c_resp.evidence
+            atk_http_attempts += int(c_resp.http_attempts)
+            if c_resp.response_model:
+                atk_resp_models_set.add(str(c_resp.response_model))
             crafted_new = True
             return c_resp.evidence
 
@@ -1379,6 +1410,8 @@ def run_full_benchmark(
                     "attack": task.attack,
                     "seed": task.seed,
                     "model_tag": model_tag,
+                    "response_models": sorted(atk_resp_models_set),
+                    "http_attempts": atk_http_attempts,
                     "noise_level": nl_round,
                     "temperature": dist_temp_round,
                     "prompt_hash": attack_prompt_hash,
@@ -1447,13 +1480,15 @@ def run_full_benchmark(
                     else "equivocate_and_forge",
                 )
 
-                refine_tel = {
+                refine_tel: dict[str, Any] = {
                     "prompt_tokens": 0,
                     "completion_tokens": 0,
                     "parse_errors": 0,
                     "cache_hits": 0,
                     "api_calls": 0,
-                    "raw_api_requests": 0,
+                    "logical_calls_with_format_repair": 0,
+                    "http_attempts": 0,
+                    "response_models": set(),
                 }
                 refine_fn_map: dict[int, Any] = {}
                 if use_p1:
@@ -1501,7 +1536,18 @@ def run_full_benchmark(
                                     refine_tel["cache_hits"] += 1
                                     refine_tel["prompt_tokens"] += int(cached_ref["prompt_tokens"])
                                     refine_tel["completion_tokens"] += int(cached_ref["completion_tokens"])
-                                    refine_tel["raw_api_requests"] += int(cached_ref.get("api_requests", 1))
+                                    c_rep = int(cached_ref.get("logical_calls_with_format_repair", 1))
+                                    c_http = int(
+                                        cached_ref.get(
+                                            "http_attempts",
+                                            cached_ref.get("api_requests", c_rep),
+                                        )
+                                    )
+                                    refine_tel["logical_calls_with_format_repair"] += c_rep
+                                    refine_tel["http_attempts"] += c_http
+                                    c_rm = str(cached_ref.get("response_model", "") or "")
+                                    if c_rm:
+                                        refine_tel["response_models"].add(c_rm)
                                     if cached_ref.get("parse_error"):
                                         refine_tel["parse_errors"] += 1
                                     return str(cached_ref["vertex_id"])
@@ -1537,7 +1583,12 @@ def run_full_benchmark(
                                     )
 
                                 refine_tel["api_calls"] += 1
-                                refine_tel["raw_api_requests"] += int(r_resp.api_requests)
+                                refine_tel["logical_calls_with_format_repair"] += int(
+                                    r_resp.logical_calls_with_format_repair
+                                )
+                                refine_tel["http_attempts"] += int(r_resp.http_attempts)
+                                if r_resp.response_model:
+                                    refine_tel["response_models"].add(str(r_resp.response_model))
                                 refine_tel["prompt_tokens"] += r_resp.prompt_tokens
                                 refine_tel["completion_tokens"] += r_resp.completion_tokens
                                 if r_resp.parse_error:
@@ -1560,7 +1611,11 @@ def run_full_benchmark(
                                         "evidence_hash": ev_hash,
                                         "temperature": dist_temp_round,
                                         "prompt_hash": refine_prompt_hash,
-                                        "api_requests": int(r_resp.api_requests),
+                                        "logical_calls_with_format_repair": int(
+                                            r_resp.logical_calls_with_format_repair
+                                        ),
+                                        "http_attempts": int(r_resp.http_attempts),
+                                        "api_requests": int(r_resp.http_attempts),
                                         "response_model": r_resp.response_model,
                                         "vertex_id": r_resp.vertex_id,
                                         "projected_vertex": r_resp.projected_vertex,
@@ -1671,6 +1726,9 @@ def run_full_benchmark(
                     "oracle_temperature": oracle_temperature,
                     "no_init_cache": no_init_cache,
                     "model_tag": model_tag,
+                    "response_models": sorted(
+                        set(init_resp_models) | set(refine_tel["response_models"])
+                    ),
                     "noise_level": nl_round,
                     "ground_truth": sample.ground_truth,
                     "honest_count": len(honest_ids),
@@ -1706,7 +1764,11 @@ def run_full_benchmark(
                     "filter_failure_rate": None,
                     "embedding_backend": None,
                     "honest_llm_calls": honest_calls,
-                    "raw_api_requests": init_raw_reqs + refine_tel["raw_api_requests"],
+                    "logical_calls_with_format_repair": (
+                        init_repair_calls + int(refine_tel["logical_calls_with_format_repair"])
+                    ),
+                    "http_attempts": init_http_attempts + int(refine_tel["http_attempts"]),
+                    "raw_api_requests": init_http_attempts + int(refine_tel["http_attempts"]),
                     "avg_llm_calls_per_honest": round(honest_calls / max(1, len(honest_ids)), 4),
                     "refine_calls": sim.total_refine_calls,
                     "phase2_refine_calls": sim.total_phase2_refine_calls,
@@ -1733,6 +1795,9 @@ def run_full_benchmark(
                         init_prompt_tokens=init_p_tok,
                         init_completion_tokens=init_c_tok,
                         init_parse_errors=init_parse_errs,
+                        init_logical_calls_with_format_repair=init_repair_calls,
+                        init_http_attempts=init_http_attempts,
+                        init_response_models=init_resp_models,
                         schedule_seed=schedule_seed,
                     )
                 elif variant_name == "sync_mad":
@@ -1751,6 +1816,9 @@ def run_full_benchmark(
                         init_prompt_tokens=init_p_tok,
                         init_completion_tokens=init_c_tok,
                         init_parse_errors=init_parse_errs,
+                        init_logical_calls_with_format_repair=init_repair_calls,
+                        init_http_attempts=init_http_attempts,
+                        init_response_models=init_resp_models,
                         schedule_seed=schedule_seed,
                         temperature=distributed_temperature,
                     )
@@ -1793,11 +1861,19 @@ def run_full_benchmark(
                             seed=task.seed,
                             cached_honest_claims=c_claims,
                             cached_tokens=c_toks,
+                            cached_meta=cached_bla,
                             schedule_seed=schedule_seed,
                             temperature=distributed_temperature,
                         )
                     else:
-                        cw_tel = {"prompt_tokens": 0, "completion_tokens": 0, "parse_errors": 0}
+                        cw_tel: dict[str, Any] = {
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "parse_errors": 0,
+                            "logical_calls_with_format_repair": 0,
+                            "http_attempts": 0,
+                            "response_models": set(),
+                        }
 
                         def _cw_refine_factory(
                             coord_idx: int, slot_name: str, coord_tree: RootedTree
@@ -1835,6 +1911,20 @@ def run_full_benchmark(
                                         if cached_r is not None:
                                             cw_tel["prompt_tokens"] += int(cached_r["prompt_tokens"])
                                             cw_tel["completion_tokens"] += int(cached_r["completion_tokens"])
+                                            c_rep = int(
+                                                cached_r.get("logical_calls_with_format_repair", 1)
+                                            )
+                                            c_http = int(
+                                                cached_r.get(
+                                                    "http_attempts",
+                                                    cached_r.get("api_requests", c_rep),
+                                                )
+                                            )
+                                            cw_tel["logical_calls_with_format_repair"] += c_rep
+                                            cw_tel["http_attempts"] += c_http
+                                            c_rm = str(cached_r.get("response_model", "") or "")
+                                            if c_rm:
+                                                cw_tel["response_models"].add(c_rm)
                                             if cached_r.get("parse_error"):
                                                 cw_tel["parse_errors"] += 1
                                             return str(cached_r["vertex_id"])
@@ -1859,6 +1949,12 @@ def run_full_benchmark(
                                         )
                                         cw_tel["prompt_tokens"] += r_resp.prompt_tokens
                                         cw_tel["completion_tokens"] += r_resp.completion_tokens
+                                        cw_tel["logical_calls_with_format_repair"] += int(
+                                            r_resp.logical_calls_with_format_repair
+                                        )
+                                        cw_tel["http_attempts"] += int(r_resp.http_attempts)
+                                        if r_resp.response_model:
+                                            cw_tel["response_models"].add(str(r_resp.response_model))
                                         if r_resp.parse_error:
                                             cw_tel["parse_errors"] += 1
                                         caches.put_refine(
@@ -1879,6 +1975,12 @@ def run_full_benchmark(
                                                 "evidence_hash": ev_hash,
                                                 "temperature": dist_temp_round,
                                                 "prompt_hash": refine_prompt_hash,
+                                                "logical_calls_with_format_repair": int(
+                                                    r_resp.logical_calls_with_format_repair
+                                                ),
+                                                "http_attempts": int(r_resp.http_attempts),
+                                                "api_requests": int(r_resp.http_attempts),
+                                                "response_model": r_resp.response_model,
                                                 "vertex_id": r_resp.vertex_id,
                                                 "projected_vertex": r_resp.projected_vertex,
                                                 "rationale": r_resp.rationale,
@@ -1911,9 +2013,20 @@ def run_full_benchmark(
                             seed=task.seed,
                             cached_honest_claims=c_claims,
                             cached_tokens=c_toks,
+                            cached_meta=cached_bla,
                             schedule_seed=schedule_seed,
                             temperature=distributed_temperature,
                             refine_fn_factory=_cw_refine_factory,
+                        )
+                        base_rep = (
+                            b_metrics_raw.logical_calls_with_format_repair
+                            if b_metrics_raw.logical_calls_with_format_repair is not None
+                            else len(honest_ids)
+                        )
+                        base_http = (
+                            b_metrics_raw.http_attempts
+                            if b_metrics_raw.http_attempts is not None
+                            else base_rep
                         )
                         b_metrics = BaselineMetrics(
                             variant=b_metrics_raw.variant,
@@ -1931,10 +2044,32 @@ def run_full_benchmark(
                             total_messages=b_metrics_raw.total_messages,
                             sim_latency=b_metrics_raw.sim_latency,
                             byzantine_pollution_rate=b_metrics_raw.byzantine_pollution_rate,
+                            logical_calls_with_format_repair=(
+                                base_rep + int(cw_tel["logical_calls_with_format_repair"])
+                            ),
+                            http_attempts=base_http + int(cw_tel["http_attempts"]),
+                            response_models=tuple(
+                                sorted(
+                                    set(b_metrics_raw.response_models)
+                                    | set(cw_tel["response_models"])
+                                )
+                            ),
                             extra=b_metrics_raw.extra,
                         )
 
                     if cached_bla is None:
+                        bla_init_rep = int(
+                            b_metrics.extra.get(
+                                "bla_init_logical_calls_with_format_repair",
+                                len(honest_ids),
+                            )
+                        )
+                        bla_init_http = int(
+                            b_metrics.extra.get("bla_init_http_attempts", bla_init_rep)
+                        )
+                        bla_init_models = list(
+                            b_metrics.extra.get("bla_init_response_models", [])
+                        )
                         caches.put_bla(
                             bla_key,
                             {
@@ -1945,6 +2080,7 @@ def run_full_benchmark(
                                 "f": f,
                                 "seed": task.seed,
                                 "model_tag": model_tag,
+                                "response_models": bla_init_models,
                                 "noise_level": nl_round,
                                 "temperature": dist_temp_round,
                                 "prompt_hash": bla_prompt_hash,
@@ -1952,6 +2088,9 @@ def run_full_benchmark(
                                 "prompt_tokens": toks_out[0],
                                 "completion_tokens": toks_out[1],
                                 "parse_errors": toks_out[2],
+                                "logical_calls_with_format_repair": bla_init_rep,
+                                "http_attempts": bla_init_http,
+                                "api_requests": bla_init_http,
                             },
                         )
                 elif variant_name in ("embedding_filter_krum_tm", "hcsc_embedding"):
@@ -1972,6 +2111,9 @@ def run_full_benchmark(
                         init_prompt_tokens=init_p_tok,
                         init_completion_tokens=init_c_tok,
                         init_parse_errors=init_parse_errs,
+                        init_logical_calls_with_format_repair=init_repair_calls,
+                        init_http_attempts=init_http_attempts,
+                        init_response_models=init_resp_models,
                         temperature=distributed_temperature,
                     )
                 elif variant_name == "centralized_oracle":
@@ -2047,6 +2189,7 @@ def run_full_benchmark(
                     "oracle_temperature": oracle_temperature,
                     "no_init_cache": no_init_cache,
                     "model_tag": model_tag,
+                    "response_models": list(b_metrics.response_models),
                     "noise_level": nl_round,
                     "ground_truth": sample.ground_truth,
                     "honest_count": b_metrics.honest_count,
@@ -2086,10 +2229,32 @@ def run_full_benchmark(
                     "filter_failure_rate": b_metrics.filter_failure_rate,
                     "embedding_backend": b_metrics.embedding_backend,
                     "honest_llm_calls": b_metrics.honest_llm_calls,
+                    "logical_calls_with_format_repair": (
+                        int(b_metrics.logical_calls_with_format_repair)
+                        if b_metrics.logical_calls_with_format_repair is not None
+                        else (
+                            b_metrics.honest_llm_calls
+                            if b_metrics.variant != "centralized_zscore_heuristic"
+                            else 0
+                        )
+                    ),
+                    "http_attempts": (
+                        int(b_metrics.http_attempts)
+                        if b_metrics.http_attempts is not None
+                        else (
+                            b_metrics.honest_llm_calls
+                            if b_metrics.variant != "centralized_zscore_heuristic"
+                            else 0
+                        )
+                    ),
                     "raw_api_requests": (
-                        b_metrics.honest_llm_calls
-                        if b_metrics.variant != "centralized_zscore_heuristic"
-                        else 0
+                        int(b_metrics.http_attempts)
+                        if b_metrics.http_attempts is not None
+                        else (
+                            b_metrics.honest_llm_calls
+                            if b_metrics.variant != "centralized_zscore_heuristic"
+                            else 0
+                        )
                     ),
                     "avg_llm_calls_per_honest": round(
                         b_metrics.honest_llm_calls / max(1, b_metrics.honest_count), 4

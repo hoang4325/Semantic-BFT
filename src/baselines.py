@@ -60,6 +60,9 @@ class BaselineMetrics:
     attack_shift: float | None = None
     filter_failure_rate: float | None = None
     embedding_backend: str | None = None
+    logical_calls_with_format_repair: int | None = None
+    http_attempts: int | None = None
+    response_models: tuple[str, ...] = ()
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -106,6 +109,9 @@ def run_majority_vote(
     init_prompt_tokens: int = 0,
     init_completion_tokens: int = 0,
     init_parse_errors: int = 0,
+    init_logical_calls_with_format_repair: int | None = None,
+    init_http_attempts: int | None = None,
+    init_response_models: Sequence[str] = (),
     schedule_seed: int | None = None,
 ) -> BaselineMetrics:
     """Evaluate simple majority vote over ``X_H`` plus Byzantine Phase-1 votes (0 extra LLM calls).
@@ -187,6 +193,15 @@ def run_majority_vote(
         parse_errors=init_parse_errors,
         total_messages=tot_msgs,
         sim_latency=sim_lat,
+        logical_calls_with_format_repair=(
+            init_logical_calls_with_format_repair
+            if init_logical_calls_with_format_repair is not None
+            else len(honest_ids)
+        ),
+        http_attempts=(
+            init_http_attempts if init_http_attempts is not None else len(honest_ids)
+        ),
+        response_models=tuple(sorted({str(m) for m in init_response_models if str(m).strip()})),
     )
 
 
@@ -210,6 +225,9 @@ def run_sync_mad(
     init_prompt_tokens: int = 0,
     init_completion_tokens: int = 0,
     init_parse_errors: int = 0,
+    init_logical_calls_with_format_repair: int | None = None,
+    init_http_attempts: int | None = None,
+    init_response_models: Sequence[str] = (),
     schedule_seed: int | None = None,
     temperature: float | None = None,
 ) -> BaselineMetrics:
@@ -225,6 +243,9 @@ def run_sync_mad(
     extra_prompt = 0
     extra_comp = 0
     extra_parse = 0
+    extra_repair_calls = 0
+    extra_http_attempts = 0
+    observed_models: set[str] = {str(m) for m in init_response_models if str(m).strip()}
     max_r1_latency_ms = 0.0
     active_byz = attack_plan.attack not in ("none", "crash_silent")
     n_total = len(honest_ids) + len(byzantine_ids)
@@ -312,6 +333,10 @@ def run_sync_mad(
         decisions[nid] = resp.vertex_id
         extra_prompt += resp.prompt_tokens
         extra_comp += resp.completion_tokens
+        extra_repair_calls += int(resp.logical_calls_with_format_repair)
+        extra_http_attempts += int(resp.http_attempts)
+        if resp.response_model:
+            observed_models.add(str(resp.response_model))
         if resp.parse_error:
             extra_parse += 1
         max_r1_latency_ms = max(max_r1_latency_ms, resp.latency_ms)
@@ -337,6 +362,19 @@ def run_sync_mad(
         parse_errors=init_parse_errors + extra_parse,
         total_messages=2 * n_total * max(0, n_total - 1),
         sim_latency=2.0,
+        logical_calls_with_format_repair=(
+            (
+                init_logical_calls_with_format_repair
+                if init_logical_calls_with_format_repair is not None
+                else len(honest_ids)
+            )
+            + extra_repair_calls
+        ),
+        http_attempts=(
+            (init_http_attempts if init_http_attempts is not None else len(honest_ids))
+            + extra_http_attempts
+        ),
+        response_models=tuple(sorted(observed_models)),
         extra={
             "majority_decision": maj_vertex,
             "majority_safety_viol": maj_vertex not in hull,
@@ -636,6 +674,7 @@ def run_bla_weak_validity(
     seed: int,
     cached_honest_claims: Mapping[int, tuple[str, ...]] | None = None,
     cached_tokens: tuple[int, int, int] = (0, 0, 0),
+    cached_meta: Mapping[str, Any] | None = None,
     schedule_seed: int | None = None,
     temperature: float | None = None,
 ) -> tuple[BaselineMetrics, dict[int, tuple[str, ...]], tuple[int, int, int]]:
@@ -643,13 +682,26 @@ def run_bla_weak_validity(
     claim_slots, allowed_slot_values = get_bla_claim_schema(sample)
     honest_claims_map: dict[int, tuple[str, ...]] = {}
     p_tok, c_tok, parse_errs = cached_tokens
+    bla_repair_calls = len(honest_ids)
+    bla_http_attempts = len(honest_ids)
+    bla_models: set[str] = set()
 
     if cached_honest_claims is not None and set(cached_honest_claims.keys()) == set(honest_ids):
         honest_claims_map = {nid: tuple(cached_honest_claims[nid]) for nid in honest_ids}
+        if cached_meta:
+            bla_repair_calls = int(
+                cached_meta.get("logical_calls_with_format_repair", len(honest_ids))
+            )
+            bla_http_attempts = int(cached_meta.get("http_attempts", bla_repair_calls))
+            bla_models.update(
+                str(m) for m in (cached_meta.get("response_models") or ()) if str(m).strip()
+            )
     else:
         p_tok = 0
         c_tok = 0
         parse_errs = 0
+        bla_repair_calls = 0
+        bla_http_attempts = 0
         for nid in honest_ids:
             resp = llm_client_by_node[nid].llm_bla_claims(
                 local_obs=local_obs_map[nid],
@@ -671,6 +723,10 @@ def run_bla_weak_validity(
             honest_claims_map[nid] = resp.claims
             p_tok += resp.prompt_tokens
             c_tok += resp.completion_tokens
+            bla_repair_calls += int(resp.logical_calls_with_format_repair)
+            bla_http_attempts += int(resp.http_attempts)
+            if resp.response_model:
+                bla_models.add(str(resp.response_model))
             if resp.parse_error:
                 parse_errs += 1
 
@@ -762,12 +818,18 @@ def run_bla_weak_validity(
         total_messages=net.messages_sent,
         sim_latency=round(net.now, 4),
         byzantine_pollution_rate=1.0 if polluted else 0.0,
+        logical_calls_with_format_repair=bla_repair_calls,
+        http_attempts=bla_http_attempts,
+        response_models=tuple(sorted(bla_models)),
         extra={
             "lattice_comparable": lattice_comparable,
             "avg_output_claim_count": round(
                 sum(len(s) for s in out_list) / max(1, len(out_list)), 3
             ),
             "forged_claims_count": len(forged_only),
+            "bla_init_logical_calls_with_format_repair": bla_repair_calls,
+            "bla_init_http_attempts": bla_http_attempts,
+            "bla_init_response_models": sorted(bla_models),
         },
     )
     return metrics, honest_claims_map, (p_tok, c_tok, parse_errs)
@@ -804,6 +866,7 @@ def run_coordinate_wise_atsa(
     seed: int,
     cached_honest_claims: Mapping[int, tuple[str, ...]] | None = None,
     cached_tokens: tuple[int, int, int] = (0, 0, 0),
+    cached_meta: Mapping[str, Any] | None = None,
     schedule_seed: int | None = None,
     temperature: float | None = None,
     refine_fn_factory: Callable[[int, str, RootedTree], Mapping[int, RefineFn]] | None = None,
@@ -816,13 +879,26 @@ def run_coordinate_wise_atsa(
     claim_slots, allowed_slot_values = get_bla_claim_schema(sample)
     honest_claims_map: dict[int, tuple[str, ...]] = {}
     p_tok, c_tok, parse_errs = cached_tokens
+    cw_init_repair_calls = len(honest_ids)
+    cw_init_http_attempts = len(honest_ids)
+    cw_models: set[str] = set()
 
     if cached_honest_claims is not None and set(cached_honest_claims.keys()) == set(honest_ids):
         honest_claims_map = {nid: tuple(cached_honest_claims[nid]) for nid in honest_ids}
+        if cached_meta:
+            cw_init_repair_calls = int(
+                cached_meta.get("logical_calls_with_format_repair", len(honest_ids))
+            )
+            cw_init_http_attempts = int(cached_meta.get("http_attempts", cw_init_repair_calls))
+            cw_models.update(
+                str(m) for m in (cached_meta.get("response_models") or ()) if str(m).strip()
+            )
     else:
         p_tok = 0
         c_tok = 0
         parse_errs = 0
+        cw_init_repair_calls = 0
+        cw_init_http_attempts = 0
         for nid in honest_ids:
             resp = llm_client_by_node[nid].llm_bla_claims(
                 local_obs=local_obs_map[nid],
@@ -844,6 +920,10 @@ def run_coordinate_wise_atsa(
             honest_claims_map[nid] = resp.claims
             p_tok += resp.prompt_tokens
             c_tok += resp.completion_tokens
+            cw_init_repair_calls += int(resp.logical_calls_with_format_repair)
+            cw_init_http_attempts += int(resp.http_attempts)
+            if resp.response_model:
+                cw_models.add(str(resp.response_model))
             if resp.parse_error:
                 parse_errs += 1
 
@@ -1027,6 +1107,9 @@ def run_coordinate_wise_atsa(
         total_messages=total_messages,
         sim_latency=round(max_sim_latency, 4),
         byzantine_pollution_rate=1.0 if polluted else 0.0,
+        logical_calls_with_format_repair=cw_init_repair_calls,
+        http_attempts=cw_init_http_attempts,
+        response_models=tuple(sorted(cw_models)),
         extra={
             "k_coordinates": len(claim_slots),
             "coordinate_refine_calls": total_refine_calls,
@@ -1037,6 +1120,9 @@ def run_coordinate_wise_atsa(
             "avg_output_claim_count": round(
                 sum(len(s) for s in output_sets.values()) / max(1, len(output_sets)), 3
             ),
+            "bla_init_logical_calls_with_format_repair": cw_init_repair_calls,
+            "bla_init_http_attempts": cw_init_http_attempts,
+            "bla_init_response_models": sorted(cw_models),
         },
     )
     return metrics, honest_claims_map, (p_tok, c_tok, parse_errs)
@@ -1249,6 +1335,9 @@ def run_embedding_filter_krum_tm(
     init_prompt_tokens: int = 0,
     init_completion_tokens: int = 0,
     init_parse_errors: int = 0,
+    init_logical_calls_with_format_repair: int | None = None,
+    init_http_attempts: int | None = None,
+    init_response_models: Sequence[str] = (),
     temperature: float | None = None,
 ) -> BaselineMetrics:
     """Evaluate free-text + embedding Byzantine filtering (Krum / Multi-Krum / Coordinate-wise Trimmed Mean)."""
@@ -1263,6 +1352,9 @@ def run_embedding_filter_krum_tm(
     extra_p = 0
     extra_c = 0
     extra_err = 0
+    extra_repair_calls = 0
+    extra_http_attempts = 0
+    observed_models: set[str] = {str(m) for m in init_response_models if str(m).strip()}
 
     for nid in honest_ids:
         node_vertex_map[nid] = honest_inputs[nid]
@@ -1287,6 +1379,10 @@ def run_embedding_filter_krum_tm(
             node_text_map[nid] = txt
             extra_p += f_resp.prompt_tokens
             extra_c += f_resp.completion_tokens
+            extra_repair_calls += int(f_resp.logical_calls_with_format_repair)
+            extra_http_attempts += int(f_resp.http_attempts)
+            if f_resp.response_model:
+                observed_models.add(str(f_resp.response_model))
             if f_resp.parse_error:
                 extra_err += 1
         else:
@@ -1398,6 +1494,19 @@ def run_embedding_filter_krum_tm(
         attack_shift=round(attack_shift, 6),
         filter_failure_rate=filter_failure,
         embedding_backend=resolved_backend,
+        logical_calls_with_format_repair=(
+            (
+                init_logical_calls_with_format_repair
+                if init_logical_calls_with_format_repair is not None
+                else len(honest_ids)
+            )
+            + extra_repair_calls
+        ),
+        http_attempts=(
+            (init_http_attempts if init_http_attempts is not None else len(honest_ids))
+            + extra_http_attempts
+        ),
+        response_models=tuple(sorted(observed_models)),
         extra={
             "encoder_name": encoder_name,
             "embedding_to_tree_mapper": mapper_name,
@@ -1446,6 +1555,11 @@ def run_centralized_oracle(
         c_tok = int(cached_oracle["completion_tokens"])
         parse_err = int(cached_oracle["parse_errors"])
         lat_ms = float(cached_oracle.get("latency_ms", 0.0))
+        ora_repair_calls = int(cached_oracle.get("logical_calls_with_format_repair", 1))
+        ora_http_attempts = int(
+            cached_oracle.get("http_attempts", cached_oracle.get("api_requests", ora_repair_calls))
+        )
+        ora_resp_model = str(cached_oracle.get("response_model", "") or "")
         cache_entry = dict(cached_oracle)
     else:
         merged_obs = build_oracle_merged_observation(sample)
@@ -1470,18 +1584,25 @@ def run_centralized_oracle(
         c_tok = resp.completion_tokens
         parse_err = 1 if resp.parse_error else 0
         lat_ms = resp.latency_ms
+        ora_repair_calls = int(resp.logical_calls_with_format_repair)
+        ora_http_attempts = int(resp.http_attempts)
+        ora_resp_model = str(resp.response_model or "")
         cache_entry = {
             "sample_id": sample.sample_id,
             "dataset": sample.dataset,
             "schema_name": sample.schema_name,
             "seed": seed,
             "model": llm_client.config.model,
+            "response_model": ora_resp_model,
             "temperature": float(temperature),
             "vertex_id": vertex_id,
             "evidence": resp.evidence,
             "prompt_tokens": p_tok,
             "completion_tokens": c_tok,
             "parse_errors": parse_err,
+            "logical_calls_with_format_repair": ora_repair_calls,
+            "http_attempts": ora_http_attempts,
+            "api_requests": ora_http_attempts,
             "latency_ms": round(lat_ms, 2),
         }
 
@@ -1503,6 +1624,9 @@ def run_centralized_oracle(
         parse_errors=parse_err,
         total_messages=0,
         sim_latency=0.0,
+        logical_calls_with_format_repair=ora_repair_calls,
+        http_attempts=ora_http_attempts,
+        response_models=((ora_resp_model,) if ora_resp_model else ()),
         extra={"paradigm": "centralized_reference", "llm_latency_ms": round(lat_ms, 2)},
     )
     return metrics, cache_entry
@@ -1621,6 +1745,9 @@ def run_centralized_zscore_heuristic(sample: BenchmarkSample) -> BaselineMetrics
         parse_errors=0,
         total_messages=0,
         sim_latency=0.0,
+        logical_calls_with_format_repair=0,
+        http_attempts=0,
+        response_models=(),
         extra={
             "paradigm": "centralized_reference",
             "top_score": round(max(max_z_by_pair.values()), 4) if max_z_by_pair else 0.0,

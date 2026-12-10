@@ -186,6 +186,9 @@ def test_llm_client_thinking_json_and_fallback(
     assert init_res.vertex_id == "Place/Infrastructure/Dam"
     assert not init_res.parse_error
     assert init_res.decoding_mode == "prompt_only"
+    assert init_res.http_attempts == 5
+    assert init_res.api_requests == 5
+    assert init_res.logical_calls_with_format_repair == 1
     assert not client._supports_json_object
     # Verify tiered fallback progression across calls 0 -> 1 -> 2 -> 3:
     rf0 = calls[0]["response_format"]
@@ -218,6 +221,8 @@ def test_llm_client_thinking_json_and_fallback(
     repaired_res = client.llm_init("Ambiguous text.", "schema", tree, log_context=ctx)
     assert not repaired_res.parse_error
     assert repaired_res.vertex_id == "ROOT"
+    assert repaired_res.logical_calls_with_format_repair == 2
+    assert repaired_res.http_attempts == 2
 
     logged = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
     assert len(logged) == 3
@@ -233,6 +238,8 @@ def test_llm_client_thinking_json_and_fallback(
         "phase",
         "decoding_mode",
         "api_requests",
+        "http_attempts",
+        "logical_calls_with_format_repair",
         "response_model",
         "prompt_tokens",
         "completion_tokens",
@@ -242,6 +249,10 @@ def test_llm_client_thinking_json_and_fallback(
         "latency_ms",
     }
     assert set(logged[0].keys()) == expected_keys
+    assert logged[0]["http_attempts"] == 5
+    assert logged[0]["logical_calls_with_format_repair"] == 1
+    assert logged[2]["http_attempts"] == 2
+    assert logged[2]["logical_calls_with_format_repair"] == 2
     assert logged[0]["phase"] == "init" and logged[0]["decoding_mode"] == "prompt_only"
     assert logged[1]["phase"] == "refine" and logged[1]["parse_error"] is True
 

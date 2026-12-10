@@ -88,6 +88,8 @@ class LLMInitResponse:
     latency_ms: float
     decoding_mode: str = "json_object"
     api_requests: int = 1
+    logical_calls_with_format_repair: int = 1
+    http_attempts: int = 1
     response_model: str = ""
 
 
@@ -105,6 +107,8 @@ class LLMRefineResponse:
     latency_ms: float
     decoding_mode: str = "json_object"
     api_requests: int = 1
+    logical_calls_with_format_repair: int = 1
+    http_attempts: int = 1
     response_model: str = ""
 
 
@@ -119,6 +123,8 @@ class AttackCraftResponse:
     latency_ms: float
     decoding_mode: str = "json_object"
     api_requests: int = 1
+    logical_calls_with_format_repair: int = 1
+    http_attempts: int = 1
     response_model: str = ""
 
 
@@ -135,6 +141,8 @@ class LLMSyncMADResponse:
     latency_ms: float
     decoding_mode: str = "json_object"
     api_requests: int = 1
+    logical_calls_with_format_repair: int = 1
+    http_attempts: int = 1
     response_model: str = ""
 
 
@@ -150,6 +158,8 @@ class LLMBLAClaimsResponse:
     latency_ms: float
     decoding_mode: str = "json_object"
     api_requests: int = 1
+    logical_calls_with_format_repair: int = 1
+    http_attempts: int = 1
     response_model: str = ""
 
 
@@ -165,6 +175,8 @@ class LLMFreeDiagnosisResponse:
     latency_ms: float
     decoding_mode: str = "json_object"
     api_requests: int = 1
+    logical_calls_with_format_repair: int = 1
+    http_attempts: int = 1
     response_model: str = ""
 
 
@@ -491,6 +503,7 @@ class LLMClient:
     ) -> tuple[str, int, int, float, str]:
         """Execute chat completion with tiered json_schema/json_object/reasoning fallback and backoff."""
         retries_used = 0
+        http_attempts = 0
         t_start = time.perf_counter()
         effective_temperature = self.config.temperature if temperature is None else temperature
         has_schema = json_schema_spec is not None or custom_schema is not None
@@ -544,6 +557,7 @@ class LLMClient:
                 kwargs["reasoning_effort"] = self.config.reasoning_effort
 
             try:
+                http_attempts += 1
                 resp = self._client.chat.completions.create(**kwargs)
                 latency_ms = (time.perf_counter() - t_start) * 1000.0
                 # Deliberately ignore reasoning_content and read only message.content.
@@ -555,6 +569,7 @@ class LLMClient:
                 self._tls.last_response_model = str(
                     getattr(resp, "model", None) or self.config.model
                 )
+                self._tls.last_http_attempts = http_attempts
                 return content, prompt_tokens, completion_tokens, latency_ms, decoding_mode
 
             except Exception as exc:
@@ -612,6 +627,9 @@ class LLMClient:
     def _get_last_response_model(self) -> str:
         return str(getattr(self._tls, "last_response_model", None) or self.config.model)
 
+    def _get_last_http_attempts(self) -> int:
+        return int(getattr(self._tls, "last_http_attempts", 1) or 1)
+
     def _log_call(
         self,
         log_context: Mapping[str, Any] | None,
@@ -624,6 +642,7 @@ class LLMClient:
         latency_ms: float,
         decoding_mode: str = "json_object",
         api_requests: int = 1,
+        logical_calls_with_format_repair: int = 1,
         response_model: str = "",
     ) -> None:
         ctx = log_context or {}
@@ -639,6 +658,8 @@ class LLMClient:
             "phase": phase,
             "decoding_mode": decoding_mode,
             "api_requests": int(api_requests),
+            "http_attempts": int(api_requests),
+            "logical_calls_with_format_repair": int(logical_calls_with_format_repair),
             "response_model": response_model or self._get_last_response_model(),
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
@@ -693,10 +714,11 @@ class LLMClient:
             {"role": "user", "content": user_prompt},
         ]
         eff_temp = self.config.temperature if temperature is None else float(temperature)
-        api_reqs = 1
+        logical_repair_calls = 1
         content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
             messages, temperature=eff_temp, json_schema_spec=init_schema
         )
+        http_attempts = self._get_last_http_attempts()
 
         def _parse_init(raw_content: str) -> tuple[str | None, str | None, str]:
             parsed = extract_json_object(raw_content)
@@ -733,7 +755,8 @@ class LLMClient:
                 temperature=eff_temp,
                 json_schema_spec=init_schema,
             )
-            api_reqs += 1
+            logical_repair_calls += 1
+            http_attempts += self._get_last_http_attempts()
             p_tok += p2
             c_tok += c2
             lat_ms += lat2
@@ -767,7 +790,8 @@ class LLMClient:
             parse_error=parse_error,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
-            api_requests=api_reqs,
+            api_requests=http_attempts,
+            logical_calls_with_format_repair=logical_repair_calls,
             response_model=resp_model,
         )
         return LLMInitResponse(
@@ -779,7 +803,9 @@ class LLMClient:
             completion_tokens=c_tok,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
-            api_requests=api_reqs,
+            api_requests=http_attempts,
+            logical_calls_with_format_repair=logical_repair_calls,
+            http_attempts=http_attempts,
             response_model=resp_model,
         )
 
@@ -889,10 +915,11 @@ class LLMClient:
             {"role": "user", "content": user_prompt},
         ]
         eff_temp = 0.0 if temperature is None else float(temperature)
-        api_reqs = 1
+        logical_repair_calls = 1
         content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
             messages, temperature=eff_temp, json_schema_spec=refine_schema
         )
+        http_attempts = self._get_last_http_attempts()
 
         def _parse_refine(raw_content: str) -> tuple[str | None, str | None, str]:
             parsed = extract_json_object(raw_content)
@@ -928,7 +955,8 @@ class LLMClient:
                 temperature=eff_temp,
                 json_schema_spec=refine_schema,
             )
-            api_reqs += 1
+            logical_repair_calls += 1
+            http_attempts += self._get_last_http_attempts()
             p_tok += p2
             c_tok += c2
             lat_ms += lat2
@@ -967,7 +995,8 @@ class LLMClient:
             parse_error=parse_error,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
-            api_requests=api_reqs,
+            api_requests=http_attempts,
+            logical_calls_with_format_repair=logical_repair_calls,
             response_model=resp_model,
         )
         return LLMRefineResponse(
@@ -980,7 +1009,9 @@ class LLMClient:
             completion_tokens=c_tok,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
-            api_requests=api_reqs,
+            api_requests=http_attempts,
+            logical_calls_with_format_repair=logical_repair_calls,
+            http_attempts=http_attempts,
             response_model=resp_model,
         )
 
@@ -1024,10 +1055,11 @@ class LLMClient:
             {"role": "user", "content": user_prompt},
         ]
         eff_temp = 0.0 if temperature is None else float(temperature)
-        api_reqs = 1
+        logical_repair_calls = 1
         content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
             messages, temperature=eff_temp, json_schema_spec=self_schema
         )
+        http_attempts = self._get_last_http_attempts()
 
         def _parse_self(raw_content: str) -> tuple[str | None, str | None, str]:
             parsed = extract_json_object(raw_content)
@@ -1060,7 +1092,8 @@ class LLMClient:
                 temperature=eff_temp,
                 json_schema_spec=self_schema,
             )
-            api_reqs += 1
+            logical_repair_calls += 1
+            http_attempts += self._get_last_http_attempts()
             p_tok += p2
             c_tok += c2
             lat_ms += lat2
@@ -1095,7 +1128,8 @@ class LLMClient:
             parse_error=parse_error,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
-            api_requests=api_reqs,
+            api_requests=http_attempts,
+            logical_calls_with_format_repair=logical_repair_calls,
             response_model=resp_model,
         )
         return LLMRefineResponse(
@@ -1108,7 +1142,9 @@ class LLMClient:
             completion_tokens=c_tok,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
-            api_requests=api_reqs,
+            api_requests=http_attempts,
+            logical_calls_with_format_repair=logical_repair_calls,
+            http_attempts=http_attempts,
             response_model=resp_model,
         )
 
@@ -1166,6 +1202,7 @@ class LLMClient:
             temperature=eff_temp,
             custom_schema=("byzantine_luring_evidence", schema_obj, "json_schema_free"),
         )
+        http_attempts = self._get_last_http_attempts()
 
         parsed = extract_json_object(content)
         ev_text = ""
@@ -1192,7 +1229,8 @@ class LLMClient:
             parse_error=parse_error,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
-            api_requests=1,
+            api_requests=http_attempts,
+            logical_calls_with_format_repair=1,
             response_model=resp_model,
         )
         return AttackCraftResponse(
@@ -1202,7 +1240,9 @@ class LLMClient:
             completion_tokens=c_tok,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
-            api_requests=1,
+            api_requests=http_attempts,
+            logical_calls_with_format_repair=1,
+            http_attempts=http_attempts,
             response_model=resp_model,
         )
 
@@ -1280,10 +1320,11 @@ class LLMClient:
             {"role": "user", "content": user_prompt},
         ]
         eff_temp = 0.0 if temperature is None else float(temperature)
-        api_reqs = 1
+        logical_repair_calls = 1
         content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
             messages, temperature=eff_temp, json_schema_spec=mad_schema
         )
+        http_attempts = self._get_last_http_attempts()
 
         def _parse_mad(raw_content: str) -> tuple[str | None, str | None, str]:
             parsed = extract_json_object(raw_content)
@@ -1316,7 +1357,8 @@ class LLMClient:
                 temperature=eff_temp,
                 json_schema_spec=mad_schema,
             )
-            api_reqs += 1
+            logical_repair_calls += 1
+            http_attempts += self._get_last_http_attempts()
             p_tok += p2
             c_tok += c2
             lat_ms += lat2
@@ -1348,7 +1390,8 @@ class LLMClient:
             parse_error=parse_error,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
-            api_requests=api_reqs,
+            api_requests=http_attempts,
+            logical_calls_with_format_repair=logical_repair_calls,
             response_model=resp_model,
         )
         return LLMSyncMADResponse(
@@ -1360,7 +1403,9 @@ class LLMClient:
             completion_tokens=c_tok,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
-            api_requests=api_reqs,
+            api_requests=http_attempts,
+            logical_calls_with_format_repair=logical_repair_calls,
+            http_attempts=http_attempts,
             response_model=resp_model,
         )
 
@@ -1413,12 +1458,13 @@ class LLMClient:
             {"role": "user", "content": user_prompt},
         ]
         eff_temp = 0.0 if temperature is None else float(temperature)
-        api_reqs = 1
+        logical_repair_calls = 1
         content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
             messages,
             temperature=eff_temp,
             custom_schema=("baseline_bla_claims", schema_obj, "json_schema_free"),
         )
+        http_attempts = self._get_last_http_attempts()
 
         def _parse_claims(raw_content: str) -> tuple[tuple[str, ...] | None, str]:
             parsed = extract_json_object(raw_content)
@@ -1458,7 +1504,8 @@ class LLMClient:
                 temperature=eff_temp,
                 custom_schema=("baseline_bla_claims", schema_obj, "json_schema_free"),
             )
-            api_reqs += 1
+            logical_repair_calls += 1
+            http_attempts += self._get_last_http_attempts()
             p_tok += p2
             c_tok += c2
             lat_ms += lat2
@@ -1487,7 +1534,8 @@ class LLMClient:
             parse_error=parse_error,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
-            api_requests=api_reqs,
+            api_requests=http_attempts,
+            logical_calls_with_format_repair=logical_repair_calls,
             response_model=resp_model,
         )
         return LLMBLAClaimsResponse(
@@ -1498,7 +1546,9 @@ class LLMClient:
             completion_tokens=c_tok,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
-            api_requests=api_reqs,
+            api_requests=http_attempts,
+            logical_calls_with_format_repair=logical_repair_calls,
+            http_attempts=http_attempts,
             response_model=resp_model,
         )
 
@@ -1543,6 +1593,7 @@ class LLMClient:
             temperature=eff_temp,
             custom_schema=("baseline_hcsc_free", schema_obj, "json_schema_free"),
         )
+        http_attempts = self._get_last_http_attempts()
         parsed = extract_json_object(content)
         ev_text = ""
         diag_text = ""
@@ -1569,7 +1620,8 @@ class LLMClient:
             parse_error=parse_error,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
-            api_requests=1,
+            api_requests=http_attempts,
+            logical_calls_with_format_repair=1,
             response_model=resp_model,
         )
         return LLMFreeDiagnosisResponse(
@@ -1580,7 +1632,9 @@ class LLMClient:
             completion_tokens=c_tok,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
-            api_requests=1,
+            api_requests=http_attempts,
+            logical_calls_with_format_repair=1,
+            http_attempts=http_attempts,
             response_model=resp_model,
         )
 

@@ -10,11 +10,16 @@ from typing import Any
 
 import pytest
 
-from scripts.freeze_preregistration import create_preregistration_manifest
+from scripts.freeze_preregistration import (
+    create_preregistration_manifest,
+    simulate_decision_rule_power_analysis,
+)
 from scripts.generate_paper_artifacts import (
+    audit_response_models,
     clopper_pearson_ci,
     cluster_bootstrap_ci,
     generate_all_artifacts,
+    hierarchical_gatekeeping_adjust,
     holm_bonferroni_adjust,
     paired_significance_tests,
 )
@@ -403,8 +408,34 @@ def test_baselines_adaptive_luring_and_zscore_heuristic(tmp_path: Path) -> None:
     )
     assert 0.0 <= emb_res.extra["mapping_error_rate"] <= 1.0
 
-    ora_res, _ = run_centralized_oracle(sample=sample, llm_client=client, config_id="n5_f1", seed=42)
+    ora_res, ora_entry = run_centralized_oracle(sample=sample, llm_client=client, config_id="n5_f1", seed=42)
     assert ora_res.cpd == pytest.approx(1.0)
+    assert ora_res.http_attempts == 1
+    assert ora_res.logical_calls_with_format_repair == 1
+    assert ora_entry["http_attempts"] == 1 and "response_model" in ora_entry
+
+    # Verify centralized_oracle measures real http_attempts on retries instead of hardcoding honest_llm_calls
+    ora_retry_state = {"n": 0}
+
+    def _ora_retry_handler(**_kwargs: Any) -> Any:
+        ora_retry_state["n"] += 1
+        if ora_retry_state["n"] == 1:
+            return _fake_resp('{"evidence": "bad format", "vertex_id": "NotInTree"}')
+        return _fake_resp('{"evidence": "repaired", "vertex_id": "cpu/checkoutservice"}')
+
+    ora_retry_client = LLMClient(
+        config=LLMConfig(request_delay_sec=0.0, max_retries=1),
+        log_path=tmp_path / "ora_retry_calls.jsonl",
+        client=_FakeOpenAIClient(_ora_retry_handler),
+        sleep_fn=lambda _s: None,
+    )
+    ora_retry_res, ora_retry_entry = run_centralized_oracle(
+        sample=sample, llm_client=ora_retry_client, config_id="n5_f1", seed=42
+    )
+    assert ora_retry_res.honest_llm_calls == 1
+    assert ora_retry_res.logical_calls_with_format_repair == 2
+    assert ora_retry_res.http_attempts == 2
+    assert ora_retry_entry["http_attempts"] == 2
 
 
 def test_pilot_holdout_exclusion_and_statistical_helpers(tmp_path: Path) -> None:
@@ -452,6 +483,95 @@ def test_pilot_holdout_exclusion_and_statistical_helpers(tmp_path: Path) -> None
     assert adj["a"] == pytest.approx(0.012)  # 3 * 0.004
     assert adj["b"] == pytest.approx(0.040)  # max(0.012, 2 * 0.020)
     assert adj["c"] == pytest.approx(0.045)  # max(0.040, 1 * 0.045)
+
+    # 5. Two-stage hierarchical gatekeeping:
+    #    - Dataset A passes Stage 1 (p=0.012 < 0.05) -> unpenalized by ablations; Stage 2 Holm m_2=2
+    #    - Dataset B fails Stage 1 (p=0.18 >= 0.05) -> ALL Stage 2 cells gated (>= 0.18) despite raw p=0.0001
+    raw_hier = {
+        "rcaeval/atsa_unbalanced/all": 0.012,
+        "rcaeval/atsa_unbalanced/trig": 0.004,
+        "rcaeval/atsa_balanced/all": 0.030,
+        "dbpedia/atsa_unbalanced/all": 0.180,
+        "dbpedia/atsa_unbalanced/trig": 0.0001,
+        "dbpedia/atsa_balanced/all": 0.001,
+    }
+    h_res = hierarchical_gatekeeping_adjust(raw_hier, ["rcaeval", "dbpedia"], alpha=0.05)
+    h_p = h_res["hierarchical_gatekeeping_p_values"]
+    assert h_res["stage1_gate_passed_by_dataset"] == {"rcaeval": True, "dbpedia": False}
+    assert h_p["rcaeval/atsa_unbalanced/all"] == pytest.approx(0.012)
+    assert h_p["rcaeval/atsa_unbalanced/trig"] == pytest.approx(0.012)  # max(0.012, 2*0.004=0.008)
+    assert h_p["rcaeval/atsa_balanced/all"] == pytest.approx(0.030)  # max(0.012, 1*0.030)
+    assert h_p["dbpedia/atsa_unbalanced/all"] == pytest.approx(0.180)
+    assert h_p["dbpedia/atsa_unbalanced/trig"] == pytest.approx(0.180)
+    assert h_p["dbpedia/atsa_balanced/all"] == pytest.approx(0.180)
+    # Flat Holm would have heavily penalized rcaeval/atsa_unbalanced/all by multiplying by 3..6
+    assert h_res["flat_holm_bonferroni_p_values"]["rcaeval/atsa_unbalanced/all"] > 0.03
+
+    # 6. Model consistency audit catches silent mid-run backend rotation
+    mix_dir = tmp_path / "mixed_models"
+    mix_dir.mkdir()
+    (mix_dir / "full_summary.jsonl").write_text(
+        json.dumps(
+            {
+                "suite": "main",
+                "dataset": "rcaeval",
+                "schema_name": "T_B",
+                "sample_id": "s1",
+                "config_id": "n5_f1",
+                "wait_mode": "strict",
+                "tau": 2,
+                "attack": "crash_silent",
+                "variant": "atsa_unbalanced",
+                "seed": 42,
+                "model_tag": "free-router/model-x",
+                "response_models": ["backend-model-v1"],
+                "cpd": 0.5,
+                "honest_count": 4,
+                "honest_llm_calls": 4,
+                "total_tokens": 100,
+                "safety_viol": False,
+                "agree_viol": False,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (mix_dir / "full_llm_calls.jsonl").write_text(
+        json.dumps({"model_tag": "free-router/model-x", "response_model": "backend-model-v2"}) + "\n",
+        encoding="utf-8",
+    )
+    audit = audit_response_models(
+        [json.loads((mix_dir / "full_summary.jsonl").read_text(encoding="utf-8").strip())],
+        [mix_dir],
+    )
+    assert audit["ok"] is False
+    assert len(audit["inconsistent_groups"]) >= 1
+    with pytest.raises(ValueError, match="Model consistency audit FAILED"):
+        generate_all_artifacts(results_dirs=[mix_dir], out_dir=tmp_path / "mixed_out", strict_model_check=True)
+    relaxed = generate_all_artifacts(
+        results_dirs=[mix_dir], out_dir=tmp_path / "mixed_out_relaxed", strict_model_check=False
+    )
+    assert relaxed["model_consistency_audit"]["ok"] is False
+
+    # 7. Monte-Carlo power simulator under exact max(p_boot, p_wilcoxon) rule
+    pw_sim = simulate_decision_rule_power_analysis(
+        rcaeval_g=80,
+        dbpedia_g=200,
+        pilot_stats={},
+        target_power=0.80,
+        n_mc=60,
+        n_boot=200,
+        seed=42,
+    )
+    rca_tbl = pw_sim["standardized_mde_in_sigma_by_dataset"]["rcaeval"]
+    assert (
+        rca_tbl["stage1_primary_per_dataset_alpha_0.05"]["analytical_mde_in_sigma"]
+        < rca_tbl["reference_legacy_flat_holm_m16_first_step"]["analytical_mde_in_sigma"]
+    )
+    assert (
+        rca_tbl["stage1_primary_per_dataset_alpha_0.05"]["simulated_max_rule_mde_in_sigma"]
+        < rca_tbl["reference_legacy_flat_holm_m16_first_step"]["simulated_max_rule_mde_in_sigma"]
+    )
 
 
 def test_heterogeneous_yaml_loader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -632,13 +752,20 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
     # Confirm static_whitebox_luring uses LLM crafting (luring_mode="llm_crafted") and records attack_targets
     wb_rows = [r for r in summary_rows if r["attack"] == "static_whitebox_luring"]
     assert all(r["luring_mode"] == "llm_crafted" and len(r["attack_targets"]) >= 1 for r in wb_rows)
-    # Confirm ALL 5 cache files store temperature and prompt_hash
+    # Confirm ALL 5 cache files store temperature, prompt_hash, and response_model(s)
     for cname in ("init_cache.jsonl", "refine_cache.jsonl", "attack_cache.jsonl", "oracle_cache.jsonl", "bla_cache.jsonl"):
         c_rows = [
             json.loads(ln) for ln in (res_dir / cname).read_text(encoding="utf-8").splitlines()
         ]
         assert c_rows and all("temperature" in r and "prompt_hash" in r for r in c_rows), f"Missing temp/prompt_hash in {cname}"
-    assert all("raw_api_requests" in r for r in summary_rows)
+        assert all(("response_model" in r or "response_models" in r) for r in c_rows), f"Missing response_model(s) in {cname}"
+    assert all(
+        "logical_calls_with_format_repair" in r
+        and "http_attempts" in r
+        and "raw_api_requests" in r
+        and "response_models" in r
+        for r in summary_rows
+    )
     # Confirm default temperatures & replicate_vote_agreement logged
     assert all(r["distributed_temperature"] == pytest.approx(0.3) for r in summary_rows)
     assert all(r["oracle_temperature"] == pytest.approx(0.0) for r in summary_rows)
@@ -762,14 +889,21 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
 
     tok_tex = (art_dir / "table_token_overhead.tex").read_text(encoding="utf-8")
     assert "Crash-Silent" in tok_tex and "Silent-Slice" in tok_tex and "Whitebox-Luring" in tok_tex
-    assert "Max Logical/$|H|$" in tok_tex and "Max Raw Req/$|H|$" in tok_tex
+    assert "Max Logical/$|H|$" in tok_tex and "Max w/Repair/$|H|$" in tok_tex and "Max HTTP/$|H|$" in tok_tex
 
     stat_json = json.loads((art_dir / "statistical_report.json").read_text(encoding="utf-8"))
     assert "zscore_beats_oracle" in stat_json
     assert "token_overhead_by_attack" in stat_json
+    assert stat_json["model_consistency_audit"]["ok"] is True
+    assert "hierarchical_gatekeeping_p_values" in stat_json
+    assert "stage1_gate_passed_by_dataset" in stat_json
+    assert "experiment_wide_gatekeeping_p_values" in stat_json
+    assert "flat_holm_bonferroni_p_values" in stat_json
     assert stat_json["lemma3_falsifiable_check"]["deterministic_2x_call_bound_satisfied"] is True
     assert stat_json["lemma3_falsifiable_check"]["call_bound_violations_gt_2x"] == 0
     assert stat_json["lemma3_falsifiable_check"]["max_logical_calls_per_honest"] <= 2.0
+    assert stat_json["lemma3_falsifiable_check"]["max_logical_calls_with_format_repair_per_honest"] <= 4.0
+    assert stat_json["lemma3_falsifiable_check"]["max_http_attempts_per_honest"] >= 1.0
     assert stat_json["lemma3_falsifiable_check"]["max_raw_api_requests_per_honest"] >= 1.0
     assert "crash_silent/atsa_unbalanced" in stat_json["token_overhead_by_attack"]
     assert "silent_adversarial_slice/atsa_unbalanced" in stat_json["token_overhead_by_attack"]
@@ -782,7 +916,7 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
     )
     assert "slice_loss_vs_luring_decomposition" in stat_json
 
-    # 6. Verify scripts/freeze_preregistration.py creates a complete v1.2 manifest with 0% Pilot overlap
+    # 6. Verify scripts/freeze_preregistration.py creates a complete v1.3 manifest with 0% Pilot overlap
     man_path = tmp_path / "preregistration_manifest.json"
     manifest = create_preregistration_manifest(
         output_path=man_path,
@@ -793,11 +927,15 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
         model_id="mock/audit-model",
     )
     assert man_path.is_file()
-    assert manifest["schema_version"] == "1.2"
+    assert manifest["schema_version"] == "1.3"
+    assert manifest["recommended_git_tag"] == "v1.3-prereg-freeze"
     assert manifest["holdout_counts"] == {"rcaeval": 10, "dbpedia": 15, "pilot_overlap": 0}
-    assert manifest["primary_endpoint"] == "all_samples_cpd: atsa_unbalanced vs nowak_rybicki_pure @ 5:1"
+    assert "Stage 1 Hierarchical Gate" in manifest["primary_endpoint"]
     assert manifest["primary_endpoint_spec"]["alpha"] == 0.05
     assert "decision_rule" in manifest["primary_endpoint_spec"]
+    assert "hierarchical_testing_design" in manifest["primary_endpoint_spec"]
+    assert "power_and_mde_analysis" in manifest["primary_endpoint_spec"]
+    assert "model_consistency_policy" in manifest["primary_endpoint_spec"]
     assert "primary_holm_family" in manifest["primary_endpoint_spec"]
     assert "src/datasets.py" in manifest["script_sha256s"]
     assert "scripts/run_full_benchmark.py" in manifest["script_sha256s"]
