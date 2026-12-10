@@ -1,0 +1,57 @@
+{
+  "schema_version": "1.0",
+  "verified_utc": "2026-12-10T08:06:30.721402+00:00",
+  "probe_type": "synthetic_non_holdout_dev_prompt_via_ClientPool",
+  "num_requests_per_model": 3,
+  "models": {
+    "ag/gemini-4-hydrogen": {
+      "model_id": "ag/gemini-4-hydrogen",
+      "verified_in_code": true,
+      "expected_canonical_model": "gemini-4-hydrogen",
+      "observed_response_models": [
+        "gemini-4-hydrogen"
+      ],
+      "observed_canonical_models": [
+        "gemini-4-hydrogen"
+      ],
+      "requests_attempted": 3,
+      "requests_succeeded": 3,
+      "http_attempts_total": 3,
+      "rate_limit_429_count": 0,
+      "rate_limit_429_rate": 0.0,
+      "throughput_req_per_sec": 0.2123,
+      "mean_latency_sec": 4.6898,
+      "error": null
+    },
+    "@cf/meta/llama-3.3-70b-instruct-fp8-fast": {
+      "model_id": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+      "verified_in_code": false,
+      "expected_canonical_model": null,
+      "observed_response_models": [],
+      "observed_canonical_models": [],
+      "requests_attempted": 3,
+      "requests_succeeded": 0,
+      "http_attempts_total": 0,
+      "rate_limit_429_count": 0,
+      "rate_limit_429_rate": 0.0,
+      "throughput_req_per_sec": 0.0,
+      "mean_latency_sec": null,
+      "error": "NotFoundError: Error code: 404 - {'error': {'message': 'No active credentials for provider: @cf', 'type': 'invalid_request_error', 'code': 'model_not_found'}}"
+    },
+    "deepseek/deepseek-v4.1-flash-1017-free": {
+      "model_id": "deepseek/deepseek-v4.1-flash-1017-free",
+      "verified_in_code": false,
+      "expected_canonical_model": null,
+      "observed_response_models": [],
+      "observed_canonical_models": [],
+      "requests_attempted": 3,
+      "requests_succeeded": 0,
+      "http_attempts_total": 0,
+      "rate_limit_429_count": 0,
+      "rate_limit_429_rate": 0.0,
+      "throughput_req_per_sec": 0.0,
+      "mean_latency_sec": null,
+      "error": "NotFoundError: Error code: 404 - {'error': {'message': 'No active credentials for provider: deepseek', 'type': 'invalid_request_error', 'code': 'model_not_found'}}"
+    }
+  }
+}

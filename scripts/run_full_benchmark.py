@@ -358,6 +358,29 @@ def _llm_config_from_dict(spec: Mapping[str, Any], base_cfg: LLMConfig) -> LLMCo
     )
 
 
+def _load_expected_canonical_models(path: str | Path | None) -> dict[str, str]:
+    """Load verified ``model_id -> expected_canonical_model`` mappings from ``config/expected_models.json``."""
+    if path is None:
+        return {}
+    p = Path(path)
+    if not p.is_file():
+        return {}
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    models_map = doc.get("models") if isinstance(doc, Mapping) else None
+    if not isinstance(models_map, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for mid, entry in models_map.items():
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("verified_in_code") and entry.get("expected_canonical_model"):
+            out[str(mid)] = str(entry["expected_canonical_model"])
+    return out
+
+
 def load_client_pool(
     log_path: Path,
     seed: int,
@@ -365,6 +388,7 @@ def load_client_pool(
     heterogeneous_config: str | Path | None = None,
     injected_client: LLMClient | None = None,
     fail_on_model_drift: bool = True,
+    expected_models_path: str | Path | None = "config/expected_models.json",
 ) -> ClientPool:
     """Create a homogeneous or YAML-configured heterogeneous ClientPool."""
     if injected_client is not None:
@@ -374,6 +398,7 @@ def load_client_pool(
             model_tag=injected_client.config.model,
         )
 
+    expected_map = _load_expected_canonical_models(expected_models_path)
     base_cfg = LLMConfig.from_env(env_file=env_file)
     if heterogeneous_config is None:
         client = LLMClient(
@@ -381,6 +406,7 @@ def load_client_pool(
             log_path=log_path,
             seed=seed,
             fail_on_model_drift=fail_on_model_drift,
+            expected_canonical_model=expected_map.get(base_cfg.model),
         )
         return ClientPool(
             default_client=client,
@@ -409,6 +435,7 @@ def load_client_pool(
                 log_path=log_path,
                 seed=seed,
                 fail_on_model_drift=fail_on_model_drift,
+                expected_canonical_model=expected_map.get(cfg.model),
             )
             client_by_cfg[cfg] = existing
         return existing
@@ -1068,6 +1095,10 @@ def run_full_benchmark(
     heterogeneous_config: str | Path | None = None,
     llm_client: LLMClient | None = None,
     allow_model_drift: bool = False,
+    dev_mode: bool = False,
+    dev_allow_pilot: bool = False,
+    manifest_path: str | Path = "preregistration_manifest.json",
+    expected_models_path: str | Path | None = "config/expected_models.json",
 ) -> dict[str, Any]:
     """Run one or all publication benchmark suites with holdout exclusion and falsifiable checks."""
     if suite not in SUITE_CHOICES:
@@ -1080,6 +1111,23 @@ def run_full_benchmark(
     seed_list = seeds if seeds else [42, 43, 44]
     eff_sample_seed = sample_seed if sample_seed is not None else seed_list[0]
     excluded_ids = load_excluded_sample_ids(exclude_ids_from) if exclude_ids_from else set()
+    manifest_holdout_ids: set[str] = set()
+    manifest_pilot_ids: set[str] = set()
+
+    if dev_mode:
+        m_path = Path(manifest_path)
+        if not m_path.is_file():
+            raise FileNotFoundError(
+                f"--dev mode requires preregistration manifest at '{m_path.resolve()}' to guarantee "
+                "zero overlap with holdout_sample_ids and excluded_pilot_ids."
+            )
+        m_doc = json.loads(m_path.read_text(encoding="utf-8"))
+        for ds_ids in (m_doc.get("holdout_sample_ids") or {}).values():
+            manifest_holdout_ids.update(str(sid) for sid in ds_ids)
+        manifest_pilot_ids.update(str(sid) for sid in (m_doc.get("excluded_pilot_ids") or ()))
+        excluded_ids = set(excluded_ids) | manifest_holdout_ids
+        if not dev_allow_pilot:
+            excluded_ids |= manifest_pilot_ids
 
     res_dir = Path(results_dir)
     res_dir.mkdir(parents=True, exist_ok=True)
@@ -1094,6 +1142,7 @@ def run_full_benchmark(
         heterogeneous_config=heterogeneous_config,
         injected_client=llm_client,
         fail_on_model_drift=(not allow_model_drift),
+        expected_models_path=expected_models_path,
     )
     caches = BenchmarkCacheStore(res_dir, enabled=(not no_init_cache))
 
@@ -1124,11 +1173,25 @@ def run_full_benchmark(
             )
         )
 
-    # Hard verification: zero overlap between loaded benchmark samples and excluded Pilot IDs.
+    # Hard verification: zero overlap between loaded benchmark samples and excluded IDs.
     loaded_ids = {t.sample.sample_id for t in all_tasks}
     leaked_ids = loaded_ids & excluded_ids
     if leaked_ids:
-        raise AssertionError(f"Pilot holdout leak detected for sample_id(s): {sorted(leaked_ids)}")
+        raise AssertionError(f"Excluded ID leak detected for sample_id(s): {sorted(leaked_ids)}")
+    if dev_mode:
+        holdout_leak = loaded_ids & manifest_holdout_ids
+        assert not holdout_leak, f"--dev mode leaked holdout_sample_ids: {sorted(holdout_leak)}"
+        if not dev_allow_pilot:
+            pilot_leak = loaded_ids & manifest_pilot_ids
+            assert not pilot_leak, f"--dev mode leaked excluded_pilot_ids: {sorted(pilot_leak)}"
+        if not all_tasks:
+            raise ValueError(
+                "--dev mode produced 0 samples after excluding manifest holdout_sample_ids "
+                f"({len(manifest_holdout_ids)}) and excluded_pilot_ids ({len(manifest_pilot_ids)}). "
+                "For RCAEval RE2-OB (90 total = 80 holdout + 10 pilot), add RE2-TT/RE2-SS data or "
+                "pass --dev-allow-pilot explicitly to dry-run on the 10 pre-excluded Pilot cases "
+                "(still 0% holdout overlap)."
+            )
 
     existing_records: list[dict[str, Any]] = []
     completed_keys: set[tuple[Any, ...]] = set()
@@ -2540,6 +2603,34 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Warn instead of aborting mid-run if server response_model changes canonically.",
     )
+    parser.add_argument(
+        "--dev",
+        action="store_true",
+        help=(
+            "Strict dev smoke-test mode: excludes BOTH holdout_sample_ids AND excluded_pilot_ids "
+            "from --manifest-path and hard-asserts 0 overlap with both."
+        ),
+    )
+    parser.add_argument(
+        "--dev-allow-pilot",
+        action="store_true",
+        help=(
+            "With --dev, allow sampling from pre-excluded pilot IDs when a dataset has 0 remaining "
+            "non-holdout non-pilot cases (still strictly forbids all holdout_sample_ids)."
+        ),
+    )
+    parser.add_argument(
+        "--manifest-path",
+        type=str,
+        default="preregistration_manifest.json",
+        help="Manifest path used by --dev mode (default: preregistration_manifest.json).",
+    )
+    parser.add_argument(
+        "--expected-models-file",
+        type=str,
+        default="config/expected_models.json",
+        help="Optional verified expected_canonical_model JSON file (default: config/expected_models.json).",
+    )
     return parser.parse_args(argv)
 
 
@@ -2567,6 +2658,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         env_file=args.env_file,
         heterogeneous_config=args.heterogeneous_config,
         allow_model_drift=args.allow_model_drift,
+        dev_mode=args.dev,
+        dev_allow_pilot=args.dev_allow_pilot,
+        manifest_path=args.manifest_path,
+        expected_models_path=args.expected_models_file,
     )
 
 

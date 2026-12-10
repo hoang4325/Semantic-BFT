@@ -470,6 +470,7 @@ class LLMClient:
         seed: int = 0,
         sleep_fn: Callable[[float], None] = time.sleep,
         fail_on_model_drift: bool = False,
+        expected_canonical_model: str | None = None,
     ) -> None:
         self.config: LLMConfig = config if config is not None else LLMConfig.from_env()
         self.log_path: Path = Path(log_path)
@@ -480,9 +481,14 @@ class LLMClient:
         self._log_lock = threading.Lock()
         self._tls = threading.local()
         self.fail_on_model_drift: bool = bool(fail_on_model_drift)
-        self._baseline_canonical_model: str | None = None
-        self._baseline_raw_model: str | None = None
+        norm_expected = normalize_model_id(expected_canonical_model) if expected_canonical_model else ""
+        self._expected_canonical_model: str | None = norm_expected or None
+        self._baseline_canonical_model: str | None = self._expected_canonical_model
+        self._baseline_raw_model: str | None = (
+            str(expected_canonical_model).strip() if self._expected_canonical_model else None
+        )
         self._observed_response_models: set[str] = set()
+        self._rate_limit_429_count: int = 0
         # Tiered decoding fallback cached per endpoint:
         # 0 = json_schema (strict=True)
         # 1 = json_schema (without strict)
@@ -630,6 +636,10 @@ class LLMClient:
                 if downgraded:
                     continue
 
+                if isinstance(exc, openai.RateLimitError) or getattr(exc, "status_code", None) == 429:
+                    with self._state_lock:
+                        self._rate_limit_429_count += 1
+
                 if _is_retryable_error(exc) and retries_used < self.config.max_retries:
                     with self._state_lock:
                         jitter = self._rng.uniform(0.0, 0.5)
@@ -665,7 +675,7 @@ class LLMClient:
                         )
             if drift_msg is not None:
                 print(drift_msg, file=sys.stderr, flush=True)
-                if self.fail_on_model_drift:
+                if self.fail_on_model_drift or self._expected_canonical_model is not None:
                     raise RuntimeError(
                         drift_msg
                         + " Aborting immediately to prevent mixed-model contamination "

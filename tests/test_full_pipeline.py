@@ -28,6 +28,7 @@ from scripts.run_full_benchmark import (
     load_client_pool,
     run_full_benchmark,
 )
+from scripts.verify_endpoints import verify_endpoints
 from src.attacks import build_attack_plan, normalize_attack_name, run_protocol_with_attack
 from src.atsa import ATSAConfig
 from src.baselines import (
@@ -658,6 +659,120 @@ def test_pilot_holdout_exclusion_and_statistical_helpers(tmp_path: Path) -> None
     # Genuine model change ('ag/gemini-4-neon') MUST abort immediately
     with pytest.raises(RuntimeError, match="MODEL DRIFT DETECTED"):
         drift_client.llm_init("obs 3", "schema", drift_tree)
+
+    # 6a. expected_canonical_model MUST reject even the VERY FIRST request if routed to wrong model
+    first_wrong_client = LLMClient(
+        config=LLMConfig(model="ag/gemini-4-hydrogen", request_delay_sec=0.0, max_retries=0),
+        log_path=tmp_path / "exp_wrong.jsonl",
+        client=_FakeOpenAIClient(
+            lambda **_kw: SimpleNamespace(
+                model="ag/gemini-4-neon",
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content='{"evidence": "ok", "vertex_id": "ROOT"}',
+                            reasoning_content=None,
+                        )
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+            )
+        ),
+        sleep_fn=lambda _s: None,
+        fail_on_model_drift=False,
+        expected_canonical_model="gemini-4-hydrogen",
+    )
+    with pytest.raises(RuntimeError, match="MODEL DRIFT DETECTED"):
+        first_wrong_client.llm_init("obs 1", "schema", drift_tree)
+
+    # verify_endpoints produces expected_models.json with verified_in_code=True on pass & False on failure
+    v_ok_client = LLMClient(
+        config=LLMConfig(model="ag/gemini-4-hydrogen", request_delay_sec=0.0, max_retries=0),
+        log_path=tmp_path / "v_ok.jsonl",
+        client=_FakeOpenAIClient(
+            lambda **_kw: SimpleNamespace(
+                model="models/gemini-4-hydrogen",
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content='{"evidence": "ok", "vertex_id": "Alpha"}',
+                            reasoning_content=None,
+                        )
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+            )
+        ),
+        sleep_fn=lambda _s: None,
+        fail_on_model_drift=True,
+    )
+    v_bad_client = LLMClient(
+        config=LLMConfig(model="bad/model", request_delay_sec=0.0, max_retries=0),
+        log_path=tmp_path / "v_bad.jsonl",
+        client=_FakeOpenAIClient(lambda **_kw: (_ for _ in ()).throw(RuntimeError("endpoint down"))),
+        sleep_fn=lambda _s: None,
+        fail_on_model_drift=True,
+    )
+    exp_out = tmp_path / "expected_models.json"
+    v_payload = verify_endpoints(
+        models=["ag/gemini-4-hydrogen", "bad/model"],
+        num_requests=2,
+        output_path=exp_out,
+        injected_clients={"ag/gemini-4-hydrogen": v_ok_client, "bad/model": v_bad_client},
+    )
+    assert exp_out.is_file()
+    assert v_payload["models"]["ag/gemini-4-hydrogen"]["verified_in_code"] is True
+    assert v_payload["models"]["ag/gemini-4-hydrogen"]["expected_canonical_model"] == "gemini-4-hydrogen"
+    assert v_payload["models"]["bad/model"]["verified_in_code"] is False
+
+    # 6a-bis. --dev mode strictly excludes BOTH holdout_sample_ids AND excluded_pilot_ids from manifest
+    if _HAS_DBPEDIA and Path("preregistration_manifest.json").is_file():
+        man_doc = json.loads(Path("preregistration_manifest.json").read_text(encoding="utf-8"))
+        man_holdout = set(man_doc["holdout_sample_ids"]["dbpedia"]) | set(
+            man_doc["holdout_sample_ids"]["rcaeval"]
+        )
+        man_pilot = set(man_doc["excluded_pilot_ids"])
+        dev_res_dir = tmp_path / "dev_mode_dbpedia"
+        dev_client = LLMClient(
+            config=LLMConfig(model="mock/dev-model", request_delay_sec=0.0, max_retries=0),
+            log_path=dev_res_dir / "dev_calls.jsonl",
+            client=_FakeOpenAIClient(
+                lambda **_kw: SimpleNamespace(
+                    model="mock/dev-model",
+                    choices=[
+                        SimpleNamespace(
+                            message=SimpleNamespace(
+                                content='{"evidence": "dev", "vertex_id": "ROOT"}',
+                                reasoning_content=None,
+                            )
+                        )
+                    ],
+                    usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+                )
+            ),
+            sleep_fn=lambda _s: None,
+        )
+        run_full_benchmark(
+            suite="slack",
+            dataset="dbpedia",
+            limit=2,
+            configs=[QuorumSpec(5, 1)],
+            attacks=["crash_silent"],
+            seeds=[42],
+            dev_mode=True,
+            manifest_path="preregistration_manifest.json",
+            results_dir=dev_res_dir,
+            concurrency=1,
+            llm_client=dev_client,
+        )
+        dev_rows = [
+            json.loads(ln)
+            for ln in (dev_res_dir / "full_summary.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        dev_ids = {r["sample_id"] for r in dev_rows}
+        assert len(dev_ids) == 2
+        assert (dev_ids & man_holdout) == set()
+        assert (dev_ids & man_pilot) == set()
 
     # 6b. Post-hoc model consistency audit: allows harmless aliases, catches canonical backend swaps
     alias_dir = tmp_path / "alias_models"
