@@ -232,6 +232,8 @@ def test_llm_client_thinking_json_and_fallback(
         "node_id",
         "phase",
         "decoding_mode",
+        "api_requests",
+        "response_model",
         "prompt_tokens",
         "completion_tokens",
         "raw_vertex",

@@ -547,6 +547,8 @@ class BenchmarkCacheStore:
                 int(r["seed"]),
                 str(r["model_tag"]),
                 round(float(r.get("noise_level", 0.0)), 4),
+                round(float(r.get("temperature", 0.3)), 3),
+                str(r.get("prompt_hash", "")),
             )
             self.attack_cache[k] = r
 
@@ -557,6 +559,8 @@ class BenchmarkCacheStore:
                 str(r["sample_id"]),
                 int(r["seed"]),
                 str(r["model"]),
+                round(float(r.get("temperature", 0.0)), 3),
+                str(r.get("prompt_hash", "")),
             )
             self.oracle_cache[k] = r
 
@@ -570,6 +574,8 @@ class BenchmarkCacheStore:
                 int(r["seed"]),
                 str(r["model_tag"]),
                 round(float(r.get("noise_level", 0.0)), 4),
+                round(float(r.get("temperature", 0.3)), 3),
+                str(r.get("prompt_hash", "")),
             )
             self.bla_cache[k] = r
 
@@ -1141,7 +1147,10 @@ def run_full_benchmark(
 
     init_prompt_hash = compute_prompt_template_hash("init")
     refine_prompt_hash = compute_prompt_template_hash("refine")
+    attack_prompt_hash = compute_prompt_template_hash("attack")
+    bla_prompt_hash = compute_prompt_template_hash("bla")
     dist_temp_round = round(float(distributed_temperature), 3)
+    oracle_temp_round = round(float(oracle_temperature), 3)
 
     summary_lock = threading.Lock()
     print_lock = threading.Lock()
@@ -1234,6 +1243,7 @@ def run_full_benchmark(
             init_p_tok = 0
             init_c_tok = 0
             init_parse_errs = 0
+            init_raw_reqs = 0
             for nid in honest_ids:
                 resp = client_pool.for_node(nid).llm_init(
                     local_obs=local_obs_map[nid],
@@ -1255,6 +1265,7 @@ def run_full_benchmark(
                 honest_evidence[nid] = resp.evidence
                 init_p_tok += resp.prompt_tokens
                 init_c_tok += resp.completion_tokens
+                init_raw_reqs += int(resp.api_requests)
                 if resp.parse_error:
                     init_parse_errs += 1
 
@@ -1274,6 +1285,7 @@ def run_full_benchmark(
                 "init_prompt_tokens": init_p_tok,
                 "init_completion_tokens": init_c_tok,
                 "init_parse_errors": init_parse_errs,
+                "init_raw_api_requests": init_raw_reqs,
             }
             caches.put_init(init_key, cached_init)
         elif cached_init is not None:
@@ -1282,12 +1294,14 @@ def run_full_benchmark(
             init_p_tok = int(cached_init["init_prompt_tokens"])
             init_c_tok = int(cached_init["init_completion_tokens"])
             init_parse_errs = int(cached_init["init_parse_errors"])
+            init_raw_reqs = int(cached_init.get("init_raw_api_requests", len(honest_ids)))
         else:
             honest_inputs = {nid: str(tree.root) for nid in honest_ids}
             honest_evidence = {nid: "" for nid in honest_ids}
             init_p_tok = 0
             init_c_tok = 0
             init_parse_errs = 0
+            init_raw_reqs = 0
 
         lca_init_depth = depth(tree, lca_set(tree, honest_inputs.values()))
         lca_honest_ge_tau = bool(lca_init_depth >= task.tau)
@@ -1297,7 +1311,7 @@ def run_full_benchmark(
             local_obs_map, honest_inputs, honest_ids
         )
 
-        # 2. Shared AttackPlan (passes tau explicitly for adaptive_luring + LLM-crafted persuasive arguments).
+        # 2. Shared AttackPlan (includes temperature & attack_prompt_hash in attack_cache key).
         atk_key = (
             sample.dataset,
             sample.schema_name,
@@ -1308,6 +1322,8 @@ def run_full_benchmark(
             task.seed,
             model_tag,
             nl_round,
+            dist_temp_round,
+            attack_prompt_hash,
         )
         cached_atk = caches.get_attack(atk_key)
         crafted_texts: dict[str, str] = dict(cached_atk["crafted"]) if cached_atk else {}
@@ -1364,6 +1380,8 @@ def run_full_benchmark(
                     "seed": task.seed,
                     "model_tag": model_tag,
                     "noise_level": nl_round,
+                    "temperature": dist_temp_round,
+                    "prompt_hash": attack_prompt_hash,
                     "crafted": crafted_texts,
                 },
             )
@@ -1435,6 +1453,7 @@ def run_full_benchmark(
                     "parse_errors": 0,
                     "cache_hits": 0,
                     "api_calls": 0,
+                    "raw_api_requests": 0,
                 }
                 refine_fn_map: dict[int, Any] = {}
                 if use_p1:
@@ -1482,6 +1501,7 @@ def run_full_benchmark(
                                     refine_tel["cache_hits"] += 1
                                     refine_tel["prompt_tokens"] += int(cached_ref["prompt_tokens"])
                                     refine_tel["completion_tokens"] += int(cached_ref["completion_tokens"])
+                                    refine_tel["raw_api_requests"] += int(cached_ref.get("api_requests", 1))
                                     if cached_ref.get("parse_error"):
                                         refine_tel["parse_errors"] += 1
                                     return str(cached_ref["vertex_id"])
@@ -1517,6 +1537,7 @@ def run_full_benchmark(
                                     )
 
                                 refine_tel["api_calls"] += 1
+                                refine_tel["raw_api_requests"] += int(r_resp.api_requests)
                                 refine_tel["prompt_tokens"] += r_resp.prompt_tokens
                                 refine_tel["completion_tokens"] += r_resp.completion_tokens
                                 if r_resp.parse_error:
@@ -1539,6 +1560,8 @@ def run_full_benchmark(
                                         "evidence_hash": ev_hash,
                                         "temperature": dist_temp_round,
                                         "prompt_hash": refine_prompt_hash,
+                                        "api_requests": int(r_resp.api_requests),
+                                        "response_model": r_resp.response_model,
                                         "vertex_id": r_resp.vertex_id,
                                         "projected_vertex": r_resp.projected_vertex,
                                         "rationale": r_resp.rationale,
@@ -1683,6 +1706,7 @@ def run_full_benchmark(
                     "filter_failure_rate": None,
                     "embedding_backend": None,
                     "honest_llm_calls": honest_calls,
+                    "raw_api_requests": init_raw_reqs + refine_tel["raw_api_requests"],
                     "avg_llm_calls_per_honest": round(honest_calls / max(1, len(honest_ids)), 4),
                     "refine_calls": sim.total_refine_calls,
                     "phase2_refine_calls": sim.total_phase2_refine_calls,
@@ -1740,6 +1764,8 @@ def run_full_benchmark(
                         task.seed,
                         model_tag,
                         nl_round,
+                        dist_temp_round,
+                        bla_prompt_hash,
                     )
                     cached_bla = caches.get_bla(bla_key)
                     if cached_bla is not None:
@@ -1920,6 +1946,8 @@ def run_full_benchmark(
                                 "seed": task.seed,
                                 "model_tag": model_tag,
                                 "noise_level": nl_round,
+                                "temperature": dist_temp_round,
+                                "prompt_hash": bla_prompt_hash,
                                 "honest_claims": {str(k): list(v) for k, v in h_claims.items()},
                                 "prompt_tokens": toks_out[0],
                                 "completion_tokens": toks_out[1],
@@ -1953,6 +1981,8 @@ def run_full_benchmark(
                         sample.sample_id,
                         task.seed,
                         client_pool.default_client.config.model,
+                        oracle_temp_round,
+                        init_prompt_hash,
                     )
                     cached_ora = caches.get_oracle(ora_key)
                     b_metrics, ora_entry = run_centralized_oracle(
@@ -1964,6 +1994,8 @@ def run_full_benchmark(
                         temperature=oracle_temperature,
                     )
                     if cached_ora is None:
+                        ora_entry["prompt_hash"] = init_prompt_hash
+                        ora_entry["temperature"] = oracle_temp_round
                         caches.put_oracle(ora_key, ora_entry)
                 elif variant_name in ("centralized_zscore_heuristic", "zscore_heuristic"):
                     b_metrics = run_centralized_zscore_heuristic(sample)
@@ -2054,6 +2086,11 @@ def run_full_benchmark(
                     "filter_failure_rate": b_metrics.filter_failure_rate,
                     "embedding_backend": b_metrics.embedding_backend,
                     "honest_llm_calls": b_metrics.honest_llm_calls,
+                    "raw_api_requests": (
+                        b_metrics.honest_llm_calls
+                        if b_metrics.variant != "centralized_zscore_heuristic"
+                        else 0
+                    ),
                     "avg_llm_calls_per_honest": round(
                         b_metrics.honest_llm_calls / max(1, b_metrics.honest_count), 4
                     ),

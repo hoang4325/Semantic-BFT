@@ -146,12 +146,14 @@ def create_preregistration_manifest(
             rel_sources.append(sp.as_posix())
 
     tracked_scripts = (
+        "requirements.txt",
         "src/tree_ops.py",
         "src/network.py",
         "src/bracha_rb.py",
         "src/atsa.py",
         "src/attacks.py",
         "src/baselines.py",
+        "src/datasets.py",
         "src/llm_client.py",
         "scripts/run_full_benchmark.py",
         "scripts/generate_paper_artifacts.py",
@@ -183,11 +185,11 @@ def create_preregistration_manifest(
         )
 
     manifest: dict[str, Any] = {
-        "schema_version": "1.1",
+        "schema_version": "1.2",
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "git_commit_hash": git_commit,
         "git_working_tree_dirty": git_dirty,
-        "recommended_git_tag": "v1.1-prereg-freeze",
+        "recommended_git_tag": "v1.2-prereg-freeze",
         "model_id": resolved_model,
         "co_primary_open_models": structured_co_primary,
         "temperature": {
@@ -226,7 +228,7 @@ def create_preregistration_manifest(
         "primary_endpoint": "all_samples_cpd: atsa_unbalanced vs nowak_rybicki_pure @ 5:1",
         "primary_endpoint_spec": {
             "comparison": "atsa_unbalanced vs nowak_rybicki_pure",
-            "metric": "All Samples CPD (paired by sample_id)",
+            "metric": "All Samples CPD (paired by sample_id); Triggered Subset CPD registered as co-primary mechanistic endpoint",
             "datasets_and_schemas": ["rcaeval:T_B", "rcaeval:T_A", "dbpedia:dbpedia_3level"],
             "quorum_config": "5:1",
             "wait_mode": "strict",
@@ -237,14 +239,25 @@ def create_preregistration_manifest(
                 "static_whitebox_luring",
                 "trigger_spam",
             ],
-            "statistical_test": (
-                "Two-sided paired Wilcoxon signed-rank test + 10,000-resample Cluster Bootstrap "
-                "clustered by (dataset, sample_id) with Holm-Bonferroni family-wise adjustment"
+            "decision_rule": (
+                "Conservative union-intersection p-value per hypothesis: p_raw = max(p_cluster_bootstrap_10k, p_wilcoxon) "
+                "for G >= 5 clusters (p_cluster_bootstrap_10k for G < 5), clustered by (dataset, sample_id), "
+                "then step-down Holm-Bonferroni adjusted across primary_holm_family; reject null iff p_Holm < alpha."
+            ),
+            "primary_holm_family": (
+                "All (dataset, variant, subset) cells in table_main.tex across "
+                "dataset in {rcaeval, dbpedia} x variant in {atsa_unbalanced, atsa_balanced, atsa_no_peer_evidence, atsa_no_projection} "
+                "x subset in {all_samples, triggered_subset} (pooled over preregistered attacks per dataset; max 16 hypotheses)."
             ),
             "alpha": 0.05,
-            "minimum_detectable_effect_mde_cpd": 0.08,
+            "power_and_mde_note": (
+                "All-Samples effect scales as trigger_rate * triggered_effect (at 5:1, m=2f+2 can yield low trigger rates on DBpedia). "
+                "No fixed pilot-calibrated MDE is claimed; at two-sided alpha=0.05 and 80% power, "
+                "approximate MDE = 2.80 * sigma_delta / sqrt(G) (~0.313*sigma_delta at G=80 RCAEval, ~0.198*sigma_delta at G=200 DBpedia). "
+                "Observed sigma_delta and post-hoc cluster CIs are reported alongside Triggered Subset CPD."
+            ),
             "parse_and_api_error_policy": (
-                "1-step format-repair retry; persistent invalid vertex falls back deterministically "
+                "1-step format-repair retry (counted separately in raw_api_requests); persistent invalid vertex falls back deterministically "
                 "to ROOT (init) or shallow_center(H_i) (refine) and is retained (never dropped) "
                 "with parse_error=True; transient 429/5xx/timeout use exponential backoff up to "
                 "max_retries=5; runs exhausting retries halt and resume via --resume."
@@ -252,18 +265,19 @@ def create_preregistration_manifest(
         },
         "secondary_endpoints": [
             "triggered_subset_cpd: atsa_unbalanced vs nowak_rybicki_pure & atsa_no_peer_evidence (shared structural_triggered)",
-            "directional_luring_rate: triggered targeted-attack runs with d_T(y, v_target) < d_T(y_NR, v_target) (exact 95% Clopper-Pearson CI) + excess degradation vs crash_silent",
-            "slice_loss_isolation: crash_silent -> silent_adversarial_slice (neutral modal-honest mimic, empty evidence, silent Phase 2)",
+            "directional_luring_rate: triggered targeted-attack runs with d_T(y, v_target) < d_T(y_NR, v_target) (exact 95% Clopper-Pearson CI); net_excess_degrad_vs_crash_pct is descriptive-only (unpaired, no CI)",
+            "slice_loss_isolation: crash_silent -> silent_adversarial_slice (unbiased seeded-random distinct honest-vote copy without replacement, empty evidence, silent Phase 2)",
             "luring_content_isolation: silent_adversarial_slice -> static_whitebox_luring (llm_crafted)",
-            "lemma3_deterministic_call_bound: max(honest_llm_calls / honest_count) <= 2.0 per run (0 violations) + descriptive token overhead CI",
+            "lemma3_logical_call_regression_check: max(honest_llm_calls / honest_count) <= 2.0 logical calls (structural regression check) + raw_api_requests (up to 4|H| with repair retries) + descriptive token overhead CI",
             "coordinate_wise_atsa vs bla_weak_validity (Byzantine pollution vs (b+1)f abstain trade-off)",
             "centralized_zscore_heuristic vs centralized_oracle (zscore_beats_oracle audit flag)",
         ],
         "manuscript_theory_checklist": [
             "Update Lemma 2 proof to cover Phase-1 non-trigger pass-through (x_prime = x_i, Exact Non-Degradation Fallback).",
             "Replace 'tree width w = 2' with 'clique number omega(T) = 2' (trees have treewidth 1 and clique number 2).",
-            "Document per-peer evidence cap truncate_words(80) in llm_client.py alongside descriptive token overhead.",
-            "Describe static_whitebox_luring threat model accurately (static colluding target/evidence, content-independent delays).",
+            "Distinguish Lemma 3 logical protocol calls (<= 2|H|, structural check) from raw HTTP API requests (up to 4|H| with format-repair retries) and descriptive token overhead (capped via truncate_words(80)).",
+            "Describe static_whitebox_luring threat model accurately (static colluding target/evidence, content-independent delays) and verify server-returned response_model for open-weights runs.",
+            "Report net_excess_degrad_vs_crash_pct strictly as descriptive diagnostic (unpaired, no CI).",
         ],
         "artifact_generator_script": "scripts/generate_paper_artifacts.py",
         "artifact_generator_sha256": _sha256_file(art_script),

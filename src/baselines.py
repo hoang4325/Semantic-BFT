@@ -22,6 +22,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 import math
 import os
+import random
 import re
 import threading
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
@@ -888,17 +889,14 @@ def run_coordinate_wise_atsa(
         p2_byz_coord: dict[int, tuple[str, str]] = {}
         if active_byz:
             if attack_plan.attack == "silent_adversarial_slice":
-                c_counts = Counter(h_coord_inputs.values())
-                v_mimic_c = (
-                    max(
-                        c_counts.keys(),
-                        key=lambda v: (c_counts[v], 0 if v == "ROOT" else 1, str(v)),
-                    )
-                    if c_counts
-                    else "ROOT"
-                )
-                for bid in byzantine_ids:
-                    p1_byz_coord[bid] = {rx: InitMessage(v_mimic_c, "") for rx in honest_ids}
+                rng_cw = random.Random(seed * 31 + c_idx)
+                if honest_ids:
+                    if len(byzantine_ids) <= len(honest_ids):
+                        sampled_h = rng_cw.sample(list(honest_ids), len(byzantine_ids))
+                    else:
+                        sampled_h = [rng_cw.choice(honest_ids) for _ in byzantine_ids]
+                    for bid, hid in zip(byzantine_ids, sampled_h):
+                        p1_byz_coord[bid] = {rx: InitMessage(h_coord_inputs[hid], "") for rx in honest_ids}
             else:
                 for bid in byzantine_ids:
                     v_p = _extract_slot_value(byz_claims_prim.get(bid, frozenset()), slot)

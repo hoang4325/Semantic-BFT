@@ -658,6 +658,10 @@ def generate_table_main(records: list[dict[str, Any]], out_path: Path) -> dict[s
                 "crash_silent_trig_degrad_pct": val["all"]["crash_trig_degrad_pct"],
                 "adv_trig_degrad_pct": val["all"]["adv_trig_degrad_pct"],
                 "net_excess_degrad_vs_crash_pct": val["all"]["net_excess_degrad_vs_crash_pct"],
+                "net_excess_degrad_descriptive_only_note": (
+                    "Unpaired difference of proportions across distinct triggered subsets without CI; "
+                    "descriptive diagnostic only, not for confirmatory inference."
+                ),
                 "triggered_n_runs": val["trig"]["n_runs"],
                 "triggered_n_clusters": val["trig"]["n_clusters"],
                 "triggered_cpd_cluster_ci": val["trig"]["cpd_ci"],
@@ -1463,11 +1467,11 @@ def generate_token_overhead_table(
         r"\begin{table*}[t]",
         r"\centering",
         r"\scriptsize",
-        r"\caption{Deterministic Lemma~3 call-bound verification ($\max \text{honest\_llm\_calls} \le 2|H|$ checked per run with 0 violations) and descriptive empirical token cost (95\% Cluster Bootstrap CI by \texttt{sample\_id}). Per-peer prompt evidence is capped at 80 words (\texttt{truncate\_words(80)} in \texttt{llm\_client.py}).}",
+        r"\caption{Structural regression check for Lemma~3 logical LLM calls ($\max \text{honest\_llm\_calls} \le 2|H|$ per run, 0 violations) alongside raw HTTP API requests (including optional 1-step format-repair retries, up to $4|H|$) and descriptive empirical token cost (95\% Cluster Bootstrap CI by \texttt{sample\_id}). Per-peer prompt evidence is capped at 80 words (\texttt{truncate\_words(80)} in \texttt{llm\_client.py}).}",
         r"\label{tab:token_overhead}",
-        r"\begin{tabular}{llcccccc}",
+        r"\begin{tabular}{llccccccc}",
         r"\toprule",
-        r"Attack & Variant & $N$ ($G$) & Max Calls/$|H|$ (Viol.) & Mean Total Tokens [95\% CI] & Empirical Token Ratio [95\% CI] & Max Token Ratio \\",
+        r"Attack & Variant & $N$ ($G$) & Max Logical/$|H|$ (Viol.) & Max Raw Req/$|H|$ & Mean Total Tokens [95\% CI] & Empirical Token Ratio [95\% CI] & Max Token Ratio \\",
         r"\midrule",
     ]
 
@@ -1482,11 +1486,14 @@ def generate_token_overhead_table(
             ratio_clusters: dict[tuple[str, str], list[float]] = defaultdict(list)
             all_ratios: list[float] = []
             call_ratios: list[float] = []
+            raw_req_ratios: list[float] = []
             call_bound_viols = 0
             for r in sub:
                 h_cnt = max(1, int(r.get("honest_count", 1)))
                 h_calls = int(r.get("honest_llm_calls", 0))
+                raw_reqs = int(r.get("raw_api_requests", h_calls))
                 call_ratios.append(h_calls / float(h_cnt))
+                raw_req_ratios.append(raw_reqs / float(h_cnt))
                 if h_calls > 2 * h_cnt:
                     call_bound_viols += 1
                 cid = _cluster_id(r)
@@ -1502,13 +1509,15 @@ def generate_token_overhead_table(
             rat_ci = cluster_bootstrap_ci(ratio_clusters, n_bootstrap=10_000, seed=seed + 7)
             max_rat = float(max(all_ratios)) if all_ratios else 1.0
             max_call_rat = float(max(call_ratios)) if call_ratios else 0.0
+            max_raw_rat = float(max(raw_req_ratios)) if raw_req_ratios else 0.0
             lemma3_ok = bool(call_bound_viols == 0 and max_call_rat <= 2.0 + 1e-9)
             report[f"{atk}/{var}"] = {
                 "n_runs": len(sub),
                 "n_clusters": int(tok_ci["n_clusters"]),
-                "lemma3_max_calls_per_honest": round(max_call_rat, 4),
+                "lemma3_max_logical_calls_per_honest": round(max_call_rat, 4),
                 "lemma3_call_bound_violations": call_bound_viols,
                 "lemma3_deterministic_2x_call_bound_satisfied": lemma3_ok,
+                "max_raw_api_requests_per_honest": round(max_raw_rat, 4),
                 "total_tokens_cluster_ci": tok_ci,
                 "empirical_token_overhead_ratio_cluster_ci": rat_ci,
                 "max_empirical_token_ratio": round(max_rat, 4),
@@ -1518,6 +1527,7 @@ def generate_token_overhead_table(
             lines.append(
                 f"{atk_lbl} & {var_lbl} & {len(sub)} ({int(tok_ci['n_clusters'])}) & "
                 f"${max_call_rat:.2f}\\times$ ({call_bound_viols}) & "
+                f"${max_raw_rat:.2f}\\times$ & "
                 f"${tok_ci['mean']:.0f}$ $[{tok_ci['ci_low']:.0f}, {tok_ci['ci_high']:.0f}]$ & "
                 f"${rat_ci['mean']:.3f}\\times$ $[{rat_ci['ci_low']:.3f}, {rat_ci['ci_high']:.3f}]$ & "
                 f"${max_rat:.3f}\\times$ \\\\"
@@ -1649,10 +1659,18 @@ def generate_all_artifacts(
         int(r.get("honest_llm_calls", 0)) / float(max(1, int(r.get("honest_count", 1))))
         for r in atsa_p1
     ]
+    lemma3_raw_req_ratios = [
+        int(r.get("raw_api_requests", r.get("honest_llm_calls", 0)))
+        / float(max(1, int(r.get("honest_count", 1))))
+        for r in atsa_p1
+    ]
     lemma3_call_bound_viols = sum(
         1 for r in atsa_p1 if int(r.get("honest_llm_calls", 0)) > 2 * int(r.get("honest_count", 1))
     )
     lemma3_max_calls_per_honest = round(max(lemma3_call_ratios), 4) if lemma3_call_ratios else 0.0
+    lemma3_max_raw_reqs_per_honest = (
+        round(max(lemma3_raw_req_ratios), 4) if lemma3_raw_req_ratios else 0.0
+    )
 
     zscore_vs_oracle = _compute_zscore_vs_oracle_check(records)
     slice_vs_luring = _compute_slice_vs_luring_decomposition(records)
@@ -1665,11 +1683,16 @@ def generate_all_artifacts(
     stat_report = {
         "records_loaded": len(records),
         "lemma3_falsifiable_check": {
+            "check_nature": (
+                "Structural regression check on logical protocol LLM calls (refine_calls <= |H| by construction); "
+                "raw HTTP API requests may reach up to 4|H| when 1-step format-repair retries fire."
+            ),
             "eligible_lca_ge_tau_runs": len(lemma3_elig),
             "triggers_when_lca_ge_tau": lemma3_viol,
             "triggers_when_lca_ge_tau_trigger_spam": lemma3_spam_viol,
             "total_atsa_runs_checked": len(atsa_p1),
-            "max_calls_per_honest": lemma3_max_calls_per_honest,
+            "max_logical_calls_per_honest": lemma3_max_calls_per_honest,
+            "max_raw_api_requests_per_honest": lemma3_max_raw_reqs_per_honest,
             "call_bound_violations_gt_2x": lemma3_call_bound_viols,
             "deterministic_2x_call_bound_satisfied": bool(
                 lemma3_call_bound_viols == 0 and lemma3_max_calls_per_honest <= 2.0 + 1e-9

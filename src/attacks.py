@@ -245,24 +245,27 @@ def build_attack_plan(
     honest_vals = list(honest_inputs.values())
 
     if canonical == "silent_adversarial_slice":
-        # Neutral control isolating Phase-1 honest slice loss (n - 2f honest votes in M_i) with
-        # ZERO root-pull bias, ZERO persuasive text, and completely SILENT Phase 2:
-        # Byzantine nodes mimic the modal honest vote in X_H with empty evidence "" (omitted by
-        # llm_refine) and remain silent throughout Phase 2 (no RB/Witness interference).
-        h_counts = Counter(honest_vals)
-        v_mimic = (
-            max(
-                h_counts.keys(),
-                key=lambda v: (h_counts[v], depth(tree, v), str(v)),
-            )
-            if h_counts
-            else tree.root
-        )
-        init_map = {rx: InitMessage(v_mimic, "") for rx in honest_ids}
+        # Unbiased control isolating Phase-1 honest slice loss (n - 2f honest votes in M_i) with
+        # ZERO majority bias, ZERO root-pull bias, ZERO persuasive text, and SILENT Phase 2:
+        # Each Byzantine node copies a distinct seeded-random honest agent's vote (without
+        # replacement when f <= |H|) with empty evidence "" (omitted by llm_refine) and sends
+        # zero messages in Phase 2 (no RB/Witness interference).
+        rng_slice = random.Random(seed)
+        if honest_ids:
+            if len(byzantine_ids) <= len(honest_ids):
+                sampled_honest = rng_slice.sample(list(honest_ids), len(byzantine_ids))
+            else:
+                sampled_honest = [rng_slice.choice(honest_ids) for _ in byzantine_ids]
+            p1_slice = {
+                bid: {rx: InitMessage(honest_inputs[hid], "") for rx in honest_ids}
+                for bid, hid in zip(byzantine_ids, sampled_honest)
+            }
+        else:
+            p1_slice = {bid: {} for bid in byzantine_ids}
         return AttackPlan(
             attack="silent_adversarial_slice",
             effective_attack="silent_adversarial_slice",
-            phase1_init_by_byz={bid: dict(init_map) for bid in byzantine_ids},
+            phase1_init_by_byz=p1_slice,
             phase2_targets_by_byz={},
             phase2_equivocate=False,
             phase2_silent=True,

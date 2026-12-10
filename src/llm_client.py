@@ -87,6 +87,8 @@ class LLMInitResponse:
     completion_tokens: int
     latency_ms: float
     decoding_mode: str = "json_object"
+    api_requests: int = 1
+    response_model: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +104,8 @@ class LLMRefineResponse:
     completion_tokens: int
     latency_ms: float
     decoding_mode: str = "json_object"
+    api_requests: int = 1
+    response_model: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +118,8 @@ class AttackCraftResponse:
     completion_tokens: int
     latency_ms: float
     decoding_mode: str = "json_object"
+    api_requests: int = 1
+    response_model: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +134,8 @@ class LLMSyncMADResponse:
     completion_tokens: int
     latency_ms: float
     decoding_mode: str = "json_object"
+    api_requests: int = 1
+    response_model: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +149,8 @@ class LLMBLAClaimsResponse:
     completion_tokens: int
     latency_ms: float
     decoding_mode: str = "json_object"
+    api_requests: int = 1
+    response_model: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +164,8 @@ class LLMFreeDiagnosisResponse:
     completion_tokens: int
     latency_ms: float
     decoding_mode: str = "json_object"
+    api_requests: int = 1
+    response_model: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -433,6 +445,7 @@ class LLMClient:
         self._state_lock = threading.Lock()
         self._rate_lock = threading.Lock()
         self._log_lock = threading.Lock()
+        self._tls = threading.local()
         # Tiered decoding fallback cached per endpoint:
         # 0 = json_schema (strict=True)
         # 1 = json_schema (without strict)
@@ -539,6 +552,9 @@ class LLMClient:
                 usage = getattr(resp, "usage", None)
                 prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
                 completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+                self._tls.last_response_model = str(
+                    getattr(resp, "model", None) or self.config.model
+                )
                 return content, prompt_tokens, completion_tokens, latency_ms, decoding_mode
 
             except Exception as exc:
@@ -593,6 +609,9 @@ class LLMClient:
                     continue
                 raise
 
+    def _get_last_response_model(self) -> str:
+        return str(getattr(self._tls, "last_response_model", None) or self.config.model)
+
     def _log_call(
         self,
         log_context: Mapping[str, Any] | None,
@@ -604,6 +623,8 @@ class LLMClient:
         parse_error: bool,
         latency_ms: float,
         decoding_mode: str = "json_object",
+        api_requests: int = 1,
+        response_model: str = "",
     ) -> None:
         ctx = log_context or {}
         record = {
@@ -617,6 +638,8 @@ class LLMClient:
             "node_id": ctx.get("node_id"),
             "phase": phase,
             "decoding_mode": decoding_mode,
+            "api_requests": int(api_requests),
+            "response_model": response_model or self._get_last_response_model(),
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "raw_vertex": raw_vertex,
@@ -670,6 +693,7 @@ class LLMClient:
             {"role": "user", "content": user_prompt},
         ]
         eff_temp = self.config.temperature if temperature is None else float(temperature)
+        api_reqs = 1
         content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
             messages, temperature=eff_temp, json_schema_spec=init_schema
         )
@@ -709,6 +733,7 @@ class LLMClient:
                 temperature=eff_temp,
                 json_schema_spec=init_schema,
             )
+            api_reqs += 1
             p_tok += p2
             c_tok += c2
             lat_ms += lat2
@@ -731,6 +756,7 @@ class LLMClient:
             if not evidence:
                 evidence = truncate_words(local_obs, 40)
 
+        resp_model = self._get_last_response_model()
         self._log_call(
             log_context=log_context,
             phase="init",
@@ -741,6 +767,8 @@ class LLMClient:
             parse_error=parse_error,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
+            api_requests=api_reqs,
+            response_model=resp_model,
         )
         return LLMInitResponse(
             vertex_id=vertex_id,
@@ -751,6 +779,8 @@ class LLMClient:
             completion_tokens=c_tok,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
+            api_requests=api_reqs,
+            response_model=resp_model,
         )
 
     def llm_refine(
@@ -859,6 +889,7 @@ class LLMClient:
             {"role": "user", "content": user_prompt},
         ]
         eff_temp = 0.0 if temperature is None else float(temperature)
+        api_reqs = 1
         content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
             messages, temperature=eff_temp, json_schema_spec=refine_schema
         )
@@ -897,6 +928,7 @@ class LLMClient:
                 temperature=eff_temp,
                 json_schema_spec=refine_schema,
             )
+            api_reqs += 1
             p_tok += p2
             c_tok += c2
             lat_ms += lat2
@@ -924,6 +956,7 @@ class LLMClient:
                 else str(resolved)
             )
 
+        resp_model = self._get_last_response_model()
         self._log_call(
             log_context=log_context,
             phase="refine",
@@ -934,6 +967,8 @@ class LLMClient:
             parse_error=parse_error,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
+            api_requests=api_reqs,
+            response_model=resp_model,
         )
         return LLMRefineResponse(
             vertex_id=vertex_id,
@@ -945,6 +980,8 @@ class LLMClient:
             completion_tokens=c_tok,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
+            api_requests=api_reqs,
+            response_model=resp_model,
         )
 
     def llm_self_refine(
@@ -987,6 +1024,7 @@ class LLMClient:
             {"role": "user", "content": user_prompt},
         ]
         eff_temp = 0.0 if temperature is None else float(temperature)
+        api_reqs = 1
         content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
             messages, temperature=eff_temp, json_schema_spec=self_schema
         )
@@ -1022,6 +1060,7 @@ class LLMClient:
                 temperature=eff_temp,
                 json_schema_spec=self_schema,
             )
+            api_reqs += 1
             p_tok += p2
             c_tok += c2
             lat_ms += lat2
@@ -1045,6 +1084,7 @@ class LLMClient:
             vertex_id = resolved
             projected = str(project(tree, resolved, H_i))
 
+        resp_model = self._get_last_response_model()
         self._log_call(
             log_context=log_context,
             phase="self_refine",
@@ -1055,6 +1095,8 @@ class LLMClient:
             parse_error=parse_error,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
+            api_requests=api_reqs,
+            response_model=resp_model,
         )
         return LLMRefineResponse(
             vertex_id=vertex_id,
@@ -1066,6 +1108,8 @@ class LLMClient:
             completion_tokens=c_tok,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
+            api_requests=api_reqs,
+            response_model=resp_model,
         )
 
     def llm_craft_luring_evidence(
@@ -1137,6 +1181,7 @@ class LLMClient:
         else:
             parse_error = False
 
+        resp_model = self._get_last_response_model()
         self._log_call(
             log_context=log_context,
             phase="attack_craft",
@@ -1147,6 +1192,8 @@ class LLMClient:
             parse_error=parse_error,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
+            api_requests=1,
+            response_model=resp_model,
         )
         return AttackCraftResponse(
             evidence=ev_text,
@@ -1155,6 +1202,8 @@ class LLMClient:
             completion_tokens=c_tok,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
+            api_requests=1,
+            response_model=resp_model,
         )
 
     def llm_craft_attack_evidence(
@@ -1231,6 +1280,7 @@ class LLMClient:
             {"role": "user", "content": user_prompt},
         ]
         eff_temp = 0.0 if temperature is None else float(temperature)
+        api_reqs = 1
         content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
             messages, temperature=eff_temp, json_schema_spec=mad_schema
         )
@@ -1266,6 +1316,7 @@ class LLMClient:
                 temperature=eff_temp,
                 json_schema_spec=mad_schema,
             )
+            api_reqs += 1
             p_tok += p2
             c_tok += c2
             lat_ms += lat2
@@ -1286,6 +1337,7 @@ class LLMClient:
             parse_error = False
             vertex_id = resolved
 
+        resp_model = self._get_last_response_model()
         self._log_call(
             log_context=log_context,
             phase="sync_mad_r1",
@@ -1296,6 +1348,8 @@ class LLMClient:
             parse_error=parse_error,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
+            api_requests=api_reqs,
+            response_model=resp_model,
         )
         return LLMSyncMADResponse(
             vertex_id=vertex_id,
@@ -1306,6 +1360,8 @@ class LLMClient:
             completion_tokens=c_tok,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
+            api_requests=api_reqs,
+            response_model=resp_model,
         )
 
     def llm_bla_claims(
@@ -1357,6 +1413,7 @@ class LLMClient:
             {"role": "user", "content": user_prompt},
         ]
         eff_temp = 0.0 if temperature is None else float(temperature)
+        api_reqs = 1
         content, p_tok, c_tok, lat_ms, decoding_mode = self._chat_completion_raw(
             messages,
             temperature=eff_temp,
@@ -1401,6 +1458,7 @@ class LLMClient:
                 temperature=eff_temp,
                 custom_schema=("baseline_bla_claims", schema_obj, "json_schema_free"),
             )
+            api_reqs += 1
             p_tok += p2
             c_tok += c2
             lat_ms += lat2
@@ -1418,6 +1476,7 @@ class LLMClient:
         else:
             parse_error = False
 
+        resp_model = self._get_last_response_model()
         self._log_call(
             log_context=log_context,
             phase="bla_init",
@@ -1428,6 +1487,8 @@ class LLMClient:
             parse_error=parse_error,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
+            api_requests=api_reqs,
+            response_model=resp_model,
         )
         return LLMBLAClaimsResponse(
             claims=claims,
@@ -1437,6 +1498,8 @@ class LLMClient:
             completion_tokens=c_tok,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
+            api_requests=api_reqs,
+            response_model=resp_model,
         )
 
     def llm_free_diagnosis(
@@ -1495,6 +1558,7 @@ class LLMClient:
         else:
             parse_error = False
 
+        resp_model = self._get_last_response_model()
         self._log_call(
             log_context=log_context,
             phase="hcsc_free",
@@ -1505,6 +1569,8 @@ class LLMClient:
             parse_error=parse_error,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
+            api_requests=1,
+            response_model=resp_model,
         )
         return LLMFreeDiagnosisResponse(
             diagnosis=diag_text,
@@ -1514,6 +1580,8 @@ class LLMClient:
             completion_tokens=c_tok,
             latency_ms=lat_ms,
             decoding_mode=decoding_mode,
+            api_requests=1,
+            response_model=resp_model,
         )
 
     def embed_texts(
@@ -1532,24 +1600,36 @@ _PROMPT_HASH_CACHE: dict[str, str] = {}
 
 
 def compute_prompt_template_hash(phase: str = "all") -> str:
-    """Return a deterministic 12-hex-char SHA-256 fingerprint of the prompt method source(s).
+    """Return a deterministic 12-hex-char SHA-256 fingerprint of prompt methods AND parsing/truncation helpers.
 
-    Included in ``init_cache`` and ``refine_cache`` keys so any prompt edit automatically
+    Included in ALL persistent LLM cache keys (``init``, ``refine``, ``attack``, ``oracle``, ``bla``)
+    so any prompt or helper edit (e.g. ``truncate_words``, ``extract_json_object``,
+    ``resolve_vertex_id``, ``strip_thinking``, ``build_json_schema_response_format``) automatically
     invalidates stale cached completions instead of silently reusing them on ``--resume``.
     """
     cached = _PROMPT_HASH_CACHE.get(phase)
     if cached is not None:
         return cached
+    shared_helpers: tuple[Any, ...] = (
+        truncate_words,
+        strip_thinking,
+        extract_json_object,
+        resolve_vertex_id,
+        build_json_schema_response_format,
+    )
     method_map: dict[str, tuple[Any, ...]] = {
-        "init": (LLMClient.llm_init,),
-        "refine": (LLMClient.llm_refine, LLMClient.llm_self_refine),
-        "attack": (LLMClient.llm_craft_luring_evidence,),
+        "init": (LLMClient.llm_init,) + shared_helpers,
+        "refine": (LLMClient.llm_refine, LLMClient.llm_self_refine) + shared_helpers,
+        "attack": (LLMClient.llm_craft_luring_evidence,) + shared_helpers,
+        "bla": (LLMClient.llm_bla_claims,) + shared_helpers,
         "all": (
             LLMClient.llm_init,
             LLMClient.llm_refine,
             LLMClient.llm_self_refine,
             LLMClient.llm_craft_luring_evidence,
-        ),
+            LLMClient.llm_bla_claims,
+        )
+        + shared_helpers,
     }
     funcs = method_map.get(phase, method_map["all"])
     h = hashlib.sha256()

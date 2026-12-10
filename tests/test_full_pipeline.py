@@ -156,8 +156,8 @@ def test_baselines_adaptive_luring_and_zscore_heuristic(tmp_path: Path) -> None:
     assert plan_none.attack == "crash_silent" and plan_none.effective_attack == "crash_silent"
     assert plan_none.luring_mode == "none" and plan_none.phase2_silent is True and plan_none.attack_targets == ()
 
-    # Verify silent_adversarial_slice is NEUTRAL: mimics modal honest vote (NOT ROOT), empty evidence,
-    # phase2_silent=True (0 Phase-2 RB/Witness interference), and attack_targets=()
+    # Verify silent_adversarial_slice is UNBIASED: each Byzantine node copies a distinct
+    # seeded-random honest agent's vote (not modal, not ROOT), empty evidence, phase2_silent=True
     plan_slice = build_attack_plan(
         "silent_adversarial_slice", tree, honest_inputs, sample.ground_truth, honest_ids, byz_ids, seed=1
     )
@@ -166,8 +166,18 @@ def test_baselines_adaptive_luring_and_zscore_heuristic(tmp_path: Path) -> None:
     assert plan_slice.phase2_silent is True
     assert plan_slice.attack_targets == ()
     assert plan_slice.phase1_init_by_byz[4][0].vertex in honest_inputs.values()
-    assert plan_slice.phase1_init_by_byz[4][0].vertex != "ROOT"
     assert plan_slice.phase1_init_by_byz[4][0].evidence == ""
+    # With f=2 and distinct honest votes, 2 Byzantine nodes sample 2 DISTINCT honest agents' votes!
+    plan_slice_f2 = build_attack_plan(
+        "silent_adversarial_slice",
+        tree,
+        honest_inputs,
+        sample.ground_truth,
+        honest_ids,
+        (4, 5),
+        seed=1,
+    )
+    assert plan_slice_f2.phase1_init_by_byz[4][0].vertex != plan_slice_f2.phase1_init_by_byz[5][0].vertex
 
     # Confirm silent_adversarial_slice leaves strictly n - 2f = 3 honest votes in M_i under adversarial_async
     sim_slice = run_protocol_with_attack(
@@ -622,15 +632,13 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
     # Confirm static_whitebox_luring uses LLM crafting (luring_mode="llm_crafted") and records attack_targets
     wb_rows = [r for r in summary_rows if r["attack"] == "static_whitebox_luring"]
     assert all(r["luring_mode"] == "llm_crafted" and len(r["attack_targets"]) >= 1 for r in wb_rows)
-    # Confirm init_cache and refine_cache store temperature and prompt_hash
-    init_cache_rows = [
-        json.loads(ln) for ln in (res_dir / "init_cache.jsonl").read_text(encoding="utf-8").splitlines()
-    ]
-    assert init_cache_rows and all("temperature" in r and "prompt_hash" in r for r in init_cache_rows)
-    ref_cache_rows = [
-        json.loads(ln) for ln in (res_dir / "refine_cache.jsonl").read_text(encoding="utf-8").splitlines()
-    ]
-    assert ref_cache_rows and all("temperature" in r and "prompt_hash" in r for r in ref_cache_rows)
+    # Confirm ALL 5 cache files store temperature and prompt_hash
+    for cname in ("init_cache.jsonl", "refine_cache.jsonl", "attack_cache.jsonl", "oracle_cache.jsonl", "bla_cache.jsonl"):
+        c_rows = [
+            json.loads(ln) for ln in (res_dir / cname).read_text(encoding="utf-8").splitlines()
+        ]
+        assert c_rows and all("temperature" in r and "prompt_hash" in r for r in c_rows), f"Missing temp/prompt_hash in {cname}"
+    assert all("raw_api_requests" in r for r in summary_rows)
     # Confirm default temperatures & replicate_vote_agreement logged
     assert all(r["distributed_temperature"] == pytest.approx(0.3) for r in summary_rows)
     assert all(r["oracle_temperature"] == pytest.approx(0.0) for r in summary_rows)
@@ -754,14 +762,15 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
 
     tok_tex = (art_dir / "table_token_overhead.tex").read_text(encoding="utf-8")
     assert "Crash-Silent" in tok_tex and "Silent-Slice" in tok_tex and "Whitebox-Luring" in tok_tex
-    assert "Max Calls/$|H|$" in tok_tex
+    assert "Max Logical/$|H|$" in tok_tex and "Max Raw Req/$|H|$" in tok_tex
 
     stat_json = json.loads((art_dir / "statistical_report.json").read_text(encoding="utf-8"))
     assert "zscore_beats_oracle" in stat_json
     assert "token_overhead_by_attack" in stat_json
     assert stat_json["lemma3_falsifiable_check"]["deterministic_2x_call_bound_satisfied"] is True
     assert stat_json["lemma3_falsifiable_check"]["call_bound_violations_gt_2x"] == 0
-    assert stat_json["lemma3_falsifiable_check"]["max_calls_per_honest"] <= 2.0
+    assert stat_json["lemma3_falsifiable_check"]["max_logical_calls_per_honest"] <= 2.0
+    assert stat_json["lemma3_falsifiable_check"]["max_raw_api_requests_per_honest"] >= 1.0
     assert "crash_silent/atsa_unbalanced" in stat_json["token_overhead_by_attack"]
     assert "silent_adversarial_slice/atsa_unbalanced" in stat_json["token_overhead_by_attack"]
     assert "static_whitebox_luring/atsa_unbalanced" in stat_json["token_overhead_by_attack"]
@@ -773,7 +782,7 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
     )
     assert "slice_loss_vs_luring_decomposition" in stat_json
 
-    # 6. Verify scripts/freeze_preregistration.py creates a complete v1.1 manifest with 0% Pilot overlap
+    # 6. Verify scripts/freeze_preregistration.py creates a complete v1.2 manifest with 0% Pilot overlap
     man_path = tmp_path / "preregistration_manifest.json"
     manifest = create_preregistration_manifest(
         output_path=man_path,
@@ -784,10 +793,13 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
         model_id="mock/audit-model",
     )
     assert man_path.is_file()
+    assert manifest["schema_version"] == "1.2"
     assert manifest["holdout_counts"] == {"rcaeval": 10, "dbpedia": 15, "pilot_overlap": 0}
     assert manifest["primary_endpoint"] == "all_samples_cpd: atsa_unbalanced vs nowak_rybicki_pure @ 5:1"
     assert manifest["primary_endpoint_spec"]["alpha"] == 0.05
-    assert manifest["primary_endpoint_spec"]["minimum_detectable_effect_mde_cpd"] == 0.08
+    assert "decision_rule" in manifest["primary_endpoint_spec"]
+    assert "primary_holm_family" in manifest["primary_endpoint_spec"]
+    assert "src/datasets.py" in manifest["script_sha256s"]
     assert "scripts/run_full_benchmark.py" in manifest["script_sha256s"]
     assert len(manifest["artifact_generator_sha256"]) == 64
     assert manifest["temperature"] == {"distributed_honest": 0.3, "centralized_oracle": 0.0}
