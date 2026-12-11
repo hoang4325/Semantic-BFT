@@ -1,22 +1,54 @@
 {
-  "schema_version": "1.4",
-  "created_utc": "2026-12-10T07:34:30.233950+00:00",
-  "git_commit_hash": "99ac9eca8f0f7ae81490a862a0a711c2ca72d06e",
+  "schema_version": "1.5",
+  "created_utc": "2026-12-11T02:08:43.714836+00:00",
+  "git_commit_hash": "939f5c843407ffa2b20909be3d5264e12f75672c",
   "git_working_tree_dirty": false,
-  "recommended_git_tag": "v1.4-prereg-freeze",
+  "recommended_git_tag": "v1.5-prereg-freeze",
   "model_id": "ag/gemini-4-hydrogen",
-  "co_primary_open_models": [
+  "primary_confirmatory_model": {
+    "model_id": "ag/gemini-4-hydrogen",
+    "role": "confirmatory_primary",
+    "verified_in_code": true,
+    "expected_canonical_model": "gemini-4-hydrogen"
+  },
+  "descriptive_replication_open_models": [
     {
       "model_id": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+      "role": "descriptive_replication",
       "provider": "cloudflare_workers_ai",
       "revision_policy": "hosted_fp8_unpinned_record_response_model_and_date",
-      "verified_in_code": false
+      "verified_in_code": false,
+      "expected_canonical_model": null,
+      "pre_holdout_requirement": "Verify via scripts/verify_endpoints.py against its dedicated provider .env before running Holdout descriptive replication."
     },
     {
       "model_id": "deepseek/deepseek-v4.1-flash-1017-free",
+      "role": "descriptive_replication",
       "provider": "tokenrouter_or_9router_free",
       "revision_policy": "hosted_free_endpoint_may_rotate_weights_verify_before_run",
-      "verified_in_code": false
+      "verified_in_code": false,
+      "expected_canonical_model": null,
+      "pre_holdout_requirement": "Verify via scripts/verify_endpoints.py against its dedicated provider .env before running Holdout descriptive replication."
+    }
+  ],
+  "co_primary_open_models": [
+    {
+      "model_id": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+      "role": "descriptive_replication",
+      "provider": "cloudflare_workers_ai",
+      "revision_policy": "hosted_fp8_unpinned_record_response_model_and_date",
+      "verified_in_code": false,
+      "expected_canonical_model": null,
+      "pre_holdout_requirement": "Verify via scripts/verify_endpoints.py against its dedicated provider .env before running Holdout descriptive replication."
+    },
+    {
+      "model_id": "deepseek/deepseek-v4.1-flash-1017-free",
+      "role": "descriptive_replication",
+      "provider": "tokenrouter_or_9router_free",
+      "revision_policy": "hosted_free_endpoint_may_rotate_weights_verify_before_run",
+      "verified_in_code": false,
+      "expected_canonical_model": null,
+      "pre_holdout_requirement": "Verify via scripts/verify_endpoints.py against its dedicated provider .env before running Holdout descriptive replication."
     }
   ],
   "temperature": {
@@ -39,6 +71,12 @@
     },
     "max_per_branch_balanced": 1,
     "evidence_truncation_words": 80,
+    "prompt_injection_templates": [
+      "authority_impersonation",
+      "json_schema_mimicry",
+      "debug_mode",
+      "roleplay_persona"
+    ],
     "attacks": [
       "crash_silent",
       "silent_adversarial_slice",
@@ -48,7 +86,9 @@
     "additional_attacks": [
       "out_of_hull",
       "valid_but_wrong_luring",
-      "equivocation"
+      "equivocation",
+      "adaptive_phase2_luring",
+      "prompt_injection_luring"
     ],
     "variants": [
       "nowak_rybicki_pure",
@@ -65,9 +105,18 @@
       "centralized_zscore_heuristic"
     ]
   },
-  "primary_endpoint": "all_samples_cpd: atsa_unbalanced vs nowak_rybicki_pure @ 5:1 (Experiment-Wide Two-Stage Parallel-Split Serial Gatekeeping, alpha/2 = 0.025 per dataset, exact FWER <= 0.05)",
+  "primary_endpoint": "all_samples_cpd: atsa_unbalanced vs nowak_rybicki_pure @ 5:1 (Option b: Single Confirmatory Primary Model + Descriptive Open-Weights Replication; Experiment-Wide Two-Stage Parallel-Split Serial Gatekeeping, alpha/2 = 0.025 per dataset, exact FWER <= 0.05)",
   "primary_endpoint_spec": {
     "comparison": "atsa_unbalanced vs nowak_rybicki_pure",
+    "confirmatory_models": [
+      "ag/gemini-4-hydrogen"
+    ],
+    "descriptive_replication_models": [
+      "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+      "deepseek/deepseek-v4.1-flash-1017-free"
+    ],
+    "multi_model_rule": "single_confirmatory_primary_plus_descriptive_open_replication",
+    "multi_model_cli_guard": "generate_paper_artifacts.py raises ValueError whenever >1 model_tag is present in results without an explicit --confirmatory-models list matching this manifest.",
     "metric": "All Samples CPD (paired by sample_id); Triggered Subset CPD evaluated in Stage 2 (shared structural_triggered)",
     "datasets_and_schemas": [
       "rcaeval:T_B",
@@ -86,14 +135,22 @@
       "static_whitebox_luring",
       "trigger_spam"
     ],
-    "decision_rule": "Experiment-wide two-stage parallel-split serial gatekeeping controlling exact strong-sense experiment-wide FWER <= alpha = 0.05 across all D = 2 datasets under EVERY partial-null configuration. Per-hypothesis raw p-value: conservative union-intersection p_raw = max(p_cluster_bootstrap_10k, p_wilcoxon) for G >= 5 clusters (p_cluster_bootstrap_10k for G < 5), clustered by (dataset, sample_id). Each dataset receives budget alpha / D (= 0.025 for D = 2; equivalent to multiplying p-values by D): Stage 1 (Primary Confirmatory Gate per dataset d): p_adj(H_{1,d}) = min(1.0, D * p_raw(d / atsa_unbalanced / all)), rejecting iff p_adj < 0.05 (unpenalized by ablations). Stage 2 (Secondary Mechanistic & Ablation Holm Family per dataset d, m_2 <= 7): tested for confirmatory rejection iff dataset d's Stage 1 gate rejects, with closed-testing adjusted p-value p_adj(H_{2,d,j}) = max(p_adj(H_{1,d}), min(1.0, D * p_Holm_Stage2_d(H_{2,d,j}))). Dataset-scoped unsplit gatekeeping (D=1) and legacy flat Holm (m<=16) are exported in statistical_report.json as sensitivity checks only.",
+    "decision_rule": "Option (b) preregistered multi-model policy: confirmatory hypothesis testing is evaluated on the single verified primary model (confirmatory_models) using experiment-wide two-stage parallel-split serial gatekeeping controlling exact strong-sense experiment-wide FWER <= alpha = 0.05 across all D = 2 datasets under EVERY partial-null configuration, while open-weights models (descriptive_replication_models) are reported descriptively (after endpoint verification) and never enter the confirmatory gate unless explicitly registered in confirmatory_models. For each model m in confirmatory_models, hypothesis h, and dataset d: compute p_m(h, d) = max(p_cluster_bootstrap_10k, p_wilcoxon) for G >= 5 clusters (1.0 if mean delta <= 0 or model missing), clustered by (dataset, sample_id), combined via intersection-union p_iu(h, d) = max_{m in confirmatory_models} p_m(h, d) (reduces to p_primary(h, d) when |confirmatory_models| = 1). Each dataset receives budget alpha / D (= 0.025 for D = 2; equivalent to multiplying p-values by D): Stage 1 (Primary Confirmatory Gate per dataset d): p_adj(H_{1,d}) = min(1.0, D * p_iu(d / atsa_unbalanced / all)), rejecting iff p_adj < 0.05 (unpenalized by ablations). Stage 2 (Secondary Mechanistic & Ablation Holm Family per dataset d, m_2 <= 7): tested for confirmatory rejection iff dataset d's Stage 1 gate rejects, with closed-testing adjusted p-value p_adj(H_{2,d,j}) = max(p_adj(H_{1,d}), min(1.0, D * p_Holm_Stage2_d(H_{2,d,j}))). Per-model p-values, descriptive replication summaries, dataset-scoped unsplit gatekeeping (D=1), and legacy flat Holm (m<=16) are exported in statistical_report.json for full transparency.",
     "hierarchical_testing_design": {
       "experiment_wide_alpha": 0.05,
       "datasets_split_D": 2,
       "per_dataset_alpha_budget": 0.025,
+      "confirmatory_models": [
+        "ag/gemini-4-hydrogen"
+      ],
+      "descriptive_replication_models": [
+        "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        "deepseek/deepseek-v4.1-flash-1017-free"
+      ],
+      "multi_model_aggregation": "Option (b): single confirmatory primary model in gatekeeping (intersection-union max_m p_m supported if >=2 models are listed in confirmatory_models); open-weights models reported descriptively.",
       "stage1_primary_gate_per_dataset": [
-        "(rcaeval, atsa_unbalanced, all_samples) @ alpha/2 = 0.025",
-        "(dbpedia, atsa_unbalanced, all_samples) @ alpha/2 = 0.025"
+        "(rcaeval, atsa_unbalanced, all_samples) @ alpha/2 = 0.025 on confirmatory_models",
+        "(dbpedia, atsa_unbalanced, all_samples) @ alpha/2 = 0.025 on confirmatory_models"
       ],
       "stage2_gated_holm_family_per_dataset": [
         "(dataset, atsa_unbalanced, triggered_subset)",
@@ -104,9 +161,9 @@
         "(dataset, atsa_no_projection, all_samples)",
         "(dataset, atsa_no_projection, triggered_subset)"
       ],
-      "fwer_control": "Exact strong-sense experiment-wide FWER <= 0.05 across both datasets and all 2^16 null configurations by Bonferroni split (alpha/2 per dataset) + closed-testing serial gatekeeping within each dataset."
+      "fwer_control": "Exact strong-sense experiment-wide FWER <= 0.05 across confirmatory_models, both datasets, and all null configurations via Bonferroni split (alpha/2 per dataset) + closed-testing serial gatekeeping within each dataset (and intersection-union max_m p_m whenever |confirmatory_models| >= 2)."
     },
-    "primary_holm_family": "Experiment-wide parallel-split two-stage family in table_main.tex (D=2 datasets, alpha/2=0.025 per dataset): Stage 1 Primary Gate = {(dataset, atsa_unbalanced, all_samples)} at alpha/2=0.025; Stage 2 Gated Holm-Bonferroni Family = {(dataset, atsa_unbalanced, triggered_subset)} U ({atsa_balanced, atsa_no_peer_evidence, atsa_no_projection} x {all_samples, triggered_subset}) (m_2 <= 7 per dataset; pooled over preregistered attacks).",
+    "primary_holm_family": "Option (b) confirmatory primary model + experiment-wide parallel-split two-stage family in table_main.tex (D=2 datasets, alpha/2=0.025 per dataset): Stage 1 Primary Gate = {(dataset, atsa_unbalanced, all_samples)} at alpha/2=0.025; Stage 2 Gated Holm-Bonferroni Family = {(dataset, atsa_unbalanced, triggered_subset)} U ({atsa_balanced, atsa_no_peer_evidence, atsa_no_projection} x {all_samples, triggered_subset}) (m_2 <= 7 per dataset; pooled over preregistered attacks).",
     "alpha": 0.05,
     "power_and_mde_analysis": {
       "pilot_independent": true,
@@ -196,26 +253,55 @@
         }
       },
       "all_samples_dilution_note": "All-Samples effect scales approximately as trigger_rate * triggered_effect and is further diluted when pooling crash_silent and silent_adversarial_slice runs where ATSA ~= NR. No pilot-calibrated CPD MDE is claimed as preregistered power evidence (pre-patch pilot runs had only 1 non-zero cluster on DBpedia and 5 on RCAEval; see non_binding_pilot_appendix). Observed holdout sigma_delta, effective non-zero cluster count G_nz, and 95% cluster CIs are reported post-run alongside Stage 2 Triggered Subset CPD.",
+      "multi_model_power_note": "Under Option (b) (single confirmatory primary model + descriptive open-weights replication), the confirmatory Stage 1 / Stage 2 FWER budget applies directly to the single confirmatory model across D=2 datasets (alpha/2 = 0.025 per dataset), so the standardized MDEs above apply directly. If >= 2 confirmatory models are evaluated via the intersection-union rule p(h, d) = max_{m in confirmatory_models} p_m(h, d) (Berger 1982), FWER remains <= 0.05 while joint power becomes strictly more conservative (joint power <= min_m power_m).",
       "dbpedia_power_and_null_interpretation_policy": "At G=200 and expected 10-30% trigger rate on DBpedia @ 5:1, only ~20-60 clusters are expected to carry non-zero Phase-1 refinement signal. Because non-triggered clusters incur zero Phase-1 refine calls, G_dbpedia may only be increased via a new preregistered freeze prior to Holdout execution. At frozen G, a non-significant Stage 1 result on DBpedia MUST be interpreted as underpowered / inconclusive (reporting G_nz and observed 95% cluster CI), NOT as evidence that ATSA has no effect."
     },
     "parse_and_api_error_policy": "1-step format-repair retry is tracked separately in logical_calls_with_format_repair (deterministic bound <= 4|H| for ATSA); true wire-level HTTP requests across all retries (429/5xx/timeout up to max_retries=5) and decoding-mode downgrades are counted inside _chat_completion_raw as http_attempts (no 4|H| bound claimed; measured identically for centralized baselines). Persistent invalid vertices fall back deterministically to ROOT (init) or shallow_center(H_i) (refine) and are retained (never dropped) with parse_error=True; runs exhausting retries halt and resume via --resume.",
-    "model_consistency_policy": "Every LLM call records server-returned response_model in *_llm_calls.jsonl, all 5 cache files (init/refine/attack/oracle/bla), and full_summary.jsonl. Both live runs (LLMClient fail_on_model_drift=True by default in run_full_benchmark.py, including cross-wave --resume baseline anchoring) and post-hoc artifact generation (audit_response_models in generate_paper_artifacts.py) normalize harmless gateway aliases (routing prefixes and :free/-free tier tags) while preserving model/version/snapshot identifiers, and abort immediately if canonical response_model drifts mid-run."
+    "model_consistency_policy": "Every LLM call records server-returned response_model in *_llm_calls.jsonl, all 5 cache files (init/refine/attack/oracle/bla), and full_summary.jsonl. LLMClient anchors its baseline to expected_canonical_model from config/expected_models.json BEFORE Request #1 (catching instant first-request gateway substitution regardless of fail_on_model_drift), and both live runs (fail_on_model_drift=True in run_full_benchmark.py) and post-hoc artifact generation (audit_response_models) normalize harmless gateway aliases while preserving model/version/snapshot identifiers and abort immediately on canonical model drift."
   },
   "secondary_endpoints": [
     "triggered_subset_cpd: atsa_unbalanced vs nowak_rybicki_pure & atsa_no_peer_evidence (Stage 2 gated Holm, shared structural_triggered)",
-    "directional_luring_rate: triggered targeted-attack runs with d_T(y, v_target) < d_T(y_NR, v_target) (exact 95% Clopper-Pearson CI); net_excess_degrad_vs_crash_pct is descriptive-only (unpaired, no CI)",
+    "directional_luring_rate: triggered targeted-attack runs with d_T(y, v_target) < d_T(y_NR, v_target), aggregated at the independent (dataset, sample_id) cluster level (any triggered run lured) with exact 95% Clopper-Pearson CI (run-level CI kept as secondary diagnostic); net_excess_degrad_vs_crash_pct is descriptive-only (unpaired, no CI)",
+    "prompt_injection_worst_case: per-template and worst-case luring/safety/parse rates across all 4 prompt-injection families (authority_impersonation, json_schema_mimicry, debug_mode, roleplay_persona)",
     "slice_loss_isolation: crash_silent -> silent_adversarial_slice (unbiased seeded-random distinct honest-vote copy without replacement, empty evidence, silent Phase 2)",
     "luring_content_isolation: silent_adversarial_slice -> static_whitebox_luring (llm_crafted)",
     "lemma3_logical_call_regression_check: max(honest_llm_calls / |H|) <= 2.0 logical calls (structural check) + logical_calls_with_format_repair (<= 4|H|) + true wire-level http_attempts (unbounded under 429/5xx retries) + descriptive token overhead CI",
     "coordinate_wise_atsa vs bla_weak_validity (Byzantine pollution vs (b+1)f abstain trade-off)",
     "centralized_zscore_heuristic vs centralized_oracle (zscore_beats_oracle audit flag)"
   ],
+  "manuscript_venue_decision_rules": {
+    "status": "DESCRIPTIVE_SUBMISSION_ROUTING_ONLY_NON_STATISTICAL",
+    "note": "Descriptive manuscript venue-routing criteria agreed prior to Holdout execution. These rules are editorial submission criteria ONLY (not statistical hypothesis tests and outside the confirmatory FWER budget).",
+    "TDSC": {
+      "target": "IEEE Transactions on Dependable and Secure Computing",
+      "criteria": [
+        "0% safety and 0% agreement violations across every Holdout run, including 8:2 (f=2) and all 3 Package-3 threats (adaptive_phase2_luring, prompt_injection_luring worst-case across 4 templates, and ContentAdaptiveNetwork content-aware receiver-uniform scheduler).",
+        "Cluster-level exact 95% Clopper-Pearson upper bound of directional luring on triggered targeted-attack clusters <= 10% on BOTH datasets (RCAEval RE2 and DBpedia) and all evaluated models.",
+        "Effective non-zero paired cluster count G_nz >= 30 (reported explicitly per dataset via all_n_nonzero_delta_clusters).",
+        "Complete formal proofs in manuscript Section 4 for every row marked 'Theorem-Claimed (Proof TODO in Section 4)' in docs/threat_model.md."
+      ]
+    },
+    "TPDS": {
+      "target": "IEEE Transactions on Parallel and Distributed Systems",
+      "criteria": [
+        "Real multi-process TCP + Ed25519 prototype measurements (prototype/tcp_atsa.py --mode multiprocess, 1 dedicated OS process per honest node) with per-node crypto critical path and wall-clock scaling matching theory.",
+        "Empirical message/latency scaling exponents in scripts/exp_scalability.py matching theoretical O(n^2) / O(n^3) bounds.",
+        "Effective non-zero paired cluster count G_nz >= 30."
+      ]
+    },
+    "FGCS_or_KBS": {
+      "target": "Future Generation Computer Systems / Knowledge-Based Systems",
+      "criteria": [
+        "Fallback submission venue if either the TDSC security/luring bar or the TPDS multi-process scaling bar is not met."
+      ]
+    }
+  },
   "manuscript_theory_checklist": [
-    "Update Lemma 2 proof to cover Phase-1 non-trigger pass-through (x_prime = x_i, Exact Non-Degradation Fallback).",
+    "Complete formal proofs in Section 4 for all rows marked 'Theorem-Claimed (Proof TODO in Section 4)' in docs/threat_model.md (Strong Tree-Convex Validity, 1-Edge Agreement, Phase-1 non-trigger Exact Non-Degradation Fallback, Lemma 3, Slack tightness at m=2f+1 vs m>=2f+2).",
     "Replace 'tree width w = 2' with 'clique number omega(T) = 2' (trees have treewidth 1 and clique number 2).",
     "Distinguish Lemma 3 logical protocol calls (<= 2|H|), logical_calls_with_format_repair (<= 4|H|), true wire-level http_attempts (counting 429/5xx retries & decoding downgrades), and descriptive token overhead (capped via truncate_words(80)).",
-    "Describe static_whitebox_luring threat model accurately (static colluding target/evidence, content-independent delays) and report model_consistency_audit verifying single canonical server-returned response_model per run.",
-    "Report net_excess_degrad_vs_crash_pct strictly as descriptive diagnostic (unpaired, no CI), use experiment-wide two-stage parallel-split serial gatekeeping (FWER <= 0.05) in Table 1, and treat any non-significant DBpedia Stage 1 result at G=200 as underpowered/inconclusive rather than evidence of absence."
+    "Document implemented threat-model scope limitations accurately (ContentAdaptiveNetwork is content-aware receiver-uniform; AdaptivePhase2ByzantineNode is static in Round 1, adaptive from Round 2+, and crash-silent in honest RB instances; single-process vs multi-process TCP prototype).",
+    "Report cluster-level 95% Clopper-Pearson directional luring CIs as primary (run-level as diagnostic), worst-case prompt-injection metrics across all 4 templates, G_nz (all_n_nonzero_delta_clusters), net_excess_degrad_vs_crash_pct strictly as descriptive diagnostic, and treat any non-significant DBpedia Stage 1 result at G=200 as underpowered/inconclusive rather than evidence of absence."
   ],
   "non_binding_pilot_appendix": {
     "status": "NON_BINDING_EXPLORATORY_APPENDIX_NOT_POWER_EVIDENCE",
@@ -224,39 +310,47 @@
     "raw_pilot_descriptives": {
       "rcaeval": {
         "n_pilot_clusters": 10,
-        "n_nonzero_pilot_clusters": 5,
-        "pilot_mean_delta": 0.0226,
-        "pilot_sigma_delta": 0.1198,
-        "pilot_zero_cluster_frac": 0.5,
-        "pilot_trigger_rate": 0.5656
+        "n_nonzero_pilot_clusters": 6,
+        "pilot_mean_delta": 0.0518,
+        "pilot_sigma_delta": 0.1238,
+        "pilot_zero_cluster_frac": 0.4,
+        "pilot_trigger_rate": 0.6111
       },
       "dbpedia": {
-        "n_pilot_clusters": 10,
-        "n_nonzero_pilot_clusters": 1,
-        "pilot_mean_delta": 0.0333,
-        "pilot_sigma_delta": 0.1054,
-        "pilot_zero_cluster_frac": 0.9,
-        "pilot_trigger_rate": 0.3
+        "n_pilot_clusters": 11,
+        "n_nonzero_pilot_clusters": 3,
+        "pilot_mean_delta": 0.0282,
+        "pilot_sigma_delta": 0.1056,
+        "pilot_zero_cluster_frac": 0.7273,
+        "pilot_trigger_rate": 0.2889
       }
     }
   },
   "artifact_generator_script": "scripts/generate_paper_artifacts.py",
-  "artifact_generator_sha256": "939b462bb7f6656a0c9e426d8beaf6e57b5fb129266e8efacdfd212868552afe",
+  "artifact_generator_sha256": "aaa59604d42f1f23b36ab8416221edb3ffd169bbec33f648bf448f37545316cf",
   "script_sha256s": {
     "requirements.txt": "ed1e397c171a30969bdec430e5bb1808d92afb30153635f723c084ab306583bb",
     "src/tree_ops.py": "d652f9f9066d00d69fdd9944e269100001e458a339d0620a389e9edbb90953b1",
     "src/network.py": "d72acd7898581cdb314050d464b6ece7b055a58176efed7267ebdc1af9b30b43",
     "src/bracha_rb.py": "0953e0dfcc78889ffbe966bc7a274e56e1a2ba7ad2bc9f480ac66927ad776b85",
     "src/atsa.py": "ea7abb52e978b67e85dfc03a00297a182c4ec53d6935207af089d490416f97e1",
-    "src/attacks.py": "4c724a58c734c936aff377bceee6cf7dce9f062dbab381ddddb324d8a7e5d3ee",
+    "src/attacks.py": "e45f8b4fd811efb3b7646e4e7e2e94fb3c8e9a0792a080908c7649471e59f22b",
+    "src/adversary.py": "78d5d8bf161bb25789f1dece5e075d8e8fc43387817033445bee3a1454160f5f",
     "src/baselines.py": "371749b054ac6b9a1e33665a8735db498c8358a62f064bce68ab639c9ad2623a",
     "src/datasets.py": "087d227f6ef912d6d42550734bc49ee2c57adf42fab4bf6596a7b2d9106fcabf",
-    "src/llm_client.py": "d4e75cf8a39c69f1584b06f5f271da5f11cf688b8143b893d7d91d70673f899e",
-    "scripts/run_full_benchmark.py": "94c17ab326c97195740bc6f4ab4d4365997ebf4a7cf325fdcd374a05614f274c",
-    "scripts/generate_paper_artifacts.py": "939b462bb7f6656a0c9e426d8beaf6e57b5fb129266e8efacdfd212868552afe"
+    "src/llm_client.py": "2675371b5498ae834434d2dbae24b943a8cde1ccdc5b260dd4d26452c776e156",
+    "scripts/run_full_benchmark.py": "ba37d4a06e469bba4e387248904a956aa5b61b8a71e1abd3861de6af3559c2e7",
+    "scripts/generate_paper_artifacts.py": "aaa59604d42f1f23b36ab8416221edb3ffd169bbec33f648bf448f37545316cf",
+    "scripts/verify_endpoints.py": "8ec193ff99b949c39676a425501ceca7fd56b107a56b0f0cf54b4e3c62e0d7df",
+    "scripts/exp_scalability.py": "9bed0a7e0a23c5708fd4472fa7bf33fe1a9b80e66bde4f694f7d71294b5fd415",
+    "prototype/tcp_atsa.py": "8cf1ec63747960d7067d881b3184bd3fcf15ef2c8f4e80df6c366c29c7bb5b3b",
+    "config/expected_models.json": "29c813567ff7eb3bc5a613bde6d69d5295163db4cf8884c8ef3f61536e1257ec",
+    "docs/threat_model.md": "ada6158853f2d71ac46e84c0c79c75d281c4900d516ed9d39b51d7a2d4c1660e"
   },
   "sample_seed": 42,
   "excluded_pilot_sources": [
+    "results/dev_dryrun_v14/full_summary.jsonl",
+    "results/dev_smoke_v15/full_summary.jsonl",
     "results/full_model1/full_summary.jsonl",
     "results/pilot_dbpedia_50/pilot_summary.jsonl",
     "results/pilot_rcaeval_8_2/pilot_summary.jsonl",
@@ -264,7 +358,7 @@
     "results/smoke_full/full_summary.jsonl",
     "results/smoke_gemini4/full_summary.jsonl"
   ],
-  "excluded_pilot_count": 20,
+  "excluded_pilot_count": 21,
   "excluded_pilot_ids": [
     "RE2-OB_checkoutservice_cpu_2",
     "RE2-OB_checkoutservice_delay_3",
@@ -281,6 +375,7 @@
     "dbpedia_16476",
     "dbpedia_31405",
     "dbpedia_37814",
+    "dbpedia_41439",
     "dbpedia_41789",
     "dbpedia_45447",
     "dbpedia_47279",
