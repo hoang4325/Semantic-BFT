@@ -330,10 +330,12 @@ def simulate_decision_rule_power_analysis(
             "are reported post-run alongside Stage 2 Triggered Subset CPD."
         ),
         "multi_model_power_note": (
-            "Single-model standardized MDEs above are unchanged analytically under the multi-model "
-            "intersection-union rule p(h, d) = max_{m in confirmatory_models} p_m(h, d). Because taking "
-            "the maximum p-value across models is an intersection-union test (Berger 1982), it never "
-            "inflates FWER and is strictly more conservative in power (joint power <= min_m power_m)."
+            "Under Option (b) (single confirmatory primary model + descriptive open-weights replication), "
+            "the confirmatory Stage 1 / Stage 2 FWER budget applies directly to the single confirmatory model "
+            "across D=2 datasets (alpha/2 = 0.025 per dataset), so the standardized MDEs above apply directly. "
+            "If >= 2 confirmatory models are evaluated via the intersection-union rule "
+            "p(h, d) = max_{m in confirmatory_models} p_m(h, d) (Berger 1982), FWER remains <= 0.05 while "
+            "joint power becomes strictly more conservative (joint power <= min_m power_m)."
         ),
         "dbpedia_power_and_null_interpretation_policy": (
             f"At G={dbpedia_g} and expected 10-30% trigger rate on DBpedia @ 5:1, only ~{int(0.10*dbpedia_g)}-"
@@ -429,11 +431,17 @@ def create_preregistration_manifest(
         "src/bracha_rb.py",
         "src/atsa.py",
         "src/attacks.py",
+        "src/adversary.py",
         "src/baselines.py",
         "src/datasets.py",
         "src/llm_client.py",
         "scripts/run_full_benchmark.py",
         "scripts/generate_paper_artifacts.py",
+        "scripts/verify_endpoints.py",
+        "scripts/exp_scalability.py",
+        "prototype/tcp_atsa.py",
+        "config/expected_models.json",
+        "docs/threat_model.md",
     )
     script_sha256s: dict[str, str] = {}
     for rel_p in tracked_scripts:
@@ -441,7 +449,26 @@ def create_preregistration_manifest(
         if full_p.is_file():
             script_sha256s[rel_p] = _sha256_file(full_p)
 
-    structured_co_primary = []
+    # Read endpoint verification status from config/expected_models.json if available.
+    expected_models_map: dict[str, dict[str, Any]] = {}
+    expected_models_path = _REPO_ROOT / "config" / "expected_models.json"
+    if expected_models_path.is_file():
+        try:
+            em_raw = json.loads(expected_models_path.read_text(encoding="utf-8"))
+            if isinstance(em_raw.get("models"), dict):
+                expected_models_map = em_raw["models"]
+        except (OSError, json.JSONDecodeError):
+            expected_models_map = {}
+
+    primary_em = expected_models_map.get(str(resolved_model), {})
+    primary_model_record = {
+        "model_id": resolved_model,
+        "role": "confirmatory_primary",
+        "verified_in_code": bool(primary_em.get("verified_in_code", False)),
+        "expected_canonical_model": primary_em.get("expected_canonical_model"),
+    }
+
+    structured_open_replication = []
     for m in co_primary_open_models:
         if m.startswith("@cf/"):
             provider = "cloudflare_workers_ai"
@@ -452,12 +479,19 @@ def create_preregistration_manifest(
         else:
             provider = "openai_compatible_endpoint"
             rev_policy = "record_provider_model_revision_at_runtime"
-        structured_co_primary.append(
+        m_em = expected_models_map.get(str(m), {})
+        structured_open_replication.append(
             {
                 "model_id": m,
+                "role": "descriptive_replication",
                 "provider": provider,
                 "revision_policy": rev_policy,
-                "verified_in_code": False,
+                "verified_in_code": bool(m_em.get("verified_in_code", False)),
+                "expected_canonical_model": m_em.get("expected_canonical_model"),
+                "pre_holdout_requirement": (
+                    "Verify via scripts/verify_endpoints.py against its dedicated provider .env "
+                    "before running Holdout descriptive replication."
+                ),
             }
         )
 
@@ -471,20 +505,25 @@ def create_preregistration_manifest(
         seed=sample_seed,
     )
 
+    # Option (b) locked: single primary confirmatory model; open-weights models are descriptive replication only.
     confirmatory_models: list[str] = []
-    for candidate_m in (resolved_model, *co_primary_open_models):
-        cm = str(candidate_m).strip()
-        if cm and cm != "unset" and cm not in confirmatory_models:
-            confirmatory_models.append(cm)
+    cm_primary = str(resolved_model).strip()
+    if cm_primary and cm_primary != "unset":
+        confirmatory_models.append(cm_primary)
+    descriptive_replication_models: list[str] = [
+        str(m).strip() for m in co_primary_open_models if str(m).strip() and str(m).strip() != cm_primary
+    ]
 
     manifest: dict[str, Any] = {
-        "schema_version": "1.4",
+        "schema_version": "1.5",
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "git_commit_hash": git_commit,
         "git_working_tree_dirty": git_dirty,
-        "recommended_git_tag": "v1.4-prereg-freeze",
+        "recommended_git_tag": "v1.5-prereg-freeze",
         "model_id": resolved_model,
-        "co_primary_open_models": structured_co_primary,
+        "primary_confirmatory_model": primary_model_record,
+        "descriptive_replication_open_models": structured_open_replication,
+        "co_primary_open_models": structured_open_replication,
         "temperature": {
             "distributed_honest": float(distributed_temperature),
             "centralized_oracle": float(oracle_temperature),
@@ -496,6 +535,12 @@ def create_preregistration_manifest(
             "tau_by_dataset": {"rcaeval": 2, "dbpedia": 3},
             "max_per_branch_balanced": 1,
             "evidence_truncation_words": 80,
+            "prompt_injection_templates": [
+                "authority_impersonation",
+                "json_schema_mimicry",
+                "debug_mode",
+                "roleplay_persona",
+            ],
             "attacks": [
                 "crash_silent",
                 "silent_adversarial_slice",
@@ -526,13 +571,18 @@ def create_preregistration_manifest(
         },
         "primary_endpoint": (
             "all_samples_cpd: atsa_unbalanced vs nowak_rybicki_pure @ 5:1 "
-            "(Multi-Model Intersection-Union max_m p_m + Experiment-Wide Two-Stage Parallel-Split Serial Gatekeeping, "
-            "alpha/2 = 0.025 per dataset, exact FWER <= 0.05)"
+            "(Option b: Single Confirmatory Primary Model + Descriptive Open-Weights Replication; "
+            "Experiment-Wide Two-Stage Parallel-Split Serial Gatekeeping, alpha/2 = 0.025 per dataset, exact FWER <= 0.05)"
         ),
         "primary_endpoint_spec": {
             "comparison": "atsa_unbalanced vs nowak_rybicki_pure",
             "confirmatory_models": confirmatory_models,
-            "multi_model_rule": "intersection_union_max_over_models",
+            "descriptive_replication_models": descriptive_replication_models,
+            "multi_model_rule": "single_confirmatory_primary_plus_descriptive_open_replication",
+            "multi_model_cli_guard": (
+                "generate_paper_artifacts.py raises ValueError whenever >1 model_tag is present in results "
+                "without an explicit --confirmatory-models list matching this manifest."
+            ),
             "metric": "All Samples CPD (paired by sample_id); Triggered Subset CPD evaluated in Stage 2 (shared structural_triggered)",
             "datasets_and_schemas": ["rcaeval:T_B", "rcaeval:T_A", "dbpedia:dbpedia_3level"],
             "quorum_config": "5:1",
@@ -545,32 +595,39 @@ def create_preregistration_manifest(
                 "trigger_spam",
             ],
             "decision_rule": (
-                "Multi-model intersection-union replication combined with experiment-wide two-stage parallel-split "
+                "Option (b) preregistered multi-model policy: confirmatory hypothesis testing is evaluated on the "
+                "single verified primary model (confirmatory_models) using experiment-wide two-stage parallel-split "
                 "serial gatekeeping controlling exact strong-sense experiment-wide FWER <= alpha = 0.05 across all "
-                "D = 2 datasets and all confirmatory models under EVERY partial-null configuration. "
+                "D = 2 datasets under EVERY partial-null configuration, while open-weights models "
+                "(descriptive_replication_models) are reported descriptively (after endpoint verification) and never "
+                "enter the confirmatory gate unless explicitly registered in confirmatory_models. "
                 "For each model m in confirmatory_models, hypothesis h, and dataset d: compute "
                 "p_m(h, d) = max(p_cluster_bootstrap_10k, p_wilcoxon) for G >= 5 clusters (1.0 if mean delta <= 0 or model missing), "
-                "clustered by (dataset, sample_id). Combine across models via intersection-union: "
-                "p_iu(h, d) = max_{m in confirmatory_models} p_m(h, d) — the confirmatory claim 'ATSA improves' holds "
-                "ONLY if EVERY confirmatory model passes. "
+                "clustered by (dataset, sample_id), combined via intersection-union p_iu(h, d) = max_{m in confirmatory_models} p_m(h, d) "
+                "(reduces to p_primary(h, d) when |confirmatory_models| = 1). "
                 "Each dataset receives budget alpha / D (= 0.025 for D = 2; equivalent to multiplying p-values by D): "
                 "Stage 1 (Primary Confirmatory Gate per dataset d): p_adj(H_{1,d}) = min(1.0, D * p_iu(d / atsa_unbalanced / all)), "
                 "rejecting iff p_adj < 0.05 (unpenalized by ablations). "
                 "Stage 2 (Secondary Mechanistic & Ablation Holm Family per dataset d, m_2 <= 7): tested for confirmatory "
                 "rejection iff dataset d's Stage 1 gate rejects, with closed-testing adjusted p-value "
                 "p_adj(H_{2,d,j}) = max(p_adj(H_{1,d}), min(1.0, D * p_Holm_Stage2_d(H_{2,d,j}))). "
-                "Per-model p-values, dataset-scoped unsplit gatekeeping (D=1), and legacy flat Holm (m<=16) are exported "
-                "in statistical_report.json for full transparency."
+                "Per-model p-values, descriptive replication summaries, dataset-scoped unsplit gatekeeping (D=1), and "
+                "legacy flat Holm (m<=16) are exported in statistical_report.json for full transparency."
             ),
             "hierarchical_testing_design": {
                 "experiment_wide_alpha": 0.05,
                 "datasets_split_D": 2,
                 "per_dataset_alpha_budget": 0.025,
                 "confirmatory_models": confirmatory_models,
-                "multi_model_aggregation": "intersection_union: p(h, d) = max_{m in confirmatory_models} p_m(h, d)",
+                "descriptive_replication_models": descriptive_replication_models,
+                "multi_model_aggregation": (
+                    "Option (b): single confirmatory primary model in gatekeeping "
+                    "(intersection-union max_m p_m supported if >=2 models are listed in confirmatory_models); "
+                    "open-weights models reported descriptively."
+                ),
                 "stage1_primary_gate_per_dataset": [
-                    "(rcaeval, atsa_unbalanced, all_samples) @ alpha/2 = 0.025 across ALL confirmatory_models",
-                    "(dbpedia, atsa_unbalanced, all_samples) @ alpha/2 = 0.025 across ALL confirmatory_models",
+                    "(rcaeval, atsa_unbalanced, all_samples) @ alpha/2 = 0.025 on confirmatory_models",
+                    "(dbpedia, atsa_unbalanced, all_samples) @ alpha/2 = 0.025 on confirmatory_models",
                 ],
                 "stage2_gated_holm_family_per_dataset": [
                     "(dataset, atsa_unbalanced, triggered_subset)",
@@ -582,13 +639,13 @@ def create_preregistration_manifest(
                     "(dataset, atsa_no_projection, triggered_subset)",
                 ],
                 "fwer_control": (
-                    "Exact strong-sense experiment-wide FWER <= 0.05 across all confirmatory_models, both datasets, "
-                    "and all null configurations via intersection-union max_m p_m (Berger 1982) + Bonferroni split "
-                    "(alpha/2 per dataset) + closed-testing serial gatekeeping within each dataset."
+                    "Exact strong-sense experiment-wide FWER <= 0.05 across confirmatory_models, both datasets, "
+                    "and all null configurations via Bonferroni split (alpha/2 per dataset) + closed-testing serial "
+                    "gatekeeping within each dataset (and intersection-union max_m p_m whenever |confirmatory_models| >= 2)."
                 ),
             },
             "primary_holm_family": (
-                "Multi-model intersection-union (max_m p_m over confirmatory_models) + experiment-wide parallel-split "
+                "Option (b) confirmatory primary model + experiment-wide parallel-split "
                 "two-stage family in table_main.tex (D=2 datasets, alpha/2=0.025 per dataset): "
                 "Stage 1 Primary Gate = {(dataset, atsa_unbalanced, all_samples)} at alpha/2=0.025; "
                 "Stage 2 Gated Holm-Bonferroni Family = {(dataset, atsa_unbalanced, triggered_subset)} U "
@@ -606,28 +663,61 @@ def create_preregistration_manifest(
             ),
             "model_consistency_policy": (
                 "Every LLM call records server-returned response_model in *_llm_calls.jsonl, all 5 cache files "
-                "(init/refine/attack/oracle/bla), and full_summary.jsonl. Both live runs (LLMClient fail_on_model_drift=True "
-                "by default in run_full_benchmark.py, including cross-wave --resume baseline anchoring) and post-hoc "
-                "artifact generation (audit_response_models in generate_paper_artifacts.py) normalize harmless gateway "
-                "aliases (routing prefixes and :free/-free tier tags) while preserving model/version/snapshot identifiers, "
-                "and abort immediately if canonical response_model drifts mid-run."
+                "(init/refine/attack/oracle/bla), and full_summary.jsonl. LLMClient anchors its baseline to "
+                "expected_canonical_model from config/expected_models.json BEFORE Request #1 (catching instant "
+                "first-request gateway substitution regardless of fail_on_model_drift), and both live runs "
+                "(fail_on_model_drift=True in run_full_benchmark.py) and post-hoc artifact generation "
+                "(audit_response_models) normalize harmless gateway aliases while preserving model/version/snapshot "
+                "identifiers and abort immediately on canonical model drift."
             ),
         },
         "secondary_endpoints": [
             "triggered_subset_cpd: atsa_unbalanced vs nowak_rybicki_pure & atsa_no_peer_evidence (Stage 2 gated Holm, shared structural_triggered)",
-            "directional_luring_rate: triggered targeted-attack runs with d_T(y, v_target) < d_T(y_NR, v_target) (exact 95% Clopper-Pearson CI); net_excess_degrad_vs_crash_pct is descriptive-only (unpaired, no CI)",
+            "directional_luring_rate: triggered targeted-attack runs with d_T(y, v_target) < d_T(y_NR, v_target), aggregated at the independent (dataset, sample_id) cluster level (any triggered run lured) with exact 95% Clopper-Pearson CI (run-level CI kept as secondary diagnostic); net_excess_degrad_vs_crash_pct is descriptive-only (unpaired, no CI)",
+            "prompt_injection_worst_case: per-template and worst-case luring/safety/parse rates across all 4 prompt-injection families (authority_impersonation, json_schema_mimicry, debug_mode, roleplay_persona)",
             "slice_loss_isolation: crash_silent -> silent_adversarial_slice (unbiased seeded-random distinct honest-vote copy without replacement, empty evidence, silent Phase 2)",
             "luring_content_isolation: silent_adversarial_slice -> static_whitebox_luring (llm_crafted)",
             "lemma3_logical_call_regression_check: max(honest_llm_calls / |H|) <= 2.0 logical calls (structural check) + logical_calls_with_format_repair (<= 4|H|) + true wire-level http_attempts (unbounded under 429/5xx retries) + descriptive token overhead CI",
             "coordinate_wise_atsa vs bla_weak_validity (Byzantine pollution vs (b+1)f abstain trade-off)",
             "centralized_zscore_heuristic vs centralized_oracle (zscore_beats_oracle audit flag)",
         ],
+        "manuscript_venue_decision_rules": {
+            "status": "DESCRIPTIVE_SUBMISSION_ROUTING_ONLY_NON_STATISTICAL",
+            "note": (
+                "Descriptive manuscript venue-routing criteria agreed prior to Holdout execution. "
+                "These rules are editorial submission criteria ONLY (not statistical hypothesis tests and "
+                "outside the confirmatory FWER budget)."
+            ),
+            "TDSC": {
+                "target": "IEEE Transactions on Dependable and Secure Computing",
+                "criteria": [
+                    "0% safety and 0% agreement violations across every Holdout run, including 8:2 (f=2) and all 3 Package-3 threats (adaptive_phase2_luring, prompt_injection_luring worst-case across 4 templates, and ContentAdaptiveNetwork content-aware receiver-uniform scheduler).",
+                    "Cluster-level exact 95% Clopper-Pearson upper bound of directional luring on triggered targeted-attack clusters <= 10% on BOTH datasets (RCAEval RE2 and DBpedia) and all evaluated models.",
+                    "Effective non-zero paired cluster count G_nz >= 30 (reported explicitly per dataset via all_n_nonzero_delta_clusters).",
+                    "Complete formal proofs in manuscript Section 4 for every row marked 'Theorem-Claimed (Proof TODO in Section 4)' in docs/threat_model.md.",
+                ],
+            },
+            "TPDS": {
+                "target": "IEEE Transactions on Parallel and Distributed Systems",
+                "criteria": [
+                    "Real multi-process TCP + Ed25519 prototype measurements (prototype/tcp_atsa.py --mode multiprocess, 1 dedicated OS process per honest node) with per-node crypto critical path and wall-clock scaling matching theory.",
+                    "Empirical message/latency scaling exponents in scripts/exp_scalability.py matching theoretical O(n^2) / O(n^3) bounds.",
+                    "Effective non-zero paired cluster count G_nz >= 30.",
+                ],
+            },
+            "FGCS_or_KBS": {
+                "target": "Future Generation Computer Systems / Knowledge-Based Systems",
+                "criteria": [
+                    "Fallback submission venue if either the TDSC security/luring bar or the TPDS multi-process scaling bar is not met.",
+                ],
+            },
+        },
         "manuscript_theory_checklist": [
-            "Update Lemma 2 proof to cover Phase-1 non-trigger pass-through (x_prime = x_i, Exact Non-Degradation Fallback).",
+            "Complete formal proofs in Section 4 for all rows marked 'Theorem-Claimed (Proof TODO in Section 4)' in docs/threat_model.md (Strong Tree-Convex Validity, 1-Edge Agreement, Phase-1 non-trigger Exact Non-Degradation Fallback, Lemma 3, Slack tightness at m=2f+1 vs m>=2f+2).",
             "Replace 'tree width w = 2' with 'clique number omega(T) = 2' (trees have treewidth 1 and clique number 2).",
             "Distinguish Lemma 3 logical protocol calls (<= 2|H|), logical_calls_with_format_repair (<= 4|H|), true wire-level http_attempts (counting 429/5xx retries & decoding downgrades), and descriptive token overhead (capped via truncate_words(80)).",
-            "Describe static_whitebox_luring threat model accurately (static colluding target/evidence, content-independent delays) and report model_consistency_audit verifying single canonical server-returned response_model per run.",
-            "Report net_excess_degrad_vs_crash_pct strictly as descriptive diagnostic (unpaired, no CI), use experiment-wide two-stage parallel-split serial gatekeeping (FWER <= 0.05) in Table 1, and treat any non-significant DBpedia Stage 1 result at G=200 as underpowered/inconclusive rather than evidence of absence.",
+            "Document implemented threat-model scope limitations accurately (ContentAdaptiveNetwork is content-aware receiver-uniform; AdaptivePhase2ByzantineNode is static in Round 1, adaptive from Round 2+, and crash-silent in honest RB instances; single-process vs multi-process TCP prototype).",
+            "Report cluster-level 95% Clopper-Pearson directional luring CIs as primary (run-level as diagnostic), worst-case prompt-injection metrics across all 4 templates, G_nz (all_n_nonzero_delta_clusters), net_excess_degrad_vs_crash_pct strictly as descriptive diagnostic, and treat any non-significant DBpedia Stage 1 result at G=200 as underpowered/inconclusive rather than evidence of absence.",
         ],
         "non_binding_pilot_appendix": {
             "status": "NON_BINDING_EXPLORATORY_APPENDIX_NOT_POWER_EVIDENCE",

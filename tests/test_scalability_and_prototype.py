@@ -6,7 +6,11 @@ import asyncio
 import json
 from pathlib import Path
 
-from prototype.tcp_atsa import TcpNetworkAdapter, run_tcp_atsa_benchmark
+from prototype.tcp_atsa import (
+    TcpNetworkAdapter,
+    run_multiprocess_tcp_atsa,
+    run_tcp_atsa_benchmark,
+)
 from scripts.exp_scalability import fit_log_log_exponent, run_scalability_experiment
 
 
@@ -65,9 +69,11 @@ def test_tcp_ed25519_prototype_reuses_core_honest_node_and_rejects_forged_sigs()
     assert adapter.verify_envelope(1, body, valid_sig) is False  # wrong sender pubkey
     assert adapter.forged_rejected == 2
 
-    # 2. Run real localhost TCP + Ed25519 ATSA at n=5, f=1 and n=7, f=1
+    # 2. Run real localhost TCP + Ed25519 ATSA at n=5, f=1 and n=7, f=1 (single-process mode)
     for n, f in ((5, 1), (7, 1)):
         res = asyncio.run(run_tcp_atsa_benchmark(n=n, f=f, injected_delay_ms=1.0, enable_ed25519=True))
+        assert res["execution_mode"] == "single_process_serialized_crypto"
+        assert res["num_os_processes"] == 1
         assert res["all_decided"] is True
         assert res["safety_viol"] is False
         assert res["agree_viol"] is False
@@ -75,3 +81,19 @@ def test_tcp_ed25519_prototype_reuses_core_honest_node_and_rejects_forged_sigs()
         assert res["ed25519_sign_count"] == res["messages_sent"]
         assert res["ed25519_verify_count"] >= res["messages_delivered"]
         assert res["bytes_sent_tcp"] > 0
+
+
+def test_multiprocess_tcp_ed25519_prototype() -> None:
+    """Verify TRUE 1-OS-process-per-node TCP + Ed25519 ATSA prototype achieves safety & agreement."""
+    res = run_multiprocess_tcp_atsa(n=5, f=1, injected_delay_ms=1.0, enable_ed25519=True, seed=42)
+    assert res["execution_mode"] == "multiprocess_distributed"
+    assert res["num_os_processes"] == 4
+    assert res["all_decided"] is True
+    assert res["safety_viol"] is False
+    assert res["agree_viol"] is False
+    assert res["wall_clock_sec"] > 0.0
+    assert res["messages_sent"] > 0
+    assert res["bytes_sent_tcp"] > 0
+    assert res["ed25519_sign_count"] == res["messages_sent"]
+    assert res["ed25519_verify_count"] >= res["messages_delivered"]
+    assert res["ed25519_max_node_crypto_ms"] <= res["ed25519_sum_crypto_ms"] + 1e-6

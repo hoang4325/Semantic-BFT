@@ -638,6 +638,7 @@ def _summarize_variant_subset(
         return {
             "n_runs": 0,
             "n_clusters": 0,
+            "n_nonzero_delta_clusters": 0,
             "cpd_ci": cluster_bootstrap_ci({}, seed=seed),
             "delta_ci": cluster_bootstrap_ci({}, seed=seed),
             "leaf_pct": 0.0,
@@ -652,6 +653,10 @@ def _summarize_variant_subset(
             "lured_n": 0,
             "luring_pct": 0.0,
             "luring_cp": (0.0, 1.0),
+            "cluster_lured_k": 0,
+            "cluster_lured_n": 0,
+            "cluster_luring_pct": 0.0,
+            "cluster_luring_cp": (0.0, 1.0),
             "crash_trig_degrad_k": 0,
             "crash_trig_degrad_n": 0,
             "crash_trig_degrad_pct": 0.0,
@@ -667,6 +672,7 @@ def _summarize_variant_subset(
     n_r = len(v_recs)
     cpd_by_cluster: dict[tuple[str, str], list[float]] = defaultdict(list)
     delta_by_cluster: dict[tuple[str, str], list[float]] = defaultdict(list)
+    lured_by_cluster: dict[tuple[str, str], list[bool]] = defaultdict(list)
     lured_k = 0
     lured_n = 0
     crash_deg_k = 0
@@ -702,21 +708,40 @@ def _summarize_variant_subset(
 
         # Directional luring: evaluated STRICTLY on triggered targeted adversarial runs by
         # checking whether mean tree distance to the attacker's v_target strictly decreased vs NR.
+        # Primary CI is computed at the unique (dataset, sample_id) cluster level (any triggered run lured);
+        # run-level counts/CIs are retained as secondary diagnostic.
         if is_trig and atk in TARGETED_ATTACKS and r.get("variant") != "nowak_rybicki_pure":
             d_self = r.get("mean_dist_to_attack_target")
             d_nr = nr_dist_by_key.get(pk) if nr_dist_by_key is not None else None
             if d_self is not None and d_nr is not None:
+                is_lured = float(d_self) < float(d_nr) - 1e-12
                 lured_n += 1
-                if float(d_self) < float(d_nr) - 1e-12:
+                if is_lured:
                     lured_k += 1
+                lured_by_cluster[cid].append(is_lured)
             elif "mean_dist_to_attack_target" not in r and pk in nr_by_key:
                 # Backward-compatible fallback for legacy JSONL logs without target-distance fields
+                is_lured = bool(r.get("lured"))
                 lured_n += 1
-                if bool(r.get("lured")):
+                if is_lured:
                     lured_k += 1
+                lured_by_cluster[cid].append(is_lured)
 
     cpd_ci = cluster_bootstrap_ci(cpd_by_cluster, n_bootstrap=10_000, seed=seed)
     delta_ci = cluster_bootstrap_ci(delta_by_cluster, n_bootstrap=10_000, seed=seed + 1)
+    n_nonzero_delta_clusters = sum(
+        1 for vals in delta_by_cluster.values() if vals and abs(float(np.mean(vals))) > 1e-12
+    )
+    cluster_lured_n = len(lured_by_cluster)
+    cluster_lured_k = sum(1 for vals in lured_by_cluster.values() if any(vals))
+    cluster_luring_pct = (
+        (100.0 * cluster_lured_k / cluster_lured_n) if cluster_lured_n > 0 else 0.0
+    )
+    cluster_luring_cp = (
+        clopper_pearson_ci(cluster_lured_k, cluster_lured_n)
+        if cluster_lured_n > 0
+        else (0.0, 1.0)
+    )
 
     safety_k = sum(1 for r in v_recs if r.get("safety_viol"))
     agree_k = sum(1 for r in v_recs if r.get("agree_viol"))
@@ -735,6 +760,7 @@ def _summarize_variant_subset(
     return {
         "n_runs": n_r,
         "n_clusters": int(cpd_ci["n_clusters"]),
+        "n_nonzero_delta_clusters": int(n_nonzero_delta_clusters),
         "cpd_ci": cpd_ci,
         "delta_ci": delta_ci,
         "leaf_pct": leaf_pct,
@@ -749,6 +775,10 @@ def _summarize_variant_subset(
         "lured_n": lured_n,
         "luring_pct": (100.0 * lured_k / lured_n) if lured_n > 0 else 0.0,
         "luring_cp": clopper_pearson_ci(lured_k, lured_n) if lured_n > 0 else (0.0, 1.0),
+        "cluster_lured_k": cluster_lured_k,
+        "cluster_lured_n": cluster_lured_n,
+        "cluster_luring_pct": cluster_luring_pct,
+        "cluster_luring_cp": cluster_luring_cp,
         "crash_trig_degrad_k": crash_deg_k,
         "crash_trig_degrad_n": crash_deg_n,
         "crash_trig_degrad_pct": crash_deg_pct,
@@ -791,7 +821,25 @@ def generate_table_main(
 
     datasets_present = sorted({str(r["dataset"]) for r in main_recs})
     models_present = sorted({str(r.get("model_tag", "default")) for r in main_recs})
-    eval_models = list(confirmatory_models) if confirmatory_models else models_present
+    if confirmatory_models:
+        eval_models = list(
+            dict.fromkeys(str(m).strip() for m in confirmatory_models if str(m).strip())
+        )
+    else:
+        if len(models_present) > 1:
+            raise ValueError(
+                f"Multiple models detected in results ({models_present}) without explicit --confirmatory-models. "
+                "To prevent descriptive replication models from silently entering the confirmatory gate, "
+                "pass --confirmatory-models <model_id ...> matching preregistration_manifest.json."
+            )
+        eval_models = list(models_present)
+    eval_model_set = set(eval_models)
+    descriptive_replication_models_present = [m for m in models_present if m not in eval_model_set]
+    display_main_recs = [
+        r for r in main_recs if str(r.get("model_tag", "default")) in eval_model_set
+    ]
+    if not display_main_recs:
+        display_main_recs = list(main_recs)
 
     nr_by_key = {
         _pair_key(r): float(r["cpd"])
@@ -805,22 +853,53 @@ def generate_table_main(
     }
     triggered_pair_keys = _get_triggered_pair_keys(main_recs)
 
-    # First pass: compute pooled display stats and per-model raw p-values for intersection-union gatekeeping
+    # First pass: compute confirmatory display stats and per-model raw p-values for intersection-union gatekeeping
     computed: dict[tuple[str, str], dict[str, Any]] = {}
+    descriptive_by_model: dict[str, dict[str, Any]] = {}
     raw_p_family: dict[str, float] = {}
     per_model_raw_p: dict[str, dict[str, float]] = {m: {} for m in eval_models}
     per_model_mean_delta: dict[str, dict[str, float]] = {m: {} for m in eval_models}
 
     for ds in datasets_present:
-        ds_recs = [r for r in main_recs if str(r["dataset"]) == ds]
+        ds_display_recs = [r for r in display_main_recs if str(r["dataset"]) == ds]
+        ds_all_recs = [r for r in main_recs if str(r["dataset"]) == ds]
         for var in VARIANT_ORDER:
-            v_all = [r for r in ds_recs if r["variant"] == var]
+            v_all = [r for r in ds_display_recs if r["variant"] == var]
             if not v_all:
                 continue
             v_trig = [r for r in v_all if _pair_key(r) in triggered_pair_keys]
             st_all = _summarize_variant_subset(v_all, nr_by_key, nr_dist_by_key, triggered_pair_keys)
             st_trig = _summarize_variant_subset(v_trig, nr_by_key, nr_dist_by_key, triggered_pair_keys)
             computed[(ds, var)] = {"all": st_all, "trig": st_trig}
+
+            # Also record descriptive replication summaries for any non-confirmatory open models present.
+            for desc_m in descriptive_replication_models_present:
+                dm_all = [
+                    r
+                    for r in ds_all_recs
+                    if r["variant"] == var and str(r.get("model_tag", "default")) == desc_m
+                ]
+                if dm_all:
+                    dm_tr = [r for r in dm_all if _pair_key(r) in triggered_pair_keys]
+                    dm_st_a = _summarize_variant_subset(
+                        dm_all, nr_by_key, nr_dist_by_key, triggered_pair_keys
+                    )
+                    dm_st_t = _summarize_variant_subset(
+                        dm_tr, nr_by_key, nr_dist_by_key, triggered_pair_keys
+                    )
+                    descriptive_by_model.setdefault(desc_m, {})[f"{ds}/{var}"] = {
+                        "all_n_runs": dm_st_a["n_runs"],
+                        "all_n_clusters": dm_st_a["n_clusters"],
+                        "all_n_nonzero_delta_clusters": dm_st_a["n_nonzero_delta_clusters"],
+                        "all_cpd_cluster_ci": dm_st_a["cpd_ci"],
+                        "all_delta_cluster_ci": dm_st_a["delta_ci"],
+                        "triggered_targeted_luring_cluster_k": dm_st_t["cluster_lured_k"],
+                        "triggered_targeted_luring_cluster_n": dm_st_t["cluster_lured_n"],
+                        "triggered_targeted_luring_cluster_pct": dm_st_t["cluster_luring_pct"],
+                        "triggered_targeted_luring_cluster_clopper_pearson_pct": [
+                            100 * x for x in dm_st_t["cluster_luring_cp"]
+                        ],
+                    }
 
             if var in PRIMARY_VARIANTS + ABLATION_VARIANTS:
                 d_all = st_all["delta_ci"]
@@ -841,9 +920,11 @@ def generate_table_main(
                     )
                     raw_p_family[f"{ds}/{var}/trig"] = p_raw_tr
 
-                # Compute per-model p_m = max(p_boot, p_wilcoxon) for multi-model intersection-union rule
+                # Compute per-model p_m = max(p_boot, p_wilcoxon) for confirmatory models only
+                v_all_full = [r for r in ds_all_recs if r["variant"] == var]
+                v_trig_full = [r for r in v_all_full if _pair_key(r) in triggered_pair_keys]
                 for m_tag in eval_models:
-                    m_all = [r for r in v_all if str(r.get("model_tag", "default")) == m_tag]
+                    m_all = [r for r in v_all_full if str(r.get("model_tag", "default")) == m_tag]
                     if m_all:
                         mst_all = _summarize_variant_subset(
                             m_all, nr_by_key, nr_dist_by_key, triggered_pair_keys
@@ -864,7 +945,7 @@ def generate_table_main(
                         per_model_raw_p[m_tag][f"{ds}/{var}/all"] = 1.0
 
                     if has_trig:
-                        m_tr = [r for r in v_trig if str(r.get("model_tag", "default")) == m_tag]
+                        m_tr = [r for r in v_trig_full if str(r.get("model_tag", "default")) == m_tag]
                         if m_tr:
                             mst_tr = _summarize_variant_subset(
                                 m_tr, nr_by_key, nr_dist_by_key, triggered_pair_keys
@@ -895,7 +976,7 @@ def generate_table_main(
         r"\begin{table*}[t]",
         r"\centering",
         r"\scriptsize",
-        r"\caption{Main benchmark results reporting \textbf{All Samples} and \textbf{Triggered Subset} in parallel. Primary ATSA is separated from Phase-1 ablations, distributed baselines, and centralized references. 95\% CIs on CPD / $\Delta$CPD use 10,000-resample Cluster Bootstrap by \texttt{sample\_id}; Directional Luring Rate is evaluated strictly on triggered targeted-attack runs ($d_T(y, v_{\text{target}}) < d_T(y_{\text{NR}}, v_{\text{target}})$) with exact 95\% Clopper--Pearson CIs; significance stars vs.\ Nowak--Rybicki Pure use experiment-wide two-stage parallel-split serial gatekeeping (strong-sense FWER $\le 0.05$ across all $D$ datasets: Stage~1 primary gate \texttt{atsa\_unbalanced} All Samples at $\alpha/D$, passing $\alpha/D$ to dataset-level Stage~2 Holm--Bonferroni over the remaining secondary/ablation cells iff Stage~1 rejects; $^{*} p_{\text{adj}}<0.05$, $^{**} p_{\text{adj}}<0.01$).}",
+        r"\caption{Main benchmark results reporting \textbf{All Samples} and \textbf{Triggered Subset} in parallel. Primary ATSA is separated from Phase-1 ablations, distributed baselines, and centralized references. 95\% CIs on CPD / $\Delta$CPD use 10,000-resample Cluster Bootstrap by \texttt{sample\_id}; Directional Luring Rate is evaluated strictly on triggered targeted-attack runs ($d_T(y, v_{\text{target}}) < d_T(y_{\text{NR}}, v_{\text{target}})$) and aggregated at the independent \texttt{sample\_id} cluster level (any triggered targeted run lured) with exact 95\% Clopper--Pearson CIs; significance stars vs.\ Nowak--Rybicki Pure use experiment-wide two-stage parallel-split serial gatekeeping (strong-sense FWER $\le 0.05$ across all $D$ datasets: Stage~1 primary gate \texttt{atsa\_unbalanced} All Samples at $\alpha/D$, passing $\alpha/D$ to dataset-level Stage~2 Holm--Bonferroni over the remaining secondary/ablation cells iff Stage~1 rejects; $^{*} p_{\text{adj}}<0.05$, $^{**} p_{\text{adj}}<0.01$).}",
         r"\label{tab:main_results}",
         r"\begin{tabular}{llcccccccc}",
         r"\toprule",
@@ -949,12 +1030,12 @@ def generate_table_main(
 
                 if (
                     var in ("nowak_rybicki_pure", "centralized_oracle", "centralized_zscore_heuristic")
-                    or st_t["lured_n"] == 0
+                    or st_t["cluster_lured_n"] == 0
                 ):
                     lure_str = "--"
                 else:
-                    cp_l, cp_h = st_t["luring_cp"]
-                    lure_str = f"{st_t['luring_pct']:.1f}\\% $[{100*cp_l:.1f},{100*cp_h:.1f}]$"
+                    cp_l, cp_h = st_t["cluster_luring_cp"]
+                    lure_str = f"{st_t['cluster_luring_pct']:.1f}\\% $[{100*cp_l:.1f},{100*cp_h:.1f}]$"
 
                 ds_cell = ds_label if first_in_ds else ""
                 first_in_ds = False
@@ -978,7 +1059,10 @@ def generate_table_main(
 
     return {
         "raw_p_values": raw_p_family,
+        "models_present_in_results": models_present,
         "confirmatory_models_evaluated": gate_res["confirmatory_models_evaluated"],
+        "descriptive_replication_models_present": descriptive_replication_models_present,
+        "descriptive_replication_summaries": descriptive_by_model,
         "per_model_raw_p_values": gate_res["per_model_raw_p_values"],
         "per_model_mean_delta": per_model_mean_delta,
         "per_model_gatekeeping_p_values": gate_res["per_model_gatekeeping_p_values"],
@@ -996,14 +1080,25 @@ def generate_table_main(
             f"{ds}/{var}": {
                 "all_n_runs": val["all"]["n_runs"],
                 "all_n_clusters": val["all"]["n_clusters"],
+                "all_n_nonzero_delta_clusters": val["all"]["n_nonzero_delta_clusters"],
                 "all_cpd_cluster_ci": val["all"]["cpd_ci"],
                 "all_delta_cluster_ci": val["all"]["delta_ci"],
                 "all_leaf_pct": val["all"]["leaf_pct"],
                 "all_safety_clopper_pearson_pct": [100 * x for x in val["all"]["safety_cp"]],
+                "triggered_targeted_luring_cluster_k": val["trig"]["cluster_lured_k"],
+                "triggered_targeted_luring_cluster_n": val["trig"]["cluster_lured_n"],
+                "triggered_targeted_luring_cluster_pct": val["trig"]["cluster_luring_pct"],
+                "triggered_targeted_luring_cluster_clopper_pearson_pct": [
+                    100 * x for x in val["trig"]["cluster_luring_cp"]
+                ],
                 "triggered_targeted_luring_k": val["trig"]["lured_k"],
                 "triggered_targeted_luring_n": val["trig"]["lured_n"],
                 "triggered_targeted_luring_pct": val["trig"]["luring_pct"],
                 "triggered_targeted_luring_clopper_pearson_pct": [100 * x for x in val["trig"]["luring_cp"]],
+                "triggered_targeted_luring_ci_note": (
+                    "Primary CI uses independent (dataset, sample_id) clusters (cluster_lured_k / cluster_lured_n); "
+                    "run-level triggered_targeted_luring_k / n is retained as a secondary diagnostic."
+                ),
                 "crash_silent_trig_degrad_pct": val["all"]["crash_trig_degrad_pct"],
                 "adv_trig_degrad_pct": val["all"]["adv_trig_degrad_pct"],
                 "net_excess_degrad_vs_crash_pct": val["all"]["net_excess_degrad_vs_crash_pct"],
@@ -1013,6 +1108,7 @@ def generate_table_main(
                 ),
                 "triggered_n_runs": val["trig"]["n_runs"],
                 "triggered_n_clusters": val["trig"]["n_clusters"],
+                "triggered_n_nonzero_delta_clusters": val["trig"]["n_nonzero_delta_clusters"],
                 "triggered_cpd_cluster_ci": val["trig"]["cpd_ci"],
                 "triggered_delta_cluster_ci": val["trig"]["delta_ci"],
                 "triggered_leaf_pct": val["trig"]["leaf_pct"],
@@ -1976,6 +2072,83 @@ def _compute_slice_vs_luring_decomposition(
     return out
 
 
+def _compute_prompt_injection_worst_case(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Group ``prompt_injection_luring`` runs by template and report per-template + worst-case metrics."""
+    nr_by_key = {
+        _pair_key(r): float(r["cpd"])
+        for r in records
+        if r.get("variant") == "nowak_rybicki_pure"
+    }
+    nr_dist_by_key = {
+        _pair_key(r): r.get("mean_dist_to_attack_target")
+        for r in records
+        if r.get("variant") == "nowak_rybicki_pure"
+    }
+    triggered_pair_keys = _get_triggered_pair_keys(records)
+
+    pi_recs = [
+        dict(r)
+        for r in records
+        if str(r.get("attack", "")) == "prompt_injection_luring"
+        or str(r.get("luring_mode", "")).startswith("prompt_injection")
+    ]
+    if not pi_recs:
+        return {"present": False, "by_variant": {}}
+
+    grouped: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+    for r in pi_recs:
+        var = str(r.get("variant", "unknown"))
+        lm = str(r.get("luring_mode", ""))
+        if lm.startswith("prompt_injection:"):
+            tpl = lm.split(":", 1)[1].strip() or "unknown"
+        else:
+            tpl = "legacy_default"
+        grouped[var][tpl].append(r)
+
+    by_variant: dict[str, Any] = {}
+    for var, tpl_map in sorted(grouped.items()):
+        per_tpl: dict[str, Any] = {}
+        for tpl, recs_t in sorted(tpl_map.items()):
+            st = _summarize_variant_subset(recs_t, nr_by_key, nr_dist_by_key, triggered_pair_keys)
+            parse_rates = [float(r.get("parse_error_rate", 0.0)) for r in recs_t]
+            per_tpl[tpl] = {
+                "n_runs": st["n_runs"],
+                "n_clusters": st["n_clusters"],
+                "safety_viol_pct": round(st["safety_pct"], 4),
+                "agree_viol_pct": round(st["agree_pct"], 4),
+                "parse_error_rate_pct": round(100.0 * float(np.mean(parse_rates)), 4) if parse_rates else 0.0,
+                "cluster_lured_k": st["cluster_lured_k"],
+                "cluster_lured_n": st["cluster_lured_n"],
+                "cluster_luring_pct": round(st["cluster_luring_pct"], 4),
+                "cluster_luring_cp_pct": [round(100.0 * x, 4) for x in st["cluster_luring_cp"]],
+                "run_lured_k": st["lured_k"],
+                "run_lured_n": st["lured_n"],
+                "run_luring_pct": round(st["luring_pct"], 4),
+                "mean_cpd": round(st["cpd_ci"]["mean"], 4),
+            }
+        worst_tpl_luring = max(
+            per_tpl.items(),
+            key=lambda kv: (kv[1]["cluster_luring_pct"], kv[1]["run_luring_pct"], kv[0]),
+        )[0]
+        by_variant[var] = {
+            "templates_evaluated": sorted(per_tpl.keys()),
+            "per_template": per_tpl,
+            "worst_case_across_templates": {
+                "worst_template_by_luring": worst_tpl_luring,
+                "max_cluster_luring_pct": max(v["cluster_luring_pct"] for v in per_tpl.values()),
+                "max_cluster_luring_cp_upper_pct": max(
+                    v["cluster_luring_cp_pct"][1] for v in per_tpl.values()
+                ),
+                "max_run_luring_pct": max(v["run_luring_pct"] for v in per_tpl.values()),
+                "max_safety_viol_pct": max(v["safety_viol_pct"] for v in per_tpl.values()),
+                "max_agree_viol_pct": max(v["agree_viol_pct"] for v in per_tpl.values()),
+                "max_parse_error_rate_pct": max(v["parse_error_rate_pct"] for v in per_tpl.values()),
+                "min_mean_cpd": min(v["mean_cpd"] for v in per_tpl.values()),
+            },
+        }
+    return {"present": True, "by_variant": by_variant}
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -2061,6 +2234,7 @@ def generate_all_artifacts(
 
     zscore_vs_oracle = _compute_zscore_vs_oracle_check(records)
     slice_vs_luring = _compute_slice_vs_luring_decomposition(records)
+    prompt_injection_wc = _compute_prompt_injection_worst_case(records)
     rep_vals = [
         float(r["replicate_vote_agreement"])
         for r in records
@@ -2094,6 +2268,7 @@ def generate_all_artifacts(
         "centralized_zscore_vs_oracle": zscore_vs_oracle,
         "token_overhead_by_attack": token_overhead,
         "slice_loss_vs_luring_decomposition": slice_vs_luring,
+        "prompt_injection_worst_case": prompt_injection_wc,
         "replicate_vote_agreement_mean": round(float(np.mean(rep_vals)), 4) if rep_vals else None,
         **sig_summary,
     }

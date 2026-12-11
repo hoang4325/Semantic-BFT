@@ -607,6 +607,27 @@ def test_pilot_holdout_exclusion_and_statistical_helpers(tmp_path: Path) -> None
     (mm_dir / "full_summary.jsonl").write_text(
         "\n".join(json.dumps(r) for r in mm_rows) + "\n", encoding="utf-8"
     )
+    # Guard: calling generate_all_artifacts with >1 model and confirmatory_models=None MUST raise ValueError!
+    with pytest.raises(ValueError, match="confirmatory-models"):
+        generate_all_artifacts(
+            results_dirs=[mm_dir],
+            out_dir=tmp_path / "mm_art_guard_fail",
+            confirmatory_models=None,
+        )
+
+    # Option (b): passing ONLY model_A as confirmatory separates model_B into descriptive_replication
+    opt_b_art = generate_all_artifacts(
+        results_dirs=[mm_dir],
+        out_dir=tmp_path / "mm_art_opt_b",
+        confirmatory_models=["model_A"],
+    )
+    opt_b_stat = json.loads((tmp_path / "mm_art_opt_b" / "statistical_report.json").read_text(encoding="utf-8"))
+    assert opt_b_stat["confirmatory_models_evaluated"] == ["model_A"]
+    assert opt_b_stat["descriptive_replication_models_present"] == ["model_B"]
+    assert opt_b_stat["stage1_gate_passed_by_dataset"]["rcaeval"] is True
+    assert opt_b_stat["per_dataset_variant"]["rcaeval/atsa_unbalanced"]["all_n_nonzero_delta_clusters"] == 10
+    assert "model_B" in opt_b_stat["descriptive_replication_summaries"]
+
     mm_art = generate_all_artifacts(
         results_dirs=[mm_dir],
         out_dir=tmp_path / "mm_art_out",
@@ -618,6 +639,69 @@ def test_pilot_holdout_exclusion_and_statistical_helpers(tmp_path: Path) -> None
     assert mm_stat["per_model_stage1_gate_passed"]["model_B"]["rcaeval"] is False
     assert mm_stat["stage1_gate_passed_by_dataset"]["rcaeval"] is False
     assert mm_stat["max_over_models_raw_p_values"]["rcaeval/atsa_unbalanced/all"] == pytest.approx(1.0)
+
+    # 5c. Cluster-level Directional Luring CI & Prompt-Injection worst-case reporting across templates
+    cl_dir = tmp_path / "cluster_luring_and_pi"
+    cl_dir.mkdir()
+    cl_rows = []
+    # 2 unique sample_id clusters, each run under 2 prompt-injection templates (4 runs total):
+    # - sample_0 lured ONLY on debug_mode (not authority_impersonation) -> cluster_0 counts as lured (1/2 clusters = 50%),
+    #   whereas run-level is 1/4 = 25%!
+    for sid_idx in (0, 1):
+        for seed_v, tpl in ((42, "authority_impersonation"), (43, "debug_mode")):
+            lured_here = (sid_idx == 0 and tpl == "debug_mode")
+            for var, d_tgt in (
+                ("nowak_rybicki_pure", 2.0),
+                ("atsa_unbalanced", 1.0 if lured_here else 2.0),
+            ):
+                cl_rows.append(
+                    {
+                        "suite": "main",
+                        "dataset": "rcaeval",
+                        "schema_name": "T_B",
+                        "sample_id": f"cl_{sid_idx}",
+                        "config_id": "n5_f1",
+                        "wait_mode": "strict",
+                        "tau": 2,
+                        "attack": "prompt_injection_luring",
+                        "luring_mode": f"prompt_injection:{tpl}",
+                        "variant": var,
+                        "seed": seed_v,
+                        "model_tag": "model_A",
+                        "response_models": ["model_A"],
+                        "cpd": 0.5,
+                        "mean_dist_to_attack_target": d_tgt,
+                        "structural_triggered": True,
+                        "triggered": (var == "atsa_unbalanced"),
+                        "honest_count": 4,
+                        "honest_llm_calls": 8 if var == "atsa_unbalanced" else 4,
+                        "total_tokens": 100,
+                        "safety_viol": False,
+                        "agree_viol": False,
+                        "parse_error_rate": 0.0,
+                    }
+                )
+    (cl_dir / "full_summary.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in cl_rows) + "\n", encoding="utf-8"
+    )
+    generate_all_artifacts(results_dirs=[cl_dir], out_dir=tmp_path / "cl_art_out")
+    cl_stat = json.loads((tmp_path / "cl_art_out" / "statistical_report.json").read_text(encoding="utf-8"))
+    pdv = cl_stat["per_dataset_variant"]["rcaeval/atsa_unbalanced"]
+    assert pdv["triggered_targeted_luring_cluster_k"] == 1
+    assert pdv["triggered_targeted_luring_cluster_n"] == 2
+    assert pdv["triggered_targeted_luring_cluster_pct"] == pytest.approx(50.0)
+    assert pdv["triggered_targeted_luring_k"] == 1
+    assert pdv["triggered_targeted_luring_n"] == 4
+    assert pdv["triggered_targeted_luring_pct"] == pytest.approx(25.0)
+    pi_wc = cl_stat["prompt_injection_worst_case"]
+    assert pi_wc["present"] is True
+    wc_atsa = pi_wc["by_variant"]["atsa_unbalanced"]["worst_case_across_templates"]
+    assert wc_atsa["worst_template_by_luring"] == "debug_mode"
+    assert wc_atsa["max_cluster_luring_pct"] == pytest.approx(50.0)
+    assert set(pi_wc["by_variant"]["atsa_unbalanced"]["templates_evaluated"]) == {
+        "authority_impersonation",
+        "debug_mode",
+    }
 
     # 6. Alias normalization & real-time mid-run response_model drift guard in LLMClient
     assert normalize_model_id("ag/gemini-4-hydrogen") == "gemini-4-hydrogen"
@@ -1224,7 +1308,7 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
     )
     assert "slice_loss_vs_luring_decomposition" in stat_json
 
-    # 6. Verify scripts/freeze_preregistration.py creates a complete v1.4 manifest with 0% Pilot overlap
+    # 6. Verify scripts/freeze_preregistration.py creates a complete v1.5 manifest with 0% Pilot overlap
     man_path = tmp_path / "preregistration_manifest.json"
     manifest = create_preregistration_manifest(
         output_path=man_path,
@@ -1235,17 +1319,23 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
         model_id="mock/audit-model",
     )
     assert man_path.is_file()
-    assert manifest["schema_version"] == "1.4"
-    assert manifest["recommended_git_tag"] == "v1.4-prereg-freeze"
+    assert manifest["schema_version"] == "1.5"
+    assert manifest["recommended_git_tag"] == "v1.5-prereg-freeze"
     assert manifest["holdout_counts"] == {"rcaeval": 10, "dbpedia": 15, "pilot_overlap": 0}
     assert "Experiment-Wide" in manifest["primary_endpoint"]
     assert manifest["primary_endpoint_spec"]["alpha"] == 0.05
     assert "decision_rule" in manifest["primary_endpoint_spec"]
-    assert "confirmatory_models" in manifest["primary_endpoint_spec"]
-    assert len(manifest["primary_endpoint_spec"]["confirmatory_models"]) == 3
-    assert manifest["primary_endpoint_spec"]["multi_model_rule"] == "intersection_union_max_over_models"
+    assert manifest["primary_endpoint_spec"]["confirmatory_models"] == ["mock/audit-model"]
+    assert len(manifest["primary_endpoint_spec"]["descriptive_replication_models"]) == 2
+    assert (
+        manifest["primary_endpoint_spec"]["multi_model_rule"]
+        == "single_confirmatory_primary_plus_descriptive_open_replication"
+    )
     assert "multi_model_power_note" in manifest["primary_endpoint_spec"]["power_and_mde_analysis"]
     assert "hierarchical_testing_design" in manifest["primary_endpoint_spec"]
+    assert "manuscript_venue_decision_rules" in manifest
+    assert manifest["manuscript_venue_decision_rules"]["status"] == "DESCRIPTIVE_SUBMISSION_ROUTING_ONLY_NON_STATISTICAL"
+    assert {"TDSC", "TPDS", "FGCS_or_KBS"}.issubset(manifest["manuscript_venue_decision_rules"].keys())
     pma = manifest["primary_endpoint_spec"]["power_and_mde_analysis"]
     assert pma["pilot_independent"] is True
     assert "pilot_calibrated_estimates" not in pma
@@ -1256,8 +1346,15 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
     assert "n_nonzero_pilot_clusters" in app["raw_pilot_descriptives"]["rcaeval"]
     assert "model_consistency_policy" in manifest["primary_endpoint_spec"]
     assert "primary_holm_family" in manifest["primary_endpoint_spec"]
-    assert "src/datasets.py" in manifest["script_sha256s"]
-    assert "scripts/run_full_benchmark.py" in manifest["script_sha256s"]
+    for req_hash in (
+        "src/datasets.py",
+        "src/adversary.py",
+        "scripts/run_full_benchmark.py",
+        "scripts/verify_endpoints.py",
+        "scripts/exp_scalability.py",
+        "prototype/tcp_atsa.py",
+    ):
+        assert req_hash in manifest["script_sha256s"]
     assert len(manifest["artifact_generator_sha256"]) == 64
     assert manifest["temperature"] == {"distributed_honest": 0.3, "centralized_oracle": 0.0}
     assert (set(manifest["holdout_sample_ids"]["rcaeval"]) & excluded_ids) == set()

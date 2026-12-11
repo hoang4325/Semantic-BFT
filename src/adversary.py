@@ -32,11 +32,15 @@ def _extract_payload_vertices(payload: Any) -> list[Any]:
 
 
 class ContentAdaptiveNetwork(AsyncNetwork):
-    """Content-adaptive asynchronous scheduler subclassing ``AsyncNetwork`` with guaranteed eventual delivery.
+    """Content-aware, receiver-uniform asynchronous scheduler subclassing ``AsyncNetwork``.
 
     Prioritizes Byzantine messages and honest messages diverging from ``ground_truth`` while delaying
     ``ground_truth``-aligned honest messages up to a finite ``max_delay`` bound, so every sent message
     is still guaranteed to be delivered eventually.
+
+    Scope limitation (documented in ``docs/threat_model.md``): ``_sample_delay`` depends on message
+    content and sender identity, NOT on the receiver ID. Hence all honest nodes observe the same
+    content-dependent delay distribution rather than tailored receiver-specific asymmetric quorums.
     """
 
     def __init__(
@@ -104,12 +108,18 @@ class ContentAdaptiveNetwork(AsyncNetwork):
 
 
 class AdaptivePhase2ByzantineNode(ByzantineNode):
-    """Adaptive Phase-2 Byzantine adversary reacting to observed round-``r`` RB deliveries.
+    """Round-2+ adaptive Phase-2 Byzantine adversary reacting to observed round-``r`` RB deliveries.
 
     Tracks ``READY`` counts across ``(round_idx, origin, value)`` to identify RB-delivered values
     in round ``r`` (``READY >= 2f + 1``) and dynamically re-selects its round ``r + 1`` proposal
     inside the observed honest convex hull to maximize the distance from ``ground_truth`` to the
     resulting ``shallow_center(safe_area(...))``.
+
+    Scope limitation (documented in ``docs/threat_model.md``): Round 1 uses a static initial target
+    and adaptation begins from Round 2 onward. In addition, ``on_message`` deliberately omits
+    ``super().on_message(...)``, so corrupt nodes do not emit ECHO/READY for honest Bracha RB
+    instances (equivalent to crash-silent participation in honest RB instances, which is valid
+    Byzantine behavior but weaker than an active RB-echoing adaptive adversary).
     """
 
     def __init__(

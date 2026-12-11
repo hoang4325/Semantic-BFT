@@ -27,24 +27,31 @@ ATSA (Asynchronous Tree Semantic Agreement) operates over a fixed set of $n$ age
 5. **`out_of_hull`:** Colluding Byzantine votes placed strictly outside $\text{conv}_{\mathcal{T}}(X_H)$.
 6. **`valid_but_wrong_luring`:** Byzantine votes placed on a wrong vertex inside the honest hull / SafeArea.
 7. **`equivocation`:** Divergent per-receiver Phase-1 and Phase-2 messages exploiting Bracha RB and Witness verification.
-8. **`adaptive_phase2_luring` (`src/adversary.py`):** Adaptive Phase-2 adversary that monitors RB-delivered values in round $r$ (`READY >= 2f+1`) and dynamically re-selects its round $r+1$ target inside $\text{conv}_{\mathcal{T}}(\text{delivered}_r)$ to push $\text{ShallowCenter}(\text{SafeArea})$ maximally far from ground truth.
-9. **`prompt_injection_luring` (`src/attacks.py`):** Embeds explicit prompt-injection override instructions inside Phase-1 Byzantine evidence targeting honest `LLM_Refine` nodes (contrasted against `atsa_no_projection` to isolate deterministic `Project` protection).
-10. **Content-Adaptive Scheduler (`ContentAdaptiveNetwork` in `src/adversary.py`):** Orders finite message delays adaptively based on message payload proximity to ground truth, delaying ground-truth-aligned honest messages and prioritizing Byzantine/divergent honest messages while preserving eventual delivery.
+8. **`adaptive_phase2_luring` (`src/adversary.py`):** Round-2+ adaptive Phase-2 adversary that monitors RB-delivered values in round $r$ (`READY >= 2f+1`) and dynamically re-selects its round $r+1$ target inside $\text{conv}_{\mathcal{T}}(\text{delivered}_r)$ to push $\text{ShallowCenter}(\text{SafeArea})$ maximally far from ground truth (uses a static target in Round 1 and omits ECHO/READY for honest RB instances; see §2.3 Limitations).
+9. **`prompt_injection_luring` (`src/attacks.py`):** Evaluates **4 distinct prompt-injection templates** (`authority_impersonation`, `json_schema_mimicry`, `debug_mode`, `roleplay_persona`) inside Phase-1 Byzantine evidence targeting honest `LLM_Refine` nodes, reporting per-template AND worst-case directional luring and `parse_error` rates (contrasted against `atsa_no_projection` to isolate deterministic `Project` protection).
+10. **Content-Aware, Receiver-Uniform Scheduler (`ContentAdaptiveNetwork` in `src/adversary.py`):** Orders finite message delays adaptively based on message payload proximity to ground truth, delaying ground-truth-aligned honest messages and prioritizing Byzantine/divergent honest messages while preserving eventual delivery.
+
+### 2.3 Implemented Threat-Model Limitations (Disclosed Explicitly)
+- **`ContentAdaptiveNetwork` is content-aware, receiver-uniform:** `_sample_delay` depends on message content and sender identity rather than receiver identity, so honest nodes experience the same content-based delay distribution rather than tailored receiver-specific asymmetric quorums (unlike core `adversarial_async`, which uses receiver-specific fast subsets).
+- **`AdaptivePhase2ByzantineNode` adapts from Round 2+ and is RB-silent on honest instances:** Round 1 uses the initial static whitebox target; `on_message` does not call `super().on_message(...)`, so corrupt nodes do not ECHO/READY honest Bracha RB instances (valid crash-silent Byzantine RB participation, weaker than an active RB-echoing adaptive adversary).
+- **Prototype process isolation:** Single-process `asyncio` TCP execution serializes Ed25519 CPU across all $n$ nodes on one event loop; TPDS wall-clock benchmarks MUST use the multi-process mode (`run_multiprocess_tcp_atsa`, 1 OS process per node) in `prototype/tcp_atsa.py`.
 
 ---
 
-## 3. Theorem-Guaranteed vs. Empirical Properties
+## 3. Claimed Theoretical vs. Empirical Properties
+
+> **Proof Status Notice:** Formal proofs for all properties labeled **Theorem-Claimed (Proof TODO)** below are intentionally left as author-owned placeholders in §4 and MUST be completed before manuscript submission; in code, these properties are currently verified empirically across the 10,000-run adversarial invariant suite and mutation tests.
 
 | Property | Classification | Scope & Verification Basis |
 | --- | --- | --- |
-| **Strong Tree-Convex Validity** ($y_i \in \text{conv}_{\mathcal{T}}(X_H)$ for all $i \in H$) | **Theorem-Guaranteed** | Deterministic algebraic invariant of `SafeArea`, `Project`, Phase-1 non-trigger pass-through, Bracha RB, and Witness verification; holds for arbitrary LLM outputs (even fully compromised/prompt-injected) and all adversaries with $f < n/3$. |
-| **Edge Agreement** ($d_{\mathcal{T}}(y_i, y_j) \le 1$ for all $i, j \in H$) | **Theorem-Guaranteed** | Deterministic diameter-halving contraction across $R = \lceil \log_2 D(\mathcal{T}) \rceil$ rounds using `ShallowCenter` tie-breaking. |
-| **Termination** (all $i \in H$ decide in $R$ rounds) | **Theorem-Guaranteed** | Guaranteed under asynchronous eventual delivery (including `ContentAdaptiveNetwork`) for $n \ge 3f + 1$. |
-| **Non-Trigger Exact Fallback** | **Theorem-Guaranteed** | When Phase-1 trigger fails ($|H_i| < 2$ or $\min_{u \in H_i} \text{depth}(u) \ge \tau$), $x'_i = x_i \in X_H \subseteq \text{conv}_{\mathcal{T}}(X_H)$ with $0$ Phase-1 refine calls. |
-| **Lemma 3 Logical Call Bound** ($\le 2|H|$ logical LLM calls) | **Theorem-Guaranteed** | Structural protocol bound ($\le 1$ `LLM_Init` + $\le 1$ `LLM_Refine` per honest node; $0$ Phase-2 LLM calls). |
-| **Slack Tightness** ($|H_i| \ge 2$ possible iff $m \ge 2f + 2$) | **Theorem-Guaranteed** | Verified analytically and via randomized tightness tests in `tests/test_invariants.py`. |
-| **Semantic Accuracy (`CPD`, `Leaf_Acc`, $\Delta\text{CPD}$ vs. NR)** | **Empirical / Statistical** | Evaluated on preregistered Holdout corpora (RCAEval RE2, DBpedia 3-level) with multi-model intersection-union + experiment-wide FWER $\le 0.05$ gatekeeping. |
-| **Directional Luring Rate** under whitebox / prompt-injection persuasion | **Empirical / Statistical** | Measured strictly on triggered targeted-attack runs with exact 95% Clopper–Pearson CIs. |
+| **Strong Tree-Convex Validity** ($y_i \in \text{conv}_{\mathcal{T}}(X_H)$ for all $i \in H$) | **Theorem-Claimed (Proof TODO in §4)** | Deterministic algebraic invariant of `SafeArea`, `Project`, Phase-1 non-trigger pass-through, Bracha RB, and Witness verification; holds for arbitrary LLM outputs (even fully compromised/prompt-injected) and all adversaries with $f < n/3$. |
+| **Edge Agreement** ($d_{\mathcal{T}}(y_i, y_j) \le 1$ for all $i, j \in H$) | **Theorem-Claimed (Proof TODO in §4)** | Deterministic diameter-halving contraction across $R = \lceil \log_2 D(\mathcal{T}) \rceil$ rounds using `ShallowCenter` tie-breaking. |
+| **Termination** (all $i \in H$ decide in $R$ rounds) | **Theorem-Claimed (Proof TODO in §4)** | Guaranteed under asynchronous eventual delivery (including `ContentAdaptiveNetwork`) for $n \ge 3f + 1$. |
+| **Non-Trigger Exact Fallback** | **Theorem-Claimed (Proof TODO in §4)** | When Phase-1 trigger fails ($|H_i| < 2$ or $\min_{u \in H_i} \text{depth}(u) \ge \tau$), $x'_i = x_i \in X_H \subseteq \text{conv}_{\mathcal{T}}(X_H)$ with $0$ Phase-1 refine calls. |
+| **Lemma 3 Logical Call Bound** ($\le 2|H|$ logical LLM calls) | **Theorem-Claimed (Proof TODO in §4)** | Structural protocol bound ($\le 1$ `LLM_Init` + $\le 1$ `LLM_Refine` per honest node; $0$ Phase-2 LLM calls). |
+| **Slack Tightness** ($|H_i| \ge 2$ possible iff $m \ge 2f + 2$) | **Theorem-Claimed (Proof TODO in §4)** | Verified constructively and via randomized tightness tests across $f \in \{1..5\}$ in `tests/test_invariants.py`. |
+| **Semantic Accuracy (`CPD`, `Leaf_Acc`, $\Delta\text{CPD}$ vs. NR)** | **Empirical / Statistical** | Evaluated on preregistered Holdout corpora (RCAEval RE2, DBpedia 3-level) with experiment-wide FWER $\le 0.05$ gatekeeping on preregistered `confirmatory_models`. |
+| **Cluster-Level Directional Luring Rate** under whitebox / 4-template prompt-injection persuasion | **Empirical / Statistical** | Measured strictly on triggered targeted-attack clusters (`sample_id` unit) with exact 95% Clopper–Pearson CIs (plus worst-case across the 4 prompt-injection templates). |
 | **Empirical Token Overhead & HTTP Attempts** | **Empirical / Observational** | Reported descriptively (95% cluster bootstrap CI for token ratios; wire `http_attempts` including transient retries). |
 | **Schema Sensitivity ($T_A$ vs. $T_B$)** | **Empirical / Structural** | Contrasts dual RCAEval taxonomies sharing identical telemetry and leaves. |
 

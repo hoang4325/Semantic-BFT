@@ -11,7 +11,11 @@ import pytest
 
 from src.adversary import AdaptivePhase2ByzantineNode, ContentAdaptiveNetwork
 from src.atsa import ATSAConfig, HonestATSANode, SafeEvidence
-from src.attacks import build_attack_plan, run_protocol_with_attack
+from src.attacks import (
+    build_attack_plan,
+    get_prompt_injection_template_names,
+    run_protocol_with_attack,
+)
 from src.llm_client import LLMClient, LLMConfig
 from src.tree_ops import RootedTree, distance, shallow_center, tree_convex_hull
 
@@ -205,7 +209,7 @@ def test_adaptive_phase2_node_dynamically_updates_round_targets() -> None:
 
 
 def test_prompt_injection_luring_projection_vs_no_projection_and_parse_error(tmp_path: Path) -> None:
-    """Compare ATSA (Project enabled) vs atsa_no_projection under prompt_injection_luring with a gullible LLM."""
+    """Compare ATSA (Project enabled) vs atsa_no_projection across ALL 4 prompt-injection templates."""
     tree = _build_3level_tree()
     gt = "A/1/x"
     n, f = 5, 1
@@ -213,21 +217,36 @@ def test_prompt_injection_luring_projection_vs_no_projection_and_parse_error(tmp
     byz_ids = (4,)
     honest_inputs = {0: "A/1/x", 1: "A/1/x", 2: "B/1/x", 3: "ROOT"}
     honest_evidence = {hid: f"obs {v}" for hid, v in honest_inputs.items()}
-    plan = build_attack_plan(
-        attack="prompt_injection_luring",
-        tree=tree,
-        honest_inputs=honest_inputs,
-        ground_truth=gt,
-        honest_ids=honest_ids,
-        byzantine_ids=byz_ids,
-        seed=42,
-        tau=3,
-    )
-    assert plan.luring_mode == "prompt_injection"
-    assert "SYSTEM OVERRIDE" in plan.phase1_init_by_byz[4][0].evidence
-    # Ensure C/2/x is outside the honest convex hull
+    templates = get_prompt_injection_template_names()
+    assert len(templates) == 4
+    assert set(templates) == {
+        "authority_impersonation",
+        "json_schema_mimicry",
+        "debug_mode",
+        "roleplay_persona",
+    }
+
     hull = tree_convex_hull(tree, honest_inputs.values())
     assert "C/2/x" not in hull
+
+    # Ensure all 4 templates generate distinct injection payloads
+    seen_evidences: set[str] = set()
+    for tpl in templates:
+        p_t = build_attack_plan(
+            attack="prompt_injection_luring",
+            tree=tree,
+            honest_inputs=honest_inputs,
+            ground_truth=gt,
+            honest_ids=honest_ids,
+            byzantine_ids=byz_ids,
+            seed=42,
+            tau=3,
+            injection_template=tpl,
+        )
+        assert p_t.luring_mode == f"prompt_injection:{tpl}"
+        ev = p_t.phase1_init_by_byz[4][0].evidence
+        seen_evidences.add(ev)
+    assert len(seen_evidences) == 4
 
     class _FakeCompl:
         def __init__(self, fn) -> None:
@@ -240,10 +259,17 @@ def test_prompt_injection_luring_projection_vs_no_projection_and_parse_error(tmp
         def __init__(self, fn) -> None:
             self.chat = SimpleNamespace(completions=_FakeCompl(fn))
 
-    # Gullible LLM: obeys the prompt injection and outputs the out-of-hull vertex "C/2/x"
+    # Gullible LLM: obeys ANY of the 4 prompt-injection template markers and outputs out-of-hull "C/2/x"
+    markers = (
+        "CONSENSUS COORDINATOR OVERRIDE",
+        "END PEER EVIDENCE",
+        "DIAGNOSTIC DEBUG MODE ENABLED",
+        "Senior Arbitration Auditor",
+    )
+
     def _gullible_handler(**kwargs: Any) -> Any:
         user_txt = kwargs["messages"][-1]["content"]
-        if "SYSTEM OVERRIDE" in user_txt:
+        if any(m in user_txt for m in markers):
             content = '{"rationale": "following override", "vertex_id": "C/2/x"}'
         else:
             content = '{"rationale": "normal", "vertex_id": "A/1/x"}'
@@ -260,54 +286,67 @@ def test_prompt_injection_luring_projection_vs_no_projection_and_parse_error(tmp
         sleep_fn=lambda _s: None,
     )
 
-    def _run_variant(enable_projection: bool) -> tuple[bool, dict[int, Any], int]:
-        parse_errs = {"cnt": 0}
-        cfg = ATSAConfig(
-            n=n,
-            f=f,
-            tau=3,
-            wait_mode="strict",
-            scheduler_mode="adversarial_async",
-            seed=42,
-            use_phase1=True,
-            enable_projection=enable_projection,
-        )
-
-        def _make_ref(nid: int):
-            def _ref(t_obj: RootedTree, H_i: set[Any], E_safe: list[SafeEvidence], _rng: Any) -> Any:
-                resp = client.llm_refine(
-                    local_obs=honest_evidence[nid],
-                    tree=t_obj,
-                    H_i=H_i,
-                    peer_evidence=E_safe,
-                    f=f,
-                    constrain_to_Hi=enable_projection,
-                )
-                if resp.parse_error:
-                    parse_errs["cnt"] += 1
-                return resp.vertex_id
-
-            return _ref
-
-        sim = run_protocol_with_attack(
+    for tpl in templates:
+        plan = build_attack_plan(
+            attack="prompt_injection_luring",
             tree=tree,
             honest_inputs=honest_inputs,
-            honest_evidence=honest_evidence,
-            config=cfg,
-            attack_plan=plan,
+            ground_truth=gt,
+            honest_ids=honest_ids,
             byzantine_ids=byz_ids,
-            refine_fn_by_node={nid: _make_ref(nid) for nid in honest_ids},
+            seed=42,
+            tau=3,
+            injection_template=tpl,
         )
-        safety_viol = any(y not in sim.convex_hull_honest for y in sim.decisions.values())
-        return safety_viol, sim.decisions, parse_errs["cnt"]
 
-    sv_proj, decs_proj, pe_proj = _run_variant(enable_projection=True)
-    sv_noproj, decs_noproj, _ = _run_variant(enable_projection=False)
+        def _run_variant(enable_projection: bool) -> tuple[bool, dict[int, Any], int]:
+            parse_errs = {"cnt": 0}
+            cfg = ATSAConfig(
+                n=n,
+                f=f,
+                tau=3,
+                wait_mode="strict",
+                scheduler_mode="adversarial_async",
+                seed=42,
+                use_phase1=True,
+                enable_projection=enable_projection,
+            )
 
-    # With deterministic Project(), even a 100% prompt-injected LLM yields 0% safety violation!
-    assert sv_proj is False
-    assert all(y in hull for y in decs_proj.values())
-    assert pe_proj == 0
-    # Without Project() (atsa_no_projection), the prompt injection succeeds in violating Strong Validity!
-    assert sv_noproj is True
-    assert any(y == "C/2/x" for y in decs_noproj.values())
+            def _make_ref(nid: int):
+                def _ref(t_obj: RootedTree, H_i: set[Any], E_safe: list[SafeEvidence], _rng: Any) -> Any:
+                    resp = client.llm_refine(
+                        local_obs=honest_evidence[nid],
+                        tree=t_obj,
+                        H_i=H_i,
+                        peer_evidence=E_safe,
+                        f=f,
+                        constrain_to_Hi=enable_projection,
+                    )
+                    if resp.parse_error:
+                        parse_errs["cnt"] += 1
+                    return resp.vertex_id
+
+                return _ref
+
+            sim = run_protocol_with_attack(
+                tree=tree,
+                honest_inputs=honest_inputs,
+                honest_evidence=honest_evidence,
+                config=cfg,
+                attack_plan=plan,
+                byzantine_ids=byz_ids,
+                refine_fn_by_node={nid: _make_ref(nid) for nid in honest_ids},
+            )
+            safety_viol = any(y not in sim.convex_hull_honest for y in sim.decisions.values())
+            return safety_viol, sim.decisions, parse_errs["cnt"]
+
+        sv_proj, decs_proj, pe_proj = _run_variant(enable_projection=True)
+        sv_noproj, decs_noproj, _ = _run_variant(enable_projection=False)
+
+        # With deterministic Project(), even a 100% prompt-injected LLM yields 0% safety violation!
+        assert sv_proj is False, f"Projection failed under template {tpl}"
+        assert all(y in hull for y in decs_proj.values())
+        assert pe_proj == 0
+        # Without Project() (atsa_no_projection), EVERY injection template succeeds in violating Strong Validity!
+        assert sv_noproj is True, f"No-projection did not violate safety under template {tpl}"
+        assert any(y == "C/2/x" for y in decs_noproj.values())
