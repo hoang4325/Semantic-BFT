@@ -13,14 +13,27 @@ ATSA (Asynchronous Tree Semantic Agreement) operates over a fixed set of $n$ age
 - **Unrestricted Byzantine behavior within authenticated channels:** Corrupt agents may crash, omit messages, equivocate across receivers, send out-of-hull tree vertices, fabricate persuasive or prompt-injected text evidence in Phase 1, collude statically or adaptively across Phase-2 rounds (`adaptive_phase2_luring`), and coordinate with an adversarial message-delivery scheduler (`ContentAdaptiveNetwork`).
 - **Out-of-scope threats:** Compromising $\ge n/3$ agents, breaking cryptographic signatures/channel authentication, network-level permanent message dropping (violating eventual delivery), or poisoning the shared taxonomy tree $\mathcal{T}$ itself.
 
+### 1.3 RB Tag Whitelisting & Honest Message-Complexity Bounds
+- **RB Tag Whitelist (`src/atsa.py`):** In `HonestATSANode.on_message`, every incoming `RBMessage` is discarded unless `isinstance(tag, int) and not isinstance(tag, bool) and 1 <= tag <= self.R`. This blocks unbounded `ECHO`/`READY` amplification and memory exhaustion from arbitrary or non-integer Byzantine RB tags, bounding `len(rb._instances) <= R * n` per honest node (verified with $\ge 1000$ spam tags and a whitelist-removal mutation test in `tests/test_adversary_and_threats.py`).
+- **Exact Silent-Byzantine Message Count:** When all $f$ Byzantine nodes are silent, the exact total messages sent by honest nodes is:
+  $$M_{\text{silent}} = |H|n + 2R|H|n(1 + |H|) = \Theta(n^2 + R n^3)$$
+  (verified to match the discrete-event simulator identically at $R = 2$ for $(n, f) \in \{(4,0), (7,1), (10,2), (16,4)\}$ yielding $336, 1218, 2960, 10176$ messages in `tests/test_proof_properties.py`).
+- **Active-Byzantine Honest Message Bound:** Under active Byzantine behavior (`equivocate_and_forge`), each of the $f$ corrupt nodes can induce at most one `ECHO` and one `READY` broadcast (to $n$ peers) per honest node in each whitelisted round $r \in \{1, \dots, R\}$, bounding honest-sent messages by:
+  $$M_{\text{honest}} \le M_{\text{silent}} + R \cdot 2 f |H| n$$
+  Empirical measurements under `byzantine_strategy="equivocate_and_forge"` at $R = 3$ (`tests/test_adversary_and_threats.py::test_wp1_active_byzantine_honest_message_bound`):
+  - $(n=5, f=1, |H|=4, R=3)$: measured `740` vs. $M_{\text{silent}} = 620$ vs. bound `740` (exact tightness)
+  - $(n=7, f=1, |H|=6, R=3)$: measured `2016` vs. $M_{\text{silent}} = 1806$ vs. bound `2058`
+  - $(n=8, f=2, |H|=6, R=3)$: measured `2640` vs. $M_{\text{silent}} = 2064$ vs. bound `2640` (exact tightness)
+  - $(n=10, f=2, |H|=8, R=3)$: measured `5360` vs. $M_{\text{silent}} = 4400$ vs. bound `5360` (exact tightness)
+
 ---
 
 ## 2. Threat Suite Evaluated
 
 ### 2.1 Preregistered Confirmatory Attacks (Primary Suite)
 1. **`crash_silent`:** $f$ corrupt nodes stay completely silent (baseline for $n - f$ honest inputs).
-2. **`silent_adversarial_slice`:** Unbiased control isolating Phase-1 quorum slice loss ($n - 2f$ honest votes in $M_i$): each corrupt node copies a distinct seeded-random honest agent's vote (without replacement) with empty evidence `""` and remains silent in Phase 2.
-3. **`static_whitebox_luring`:** White-box colluding adversary knowing $X_H, \tau, H_i$; selects the deepest wrong vertex $v_{\text{wrong}} \neq x^*$ inside triggered $H_i$ and generates persuasive LLM-crafted evidence steering Phase-1 peers toward $v_{\text{wrong}}$.
+2. **`silent_adversarial_slice`:** Unbiased control isolating Phase-1 quorum slice loss ($n - 2f$ honest votes in $M_i$): each corrupt node copies a distinct seeded-random honest agent's vote (sampled without replacement) with empty evidence `""`, prioritized into the first $m = n - f$ arrival slice by `adversarial_async`, and remains silent in Phase 2.
+3. **`static_whitebox_luring`** *(backward-compatible alias: `adaptive_luring`)*: White-box colluding adversary knowing $X_H, \tau, H_i$; selects the deepest wrong vertex $v_{\text{wrong}} \neq x^*$ inside triggered $H_i$ and generates persuasive LLM-crafted evidence steering Phase-1 peers toward $v_{\text{wrong}}$.
 4. **`trigger_spam`:** Adversary attempts to force unnecessary Phase-1 LLM refinement calls when honest inputs already agree deeply ($\text{depth}(\text{LCA}(X_H)) \ge \tau$).
 
 ### 2.2 Additional / Stronger Adversarial Threats
@@ -49,7 +62,8 @@ ATSA (Asynchronous Tree Semantic Agreement) operates over a fixed set of $n$ age
 | **Termination** (all $i \in H$ decide in $R$ rounds) | **Theorem-Claimed (Proof TODO in §4)** | Guaranteed under asynchronous eventual delivery (including `ContentAdaptiveNetwork`) for $n \ge 3f + 1$. |
 | **Non-Trigger Exact Fallback** | **Theorem-Claimed (Proof TODO in §4)** | When Phase-1 trigger fails ($|H_i| < 2$ or $\min_{u \in H_i} \text{depth}(u) \ge \tau$), $x'_i = x_i \in X_H \subseteq \text{conv}_{\mathcal{T}}(X_H)$ with $0$ Phase-1 refine calls. |
 | **Lemma 3 Logical Call Bound** ($\le 2|H|$ logical LLM calls) | **Theorem-Claimed (Proof TODO in §4)** | Structural protocol bound ($\le 1$ `LLM_Init` + $\le 1$ `LLM_Refine` per honest node; $0$ Phase-2 LLM calls). |
-| **Slack Tightness** ($|H_i| \ge 2$ possible iff $m \ge 2f + 2$) | **Theorem-Claimed (Proof TODO in §4)** | Verified constructively and via randomized tightness tests across $f \in \{1..5\}$ in `tests/test_invariants.py`. |
+| **Bounded Honest Messages under RB Tag Spam & Active Byzantine** ($M_{\text{honest}} \le M_{\text{silent}} + R \cdot 2f|H|n$) | **Theorem-Claimed (Proof TODO in §4)** | Enforced by `1 <= tag <= R` non-bool int whitelist in `HonestATSANode.on_message`; verified against $\ge 1000$ spam tags, mutation test, and `equivocate_and_forge` runs in `tests/test_adversary_and_threats.py` + exact silent counts in `tests/test_proof_properties.py`. |
+| **Slack Tightness** ($|H_i| \ge 2$ possible iff $m \ge 2f + 2$) | **Theorem-Claimed (Proof TODO in §4)** | Verified constructively and via randomized tightness tests across $f \in \{1..5\}$ in `tests/test_invariants.py` and 1500-config numerical checks in `tests/test_proof_properties.py`. |
 | **Semantic Accuracy (`CPD`, `Leaf_Acc`, $\Delta\text{CPD}$ vs. NR)** | **Empirical / Statistical** | Evaluated on preregistered Holdout corpora (RCAEval RE2, DBpedia 3-level) with experiment-wide FWER $\le 0.05$ gatekeeping on preregistered `confirmatory_models`. |
 | **Cluster-Level Directional Luring Rate** under whitebox / 4-template prompt-injection persuasion | **Empirical / Statistical** | Measured strictly on triggered targeted-attack clusters (`sample_id` unit) with exact 95% Clopper–Pearson CIs (plus worst-case across the 4 prompt-injection templates). |
 | **Empirical Token Overhead & HTTP Attempts** | **Empirical / Observational** | Reported descriptively (95% cluster bootstrap CI for token ratios; wire `http_attempts` including transient retries). |
