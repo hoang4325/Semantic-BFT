@@ -1,15 +1,15 @@
 {
   "schema_version": "1.5",
-  "created_utc": "2026-12-14T13:21:34.172865+00:00",
-  "git_commit_hash": "408258d870e7aed48c6cd0fc51dc3fff52bcac7e",
+  "created_utc": "2026-12-14T13:35:03.713071+00:00",
+  "git_commit_hash": "764bf5e05822139e93325ad9c6ccc5c69ff87d39",
   "git_working_tree_dirty": false,
   "recommended_git_tag": "v1.5-prereg-freeze",
   "model_id": "ag/gemini-4-hydrogen",
   "primary_confirmatory_model": {
     "model_id": "ag/gemini-4-hydrogen",
     "role": "confirmatory_primary",
-    "verified_in_code": false,
-    "expected_canonical_model": null
+    "verified_in_code": true,
+    "expected_canonical_model": "gemini-4-hydrogen"
   },
   "descriptive_replication_open_models": [
     {
@@ -353,7 +353,7 @@
     "scripts/verify_manifest.py": "0a1b4a05fa60d6895a69f58df8df7d0c3b7cdcc061d9eecfe3e43134b4a01544",
     "scripts/exp_scalability.py": "9bed0a7e0a23c5708fd4472fa7bf33fe1a9b80e66bde4f694f7d71294b5fd415",
     "prototype/tcp_atsa.py": "8cf1ec63747960d7067d881b3184bd3fcf15ef2c8f4e80df6c366c29c7bb5b3b",
-    "config/expected_models.json": "485ca89fa65c4d870d5873c0dcd5d4f0c02571e0ac3f71d337c61693d2639622",
+    "config/expected_models.json": "556b81323c7e5000e738c32d6073c7ede7fd2bd1a9e3564de15896b7023c73b6",
     "docs/threat_model.md": "a3d9a3e7b10fcb94e5db18d0ce864805348429ba5a60773d8b033cac5aec48ac"
   },
   "sample_seed": 42,
