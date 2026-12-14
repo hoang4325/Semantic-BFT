@@ -252,9 +252,9 @@ def simulate_decision_rule_power_analysis(
     z_beta = float(stats.norm.ppf(target_power))
     thresholds = (
         ("stage1_experiment_wide_primary_alpha_0.025", 0.05 / 2.0, 2),
-        ("stage2_experiment_wide_holm_m7_first_step", 0.05 / 14.0, 14),
+        ("stage2_experiment_wide_holm_m9_first_step", 0.05 / 18.0, 18),
         ("sensitivity_per_dataset_primary_alpha_0.05", 0.05, 1),
-        ("reference_legacy_flat_holm_m16_first_step", 0.05 / 16.0, 16),
+        ("reference_legacy_flat_holm_m20_first_step", 0.05 / 20.0, 20),
     )
 
     def _find_mde_sigma(g_val: int, alpha_val: float, run_seed: int) -> dict[str, Any]:
@@ -562,6 +562,7 @@ def create_preregistration_manifest(
                 "atsa_no_projection",
                 "majority_vote",
                 "sync_mad",
+                "mad_then_phase2",
                 "bla_weak_validity",
                 "coordinate_wise_atsa",
                 "embedding_filter_krum_tm",
@@ -606,13 +607,17 @@ def create_preregistration_manifest(
                 "clustered by (dataset, sample_id), combined via intersection-union p_iu(h, d) = max_{m in confirmatory_models} p_m(h, d) "
                 "(reduces to p_primary(h, d) when |confirmatory_models| = 1). "
                 "Each dataset receives budget alpha / D (= 0.025 for D = 2; equivalent to multiplying p-values by D): "
-                "Stage 1 (Primary Confirmatory Gate per dataset d): p_adj(H_{1,d}) = min(1.0, D * p_iu(d / atsa_unbalanced / all)), "
-                "rejecting iff p_adj < 0.05 (unpenalized by ablations). "
-                "Stage 2 (Secondary Mechanistic & Ablation Holm Family per dataset d, m_2 <= 7): tested for confirmatory "
-                "rejection iff dataset d's Stage 1 gate rejects, with closed-testing adjusted p-value "
+                "Stage 1 (Primary Confirmatory Gate per dataset d, strictly 2 hypotheses total across D=2 and NO external baselines): "
+                "p_adj(H_{1,d}) = min(1.0, D * p_iu(d / atsa_unbalanced / all)), rejecting iff p_adj < 0.05. "
+                "Stage 2 (Secondary Directional Holm Family per dataset d, m_2 = 9): tested for confirmatory rejection "
+                "iff dataset d's Stage 1 gate rejects, testing ATSA cluster-paired mean CPD > comparator for "
+                "(atsa_unbalanced vs NR, triggered_subset) and (atsa_unbalanced > {atsa_no_peer_evidence, mad_then_phase2, "
+                "sync_mad, embedding_filter_krum_tm} x {all_samples, triggered_subset}), with closed-testing adjusted p-value "
                 "p_adj(H_{2,d,j}) = max(p_adj(H_{1,d}), min(1.0, D * p_Holm_Stage2_d(H_{2,d,j}))). "
+                "Demoted exploratory diagnostics outside the FWER budget: atsa_balanced (descriptive CPD/token trade-off) "
+                "and atsa_no_projection (cluster-level Safety Violation Rate with exact 95% Clopper-Pearson CI, no CPD test). "
                 "Per-model p-values, descriptive replication summaries, dataset-scoped unsplit gatekeeping (D=1), and "
-                "legacy flat Holm (m<=16) are exported in statistical_report.json for full transparency."
+                "legacy flat Holm (m<=20) are exported in statistical_report.json for full transparency."
             ),
             "hierarchical_testing_design": {
                 "experiment_wide_alpha": 0.05,
@@ -626,17 +631,24 @@ def create_preregistration_manifest(
                     "open-weights models reported descriptively."
                 ),
                 "stage1_primary_gate_per_dataset": [
-                    "(rcaeval, atsa_unbalanced, all_samples) @ alpha/2 = 0.025 on confirmatory_models",
-                    "(dbpedia, atsa_unbalanced, all_samples) @ alpha/2 = 0.025 on confirmatory_models",
+                    "(rcaeval, atsa_unbalanced vs nowak_rybicki_pure, all_samples) @ alpha/2 = 0.025 on confirmatory_models",
+                    "(dbpedia, atsa_unbalanced vs nowak_rybicki_pure, all_samples) @ alpha/2 = 0.025 on confirmatory_models",
                 ],
+                "stage2_family_size_m2_per_dataset": 9,
                 "stage2_gated_holm_family_per_dataset": [
-                    "(dataset, atsa_unbalanced, triggered_subset)",
-                    "(dataset, atsa_balanced, all_samples)",
-                    "(dataset, atsa_balanced, triggered_subset)",
-                    "(dataset, atsa_no_peer_evidence, all_samples)",
-                    "(dataset, atsa_no_peer_evidence, triggered_subset)",
-                    "(dataset, atsa_no_projection, all_samples)",
-                    "(dataset, atsa_no_projection, triggered_subset)",
+                    "(dataset, atsa_unbalanced > nowak_rybicki_pure, triggered_subset)",
+                    "(dataset, atsa_unbalanced > atsa_no_peer_evidence, all_samples)",
+                    "(dataset, atsa_unbalanced > atsa_no_peer_evidence, triggered_subset)",
+                    "(dataset, atsa_unbalanced > mad_then_phase2, all_samples)",
+                    "(dataset, atsa_unbalanced > mad_then_phase2, triggered_subset)",
+                    "(dataset, atsa_unbalanced > sync_mad, all_samples)",
+                    "(dataset, atsa_unbalanced > sync_mad, triggered_subset)",
+                    "(dataset, atsa_unbalanced > embedding_filter_krum_tm, all_samples)",
+                    "(dataset, atsa_unbalanced > embedding_filter_krum_tm, triggered_subset)",
+                ],
+                "exploratory_diagnostics_outside_fwer": [
+                    "atsa_balanced (descriptive token-compression trade-off, outside FWER)",
+                    "atsa_no_projection (cluster-level Safety Violation Rate + exact 95% Clopper-Pearson CI, no CPD hypothesis test, outside FWER)",
                 ],
                 "fwer_control": (
                     "Exact strong-sense experiment-wide FWER <= 0.05 across confirmatory_models, both datasets, "
@@ -647,10 +659,10 @@ def create_preregistration_manifest(
             "primary_holm_family": (
                 "Option (b) confirmatory primary model + experiment-wide parallel-split "
                 "two-stage family in table_main.tex (D=2 datasets, alpha/2=0.025 per dataset): "
-                "Stage 1 Primary Gate = {(dataset, atsa_unbalanced, all_samples)} at alpha/2=0.025; "
-                "Stage 2 Gated Holm-Bonferroni Family = {(dataset, atsa_unbalanced, triggered_subset)} U "
-                "({atsa_balanced, atsa_no_peer_evidence, atsa_no_projection} x {all_samples, triggered_subset}) "
-                "(m_2 <= 7 per dataset; pooled over preregistered attacks)."
+                "Stage 1 Primary Gate = {(dataset, atsa_unbalanced > nowak_rybicki_pure, all_samples)} (2 hypotheses total, no external baselines) at alpha/2=0.025; "
+                "Stage 2 Gated Holm-Bonferroni Family (m_2 = 9 per dataset) = {(dataset, atsa_unbalanced > nowak_rybicki_pure, triggered_subset)} U "
+                "{(dataset, atsa_unbalanced > comp, subset) : comp in {atsa_no_peer_evidence, mad_then_phase2, sync_mad, embedding_filter_krum_tm}, subset in {all_samples, triggered_subset}}. "
+                "atsa_balanced and atsa_no_projection are demoted to exploratory_diagnostics outside the FWER budget."
             ),
             "alpha": 0.05,
             "power_and_mde_analysis": power_analysis,
@@ -701,7 +713,7 @@ def create_preregistration_manifest(
                 "target": "IEEE Transactions on Parallel and Distributed Systems",
                 "criteria": [
                     "Real multi-process TCP + Ed25519 prototype measurements (prototype/tcp_atsa.py --mode multiprocess, 1 dedicated OS process per honest node) with per-node crypto critical path and wall-clock scaling matching theory.",
-                    "Empirical message/latency scaling exponents in scripts/exp_scalability.py matching theoretical O(n^2) / O(n^3) bounds.",
+                    "Exact silent-Byzantine message counts matching |H|n + 2R|H|n(1+|H|) = Theta(n^2 + R n^3) (and active-Byzantine honest message counts <= M_silent + R*2*f*|H|*n).",
                     "Effective non-zero paired cluster count G_nz >= 30.",
                 ],
             },

@@ -30,6 +30,16 @@ import numpy as np
 from scipy import stats
 
 PRIMARY_VARIANTS = ("atsa_unbalanced",)
+STAGE2_COMPARATOR_BASELINES = (
+    "atsa_no_peer_evidence",
+    "mad_then_phase2",
+    "sync_mad",
+    "embedding_filter_krum_tm",
+)
+EXPLORATORY_DIAGNOSTIC_VARIANTS = (
+    "atsa_balanced",
+    "atsa_no_projection",
+)
 ABLATION_VARIANTS = (
     "atsa_balanced",
     "atsa_no_peer_evidence",
@@ -328,8 +338,23 @@ def hierarchical_gatekeeping_adjust(
         effective_p_map = raw_p_family
 
     main_gate = _run_single_gatekeeping(effective_p_map)
+    stage1_hyps = [
+        f"{ds}/atsa_unbalanced/all"
+        for ds in datasets_present
+        if f"{ds}/atsa_unbalanced/all" in effective_p_map
+    ]
+    stage2_hyps_by_ds = {
+        ds: sorted(
+            k
+            for k in effective_p_map
+            if k.startswith(f"{ds}/") and k != f"{ds}/atsa_unbalanced/all"
+        )
+        for ds in datasets_present
+    }
     return {
         "datasets_in_experiment_wide_split": d_count,
+        "stage1_hypotheses": stage1_hyps,
+        "stage2_hypotheses_by_dataset": stage2_hyps_by_ds,
         "confirmatory_models_evaluated": model_names,
         "per_model_raw_p_values": (
             {m: {k: float(v) for k, v in pm.items()} for m, pm in per_model_raw_p.items()}
@@ -649,6 +674,10 @@ def _summarize_variant_subset(
             "safety_k": 0,
             "safety_pct": 0.0,
             "safety_cp": (0.0, 1.0),
+            "cluster_safety_k": 0,
+            "cluster_safety_n": 0,
+            "cluster_safety_pct": 0.0,
+            "cluster_safety_cp": (0.0, 1.0),
             "agree_k": 0,
             "agree_pct": 0.0,
             "agree_cp": (0.0, 1.0),
@@ -676,6 +705,7 @@ def _summarize_variant_subset(
     cpd_by_cluster: dict[tuple[str, str], list[float]] = defaultdict(list)
     delta_by_cluster: dict[tuple[str, str], list[float]] = defaultdict(list)
     lured_by_cluster: dict[tuple[str, str], list[bool]] = defaultdict(list)
+    safety_by_cluster: dict[tuple[str, str], list[bool]] = defaultdict(list)
     lured_k = 0
     lured_n = 0
     crash_deg_k = 0
@@ -687,6 +717,7 @@ def _summarize_variant_subset(
         cid = _cluster_id(r)
         c_val = float(r["cpd"])
         cpd_by_cluster[cid].append(c_val)
+        safety_by_cluster[cid].append(bool(r.get("safety_viol")))
         pk = _pair_key(r)
         atk = str(r.get("attack", ""))
         is_trig = (
@@ -747,6 +778,16 @@ def _summarize_variant_subset(
     )
 
     safety_k = sum(1 for r in v_recs if r.get("safety_viol"))
+    cluster_safety_n = len(safety_by_cluster)
+    cluster_safety_k = sum(1 for vals in safety_by_cluster.values() if any(vals))
+    cluster_safety_pct = (
+        (100.0 * cluster_safety_k / cluster_safety_n) if cluster_safety_n > 0 else 0.0
+    )
+    cluster_safety_cp = (
+        clopper_pearson_ci(cluster_safety_k, cluster_safety_n)
+        if cluster_safety_n > 0
+        else (0.0, 1.0)
+    )
     agree_k = sum(1 for r in v_recs if r.get("agree_viol"))
     leaf_pct = 100.0 * float(np.mean([float(r.get("leaf_acc", 0.0)) for r in v_recs]))
     dw_pct = 100.0 * float(np.mean([float(r.get("deep_wrong_rate", 0.0)) for r in v_recs]))
@@ -771,6 +812,10 @@ def _summarize_variant_subset(
         "safety_k": safety_k,
         "safety_pct": 100.0 * safety_k / n_r,
         "safety_cp": clopper_pearson_ci(safety_k, n_r),
+        "cluster_safety_k": cluster_safety_k,
+        "cluster_safety_n": cluster_safety_n,
+        "cluster_safety_pct": cluster_safety_pct,
+        "cluster_safety_cp": cluster_safety_cp,
         "agree_k": agree_k,
         "agree_pct": 100.0 * agree_k / n_r,
         "agree_cp": clopper_pearson_ci(agree_k, n_r),
@@ -856,12 +901,36 @@ def generate_table_main(
     }
     triggered_pair_keys = _get_triggered_pair_keys(main_recs)
 
-    # First pass: compute confirmatory display stats and per-model raw p-values for intersection-union gatekeeping
+    # First pass: compute confirmatory display stats, Stage 1/2 directional comparisons (ATSA > baseline),
+    # and demoted exploratory diagnostics (atsa_balanced, atsa_no_projection outside FWER family).
     computed: dict[tuple[str, str], dict[str, Any]] = {}
     descriptive_by_model: dict[str, dict[str, Any]] = {}
+    exploratory_diagnostics: dict[str, Any] = {}
     raw_p_family: dict[str, float] = {}
     per_model_raw_p: dict[str, dict[str, float]] = {m: {} for m in eval_models}
     per_model_mean_delta: dict[str, dict[str, float]] = {m: {} for m in eval_models}
+    stage2_atsa_vs_baseline_ci: dict[str, dict[str, float]] = {}
+
+    def _directional_paired_p(
+        atsa_subset: Sequence[Mapping[str, Any]],
+        base_subset: Sequence[Mapping[str, Any]],
+        seed_offset: int = 0,
+    ) -> tuple[dict[str, float], float]:
+        """Compute cluster-paired CPD(atsa_unbalanced) - CPD(baseline) CI and directional raw p."""
+        base_by_pk = {_pair_key(r): float(r["cpd"]) for r in base_subset}
+        diff_clusters: dict[tuple[str, str], list[float]] = defaultdict(list)
+        for r in atsa_subset:
+            pk = _pair_key(r)
+            if pk in base_by_pk:
+                diff_clusters[_cluster_id(r)].append(float(r["cpd"]) - base_by_pk[pk])
+        d_ci = cluster_bootstrap_ci(diff_clusters, n_bootstrap=10_000, seed=42 + seed_offset)
+        p_raw = (
+            max(d_ci["bootstrap_p"], d_ci["wilcoxon_p"])
+            if d_ci["n_clusters"] >= 5
+            else d_ci["bootstrap_p"]
+        )
+        p_dir = p_raw if d_ci["mean"] > 0.0 else 1.0
+        return d_ci, p_dir
 
     for ds in datasets_present:
         ds_display_recs = [r for r in display_main_recs if str(r["dataset"]) == ds]
@@ -874,6 +943,37 @@ def generate_table_main(
             st_all = _summarize_variant_subset(v_all, nr_by_key, nr_dist_by_key, triggered_pair_keys)
             st_trig = _summarize_variant_subset(v_trig, nr_by_key, nr_dist_by_key, triggered_pair_keys)
             computed[(ds, var)] = {"all": st_all, "trig": st_trig}
+
+            # Demoted exploratory diagnostics (strictly OUTSIDE FWER family)
+            if var == "atsa_balanced":
+                exploratory_diagnostics[f"{ds}/atsa_balanced"] = {
+                    "role": "exploratory_diagnostic_outside_fwer",
+                    "all_n_runs": st_all["n_runs"],
+                    "all_n_clusters": st_all["n_clusters"],
+                    "all_cpd_cluster_ci": st_all["cpd_ci"],
+                    "all_delta_vs_nr_cluster_ci": st_all["delta_ci"],
+                    "triggered_n_runs": st_trig["n_runs"],
+                    "triggered_cpd_cluster_ci": st_trig["cpd_ci"],
+                    "triggered_delta_vs_nr_cluster_ci": st_trig["delta_ci"],
+                }
+            elif var == "atsa_no_projection":
+                exploratory_diagnostics[f"{ds}/atsa_no_projection_safety"] = {
+                    "role": "exploratory_safety_diagnostic_outside_fwer_no_cpd_test",
+                    "all_n_runs": st_all["n_runs"],
+                    "all_n_clusters": st_all["n_clusters"],
+                    "safety_viol_cluster_k": st_all["cluster_safety_k"],
+                    "safety_viol_cluster_n": st_all["cluster_safety_n"],
+                    "safety_viol_cluster_pct": st_all["cluster_safety_pct"],
+                    "safety_viol_cluster_clopper_pearson_pct": [
+                        100 * x for x in st_all["cluster_safety_cp"]
+                    ],
+                    "safety_viol_run_k": st_all["safety_k"],
+                    "safety_viol_run_n": st_all["n_runs"],
+                    "safety_viol_run_pct": st_all["safety_pct"],
+                    "safety_viol_run_clopper_pearson_pct": [
+                        100 * x for x in st_all["safety_cp"]
+                    ],
+                }
 
             # Also record descriptive replication summaries for any non-confirmatory open models present.
             for desc_m in descriptive_replication_models_present:
@@ -904,68 +1004,95 @@ def generate_table_main(
                         ],
                     }
 
-            if var in PRIMARY_VARIANTS + ABLATION_VARIANTS:
-                d_all = st_all["delta_ci"]
-                p_raw_all = (
-                    max(d_all["bootstrap_p"], d_all["wilcoxon_p"])
-                    if d_all["n_clusters"] >= 5
-                    else d_all["bootstrap_p"]
-                )
-                raw_p_family[f"{ds}/{var}/all"] = p_raw_all
+        # Populate confirmatory Stage 1 (atsa_unbalanced vs NR, all) and Stage 2 (m2 <= 9 per dataset):
+        #   1. atsa_unbalanced vs NR on triggered_subset
+        #   2..9. atsa_unbalanced > {atsa_no_peer_evidence, mad_then_phase2, sync_mad, embedding_filter_krum_tm}
+        #         on both {all, triggered_subset}.
+        atsa_disp_all = [r for r in ds_display_recs if r["variant"] == "atsa_unbalanced"]
+        atsa_disp_tr = [r for r in atsa_disp_all if _pair_key(r) in triggered_pair_keys]
+        atsa_full_all = [r for r in ds_all_recs if r["variant"] == "atsa_unbalanced"]
+        atsa_full_tr = [r for r in atsa_full_all if _pair_key(r) in triggered_pair_keys]
 
-                has_trig = st_trig["n_runs"] > 0
-                if has_trig:
-                    d_tr = st_trig["delta_ci"]
-                    p_raw_tr = (
-                        max(d_tr["bootstrap_p"], d_tr["wilcoxon_p"])
-                        if d_tr["n_clusters"] >= 5
-                        else d_tr["bootstrap_p"]
-                    )
-                    raw_p_family[f"{ds}/{var}/trig"] = p_raw_tr
+        if atsa_disp_all:
+            nr_disp_all = [r for r in ds_display_recs if r["variant"] == "nowak_rybicki_pure"]
+            nr_disp_tr = [r for r in nr_disp_all if _pair_key(r) in triggered_pair_keys]
+            nr_full_all = [r for r in ds_all_recs if r["variant"] == "nowak_rybicki_pure"]
+            nr_full_tr = [r for r in nr_full_all if _pair_key(r) in triggered_pair_keys]
 
-                # Compute per-model p_m = max(p_boot, p_wilcoxon) for confirmatory models only
-                v_all_full = [r for r in ds_all_recs if r["variant"] == var]
-                v_trig_full = [r for r in v_all_full if _pair_key(r) in triggered_pair_keys]
+            # Stage 1 Primary Gate: {ds}/atsa_unbalanced/all (ATSA > NR)
+            d_s1, p_s1 = _directional_paired_p(atsa_disp_all, nr_disp_all, seed_offset=1)
+            raw_p_family[f"{ds}/atsa_unbalanced/all"] = p_s1
+            stage2_atsa_vs_baseline_ci[f"{ds}/atsa_unbalanced/all"] = d_s1
+            for m_tag in eval_models:
+                ma = [r for r in atsa_full_all if str(r.get("model_tag", "default")) == m_tag]
+                mb = [r for r in nr_full_all if str(r.get("model_tag", "default")) == m_tag]
+                if ma and mb:
+                    md, mp = _directional_paired_p(ma, mb, seed_offset=1)
+                    per_model_mean_delta[m_tag][f"{ds}/atsa_unbalanced/all"] = round(md["mean"], 6)
+                    per_model_raw_p[m_tag][f"{ds}/atsa_unbalanced/all"] = mp
+                else:
+                    per_model_mean_delta[m_tag][f"{ds}/atsa_unbalanced/all"] = 0.0
+                    per_model_raw_p[m_tag][f"{ds}/atsa_unbalanced/all"] = 1.0
+
+            # Stage 2 Hypothesis #1: {ds}/atsa_unbalanced/trig (ATSA > NR on Triggered Subset)
+            if atsa_disp_tr and nr_disp_tr:
+                d_tr, p_tr = _directional_paired_p(atsa_disp_tr, nr_disp_tr, seed_offset=2)
+                raw_p_family[f"{ds}/atsa_unbalanced/trig"] = p_tr
+                stage2_atsa_vs_baseline_ci[f"{ds}/atsa_unbalanced/trig"] = d_tr
                 for m_tag in eval_models:
-                    m_all = [r for r in v_all_full if str(r.get("model_tag", "default")) == m_tag]
-                    if m_all:
-                        mst_all = _summarize_variant_subset(
-                            m_all, nr_by_key, nr_dist_by_key, triggered_pair_keys
-                        )
-                        md_all = mst_all["delta_ci"]
-                        mp_all = (
-                            max(md_all["bootstrap_p"], md_all["wilcoxon_p"])
-                            if md_all["n_clusters"] >= 5
-                            else md_all["bootstrap_p"]
-                        )
-                        # Directional improvement guard: negative/zero mean delta cannot pass an improvement gate.
-                        per_model_mean_delta[m_tag][f"{ds}/{var}/all"] = round(md_all["mean"], 6)
-                        per_model_raw_p[m_tag][f"{ds}/{var}/all"] = (
-                            mp_all if md_all["mean"] > 0.0 else 1.0
-                        )
+                    ma = [r for r in atsa_full_tr if str(r.get("model_tag", "default")) == m_tag]
+                    mb = [r for r in nr_full_tr if str(r.get("model_tag", "default")) == m_tag]
+                    if ma and mb:
+                        md, mp = _directional_paired_p(ma, mb, seed_offset=2)
+                        per_model_mean_delta[m_tag][f"{ds}/atsa_unbalanced/trig"] = round(md["mean"], 6)
+                        per_model_raw_p[m_tag][f"{ds}/atsa_unbalanced/trig"] = mp
                     else:
-                        per_model_mean_delta[m_tag][f"{ds}/{var}/all"] = 0.0
-                        per_model_raw_p[m_tag][f"{ds}/{var}/all"] = 1.0
+                        per_model_mean_delta[m_tag][f"{ds}/atsa_unbalanced/trig"] = 0.0
+                        per_model_raw_p[m_tag][f"{ds}/atsa_unbalanced/trig"] = 1.0
 
-                    if has_trig:
-                        m_tr = [r for r in v_trig_full if str(r.get("model_tag", "default")) == m_tag]
-                        if m_tr:
-                            mst_tr = _summarize_variant_subset(
-                                m_tr, nr_by_key, nr_dist_by_key, triggered_pair_keys
-                            )
-                            md_tr = mst_tr["delta_ci"]
-                            mp_tr = (
-                                max(md_tr["bootstrap_p"], md_tr["wilcoxon_p"])
-                                if md_tr["n_clusters"] >= 5
-                                else md_tr["bootstrap_p"]
-                            )
-                            per_model_mean_delta[m_tag][f"{ds}/{var}/trig"] = round(md_tr["mean"], 6)
-                            per_model_raw_p[m_tag][f"{ds}/{var}/trig"] = (
-                                mp_tr if md_tr["mean"] > 0.0 else 1.0
-                            )
+            # Stage 2 Hypotheses #2..9: ATSA > comparator on {all, triggered_subset}
+            for c_idx, comp in enumerate(STAGE2_COMPARATOR_BASELINES):
+                comp_disp_all = [r for r in ds_display_recs if r["variant"] == comp]
+                if not comp_disp_all:
+                    continue
+                comp_disp_tr = [r for r in comp_disp_all if _pair_key(r) in triggered_pair_keys]
+                comp_full_all = [r for r in ds_all_recs if r["variant"] == comp]
+                comp_full_tr = [r for r in comp_full_all if _pair_key(r) in triggered_pair_keys]
+
+                h_all = f"{ds}/atsa_vs_{comp}/all"
+                dc_a, pc_a = _directional_paired_p(
+                    atsa_disp_all, comp_disp_all, seed_offset=10 + 2 * c_idx
+                )
+                raw_p_family[h_all] = pc_a
+                stage2_atsa_vs_baseline_ci[h_all] = dc_a
+                for m_tag in eval_models:
+                    ma = [r for r in atsa_full_all if str(r.get("model_tag", "default")) == m_tag]
+                    mb = [r for r in comp_full_all if str(r.get("model_tag", "default")) == m_tag]
+                    if ma and mb:
+                        md, mp = _directional_paired_p(ma, mb, seed_offset=10 + 2 * c_idx)
+                        per_model_mean_delta[m_tag][h_all] = round(md["mean"], 6)
+                        per_model_raw_p[m_tag][h_all] = mp
+                    else:
+                        per_model_mean_delta[m_tag][h_all] = 0.0
+                        per_model_raw_p[m_tag][h_all] = 1.0
+
+                if atsa_disp_tr and comp_disp_tr:
+                    h_tr = f"{ds}/atsa_vs_{comp}/trig"
+                    dc_t, pc_t = _directional_paired_p(
+                        atsa_disp_tr, comp_disp_tr, seed_offset=11 + 2 * c_idx
+                    )
+                    raw_p_family[h_tr] = pc_t
+                    stage2_atsa_vs_baseline_ci[h_tr] = dc_t
+                    for m_tag in eval_models:
+                        ma = [r for r in atsa_full_tr if str(r.get("model_tag", "default")) == m_tag]
+                        mb = [r for r in comp_full_tr if str(r.get("model_tag", "default")) == m_tag]
+                        if ma and mb:
+                            md, mp = _directional_paired_p(ma, mb, seed_offset=11 + 2 * c_idx)
+                            per_model_mean_delta[m_tag][h_tr] = round(md["mean"], 6)
+                            per_model_raw_p[m_tag][h_tr] = mp
                         else:
-                            per_model_mean_delta[m_tag][f"{ds}/{var}/trig"] = 0.0
-                            per_model_raw_p[m_tag][f"{ds}/{var}/trig"] = 1.0
+                            per_model_mean_delta[m_tag][h_tr] = 0.0
+                            per_model_raw_p[m_tag][h_tr] = 1.0
 
     gate_res = hierarchical_gatekeeping_adjust(
         raw_p_family,
@@ -979,13 +1106,22 @@ def generate_table_main(
         r"\begin{table*}[t]",
         r"\centering",
         r"\scriptsize",
-        r"\caption{Main benchmark results reporting \textbf{All Samples} and \textbf{Triggered Subset} in parallel. Primary ATSA is separated from Phase-1 ablations, distributed baselines, and centralized references. 95\% CIs on CPD / $\Delta$CPD use 10,000-resample Cluster Bootstrap by \texttt{sample\_id}; Directional Luring Rate is evaluated strictly on triggered targeted-attack runs ($d_T(y, v_{\text{target}}) < d_T(y_{\text{NR}}, v_{\text{target}})$) and aggregated at the independent \texttt{sample\_id} cluster level (any triggered targeted run lured) with exact 95\% Clopper--Pearson CIs; significance stars vs.\ Nowak--Rybicki Pure use experiment-wide two-stage parallel-split serial gatekeeping (strong-sense FWER $\le 0.05$ across all $D$ datasets: Stage~1 primary gate \texttt{atsa\_unbalanced} All Samples at $\alpha/D$, passing $\alpha/D$ to dataset-level Stage~2 Holm--Bonferroni over the remaining secondary/ablation cells iff Stage~1 rejects; $^{*} p_{\text{adj}}<0.05$, $^{**} p_{\text{adj}}<0.01$).}",
+        r"\caption{Main benchmark results reporting \textbf{All Samples} and \textbf{Triggered Subset} in parallel. Primary ATSA is separated from Phase-1 ablations, distributed baselines, and centralized references. 95\% CIs on CPD / $\Delta$CPD use 10,000-resample Cluster Bootstrap by \texttt{sample\_id}; Directional Luring Rate is evaluated strictly on triggered targeted-attack runs ($d_T(y, v_{\text{target}}) < d_T(y_{\text{NR}}, v_{\text{target}})$) and aggregated at the independent \texttt{sample\_id} cluster level with exact 95\% Clopper--Pearson CIs. Confirmatory hypothesis testing uses experiment-wide two-stage parallel-split serial gatekeeping (strong-sense FWER $\le 0.05$ across $D=2$ datasets, $\alpha/2=0.025$ per dataset): Stage~1 tests ONLY \texttt{atsa\_unbalanced} vs.\ Nowak--Rybicki Pure on All Samples ($^{*} p_{\text{adj}}<0.05$, $^{**} p_{\text{adj}}<0.01$); iff Stage~1 rejects, Stage~2 tests $m_2=9$ directional Holm--Bonferroni hypotheses per dataset (\texttt{atsa\_unbalanced} Triggered vs.\ NR and \texttt{atsa\_unbalanced} $>$ \{\texttt{atsa\_no\_peer\_evidence}, \texttt{mad\_then\_phase2}, \texttt{sync\_mad}, \texttt{embedding\_filter\_krum\_tm}\} on All \& Triggered; $^{\dagger} p_{\text{adj}}<0.05$, $^{\dagger\dagger} p_{\text{adj}}<0.01$ denotes ATSA superiority over that comparator). \texttt{atsa\_balanced} and \texttt{atsa\_no\_projection} are exploratory diagnostics outside the FWER budget (\texttt{atsa\_no\_projection} reports cluster-level Safety Violation Rate [95\% CP CI] with no CPD hypothesis test).}",
         r"\label{tab:main_results}",
         r"\begin{tabular}{llcccccccc}",
         r"\toprule",
         r"Dataset & Method & Safety/Agree (\%) & All CPD [95\% CI] & All $\Delta$CPD & All Leaf (\%) & Trig.\ CPD [95\% CI] & Trig.\ $\Delta$CPD / Leaf & Dir.\ Luring [95\% CP] & Calls \\",
         r"\midrule",
     ]
+
+    def _dagger_stars(adj_p: float, mean_diff: float) -> str:
+        if mean_diff <= 0.0:
+            return ""
+        if adj_p < 0.01:
+            return r"^{\dagger\dagger}"
+        if adj_p < 0.05:
+            return r"^{\dagger}"
+        return ""
 
     for d_idx, ds in enumerate(datasets_present):
         ds_label = "DBpedia" if ds == "dbpedia" else ("RCAEval RE2" if ds == "rcaeval" else _latex_escape(ds))
@@ -1006,8 +1142,17 @@ def generate_table_main(
 
                 ca = st_a["cpd_ci"]
                 da = st_a["delta_ci"]
-                adj_p_a = hier_adjusted.get(f"{ds}/{var}/all", 1.0)
-                stars_a = _sig_stars(adj_p_a, da["mean"]) if var in PRIMARY_VARIANTS + ABLATION_VARIANTS else ""
+                if var in PRIMARY_VARIANTS:
+                    adj_p_a = hier_adjusted.get(f"{ds}/atsa_unbalanced/all", 1.0)
+                    stars_a = _sig_stars(adj_p_a, da["mean"])
+                elif var in STAGE2_COMPARATOR_BASELINES:
+                    k_cmp_a = f"{ds}/atsa_vs_{var}/all"
+                    adj_p_a = hier_adjusted.get(k_cmp_a, 1.0)
+                    d_cmp_a = stage2_atsa_vs_baseline_ci.get(k_cmp_a, {}).get("mean", 0.0)
+                    stars_a = _dagger_stars(adj_p_a, d_cmp_a)
+                else:
+                    # Exploratory diagnostics (atsa_balanced, atsa_no_projection) and non-tested references: NO stars
+                    stars_a = ""
 
                 all_cpd_str = f"${ca['mean']:.3f}$ $[{ca['ci_low']:.3f},{ca['ci_high']:.3f}]$"
                 all_delta_str = (
@@ -1019,8 +1164,16 @@ def generate_table_main(
                 if st_t["n_runs"] > 0 and var not in ("centralized_oracle", "centralized_zscore_heuristic"):
                     ct = st_t["cpd_ci"]
                     dt = st_t["delta_ci"]
-                    adj_p_t = hier_adjusted.get(f"{ds}/{var}/trig", 1.0)
-                    stars_t = _sig_stars(adj_p_t, dt["mean"]) if var in PRIMARY_VARIANTS + ABLATION_VARIANTS else ""
+                    if var in PRIMARY_VARIANTS:
+                        adj_p_t = hier_adjusted.get(f"{ds}/atsa_unbalanced/trig", 1.0)
+                        stars_t = _sig_stars(adj_p_t, dt["mean"])
+                    elif var in STAGE2_COMPARATOR_BASELINES:
+                        k_cmp_t = f"{ds}/atsa_vs_{var}/trig"
+                        adj_p_t = hier_adjusted.get(k_cmp_t, 1.0)
+                        d_cmp_t = stage2_atsa_vs_baseline_ci.get(k_cmp_t, {}).get("mean", 0.0)
+                        stars_t = _dagger_stars(adj_p_t, d_cmp_t)
+                    else:
+                        stars_t = ""
                     trig_cpd_str = f"${ct['mean']:.3f}$ $[{ct['ci_low']:.3f},{ct['ci_high']:.3f}]$"
                     trig_dl_str = (
                         f"$+0.000$ / {st_t['leaf_pct']:.1f}\\%"
@@ -1040,6 +1193,14 @@ def generate_table_main(
                     cp_l, cp_h = st_t["cluster_luring_cp"]
                     lure_str = f"{st_t['cluster_luring_pct']:.1f}\\% $[{100*cp_l:.1f},{100*cp_h:.1f}]$"
 
+                if var == "atsa_no_projection":
+                    sc_l, sc_h = st_a["cluster_safety_cp"]
+                    safety_cell = (
+                        f"{st_a['cluster_safety_pct']:.1f} $[{100*sc_l:.1f},{100*sc_h:.1f}]$ / {st_a['agree_pct']:.1f}"
+                    )
+                else:
+                    safety_cell = f"{st_a['safety_pct']:.1f} / {st_a['agree_pct']:.1f}"
+
                 ds_cell = ds_label if first_in_ds else ""
                 first_in_ds = False
                 m_cell = VARIANT_DISPLAY.get(var, _latex_escape(var))
@@ -1047,7 +1208,7 @@ def generate_table_main(
                     m_cell = r"\textbf{" + m_cell + "}"
 
                 lines.append(
-                    f"{ds_cell} & {m_cell} & {st_a['safety_pct']:.1f} / {st_a['agree_pct']:.1f} & "
+                    f"{ds_cell} & {m_cell} & {safety_cell} & "
                     f"{all_cpd_str} & {all_delta_str} & {st_a['leaf_pct']:.1f} & "
                     f"{trig_cpd_str} & {trig_dl_str} & {lure_str} & {st_a['avg_calls']:.2f} \\\\"
                 )
@@ -1062,6 +1223,10 @@ def generate_table_main(
 
     return {
         "raw_p_values": raw_p_family,
+        "stage1_hypotheses": gate_res["stage1_hypotheses"],
+        "stage2_hypotheses_by_dataset": gate_res["stage2_hypotheses_by_dataset"],
+        "stage2_atsa_vs_baseline_cluster_ci": stage2_atsa_vs_baseline_ci,
+        "exploratory_diagnostics": exploratory_diagnostics,
         "models_present_in_results": models_present,
         "confirmatory_models_evaluated": gate_res["confirmatory_models_evaluated"],
         "descriptive_replication_models_present": descriptive_replication_models_present,
@@ -1088,6 +1253,12 @@ def generate_table_main(
                 "all_delta_cluster_ci": val["all"]["delta_ci"],
                 "all_leaf_pct": val["all"]["leaf_pct"],
                 "all_safety_clopper_pearson_pct": [100 * x for x in val["all"]["safety_cp"]],
+                "all_safety_cluster_k": val["all"]["cluster_safety_k"],
+                "all_safety_cluster_n": val["all"]["cluster_safety_n"],
+                "all_safety_cluster_pct": val["all"]["cluster_safety_pct"],
+                "all_safety_cluster_clopper_pearson_pct": [
+                    100 * x for x in val["all"]["cluster_safety_cp"]
+                ],
                 "triggered_targeted_luring_cluster_k": val["trig"]["cluster_lured_k"],
                 "triggered_targeted_luring_cluster_n": val["trig"]["cluster_lured_n"],
                 "triggered_targeted_luring_cluster_pct": val["trig"]["cluster_luring_pct"],

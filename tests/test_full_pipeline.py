@@ -802,21 +802,22 @@ def test_pilot_holdout_exclusion_and_statistical_helpers(tmp_path: Path) -> None
     raw_hier = {
         "rcaeval/atsa_unbalanced/all": 0.012,
         "rcaeval/atsa_unbalanced/trig": 0.004,
-        "rcaeval/atsa_balanced/all": 0.030,
+        "rcaeval/atsa_vs_sync_mad/all": 0.030,
         "dbpedia/atsa_unbalanced/all": 0.180,
         "dbpedia/atsa_unbalanced/trig": 0.0001,
-        "dbpedia/atsa_balanced/all": 0.001,
+        "dbpedia/atsa_vs_sync_mad/all": 0.001,
     }
     h_res = hierarchical_gatekeeping_adjust(raw_hier, ["rcaeval", "dbpedia"], alpha=0.05)
     h_p = h_res["hierarchical_gatekeeping_p_values"]
     assert h_res["datasets_in_experiment_wide_split"] == 2
+    assert h_res["stage1_hypotheses"] == ["rcaeval/atsa_unbalanced/all", "dbpedia/atsa_unbalanced/all"]
     assert h_res["stage1_gate_passed_by_dataset"] == {"rcaeval": True, "dbpedia": False}
     assert h_p["rcaeval/atsa_unbalanced/all"] == pytest.approx(0.024)  # 2 * 0.012
     assert h_p["rcaeval/atsa_unbalanced/trig"] == pytest.approx(0.024)  # max(0.024, 2*(2*0.004=0.008)=0.016)
-    assert h_p["rcaeval/atsa_balanced/all"] == pytest.approx(0.060)  # max(0.024, 2*(1*0.030)=0.060)
+    assert h_p["rcaeval/atsa_vs_sync_mad/all"] == pytest.approx(0.060)  # max(0.024, 2*(1*0.030)=0.060)
     assert h_p["dbpedia/atsa_unbalanced/all"] == pytest.approx(0.360)  # 2 * 0.180
     assert h_p["dbpedia/atsa_unbalanced/trig"] == pytest.approx(0.360)
-    assert h_p["dbpedia/atsa_balanced/all"] == pytest.approx(0.360)
+    assert h_p["dbpedia/atsa_vs_sync_mad/all"] == pytest.approx(0.360)
     # Per-dataset unsplit (D=1) sensitivity still available
     assert h_res["per_dataset_gatekeeping_p_values"]["rcaeval/atsa_unbalanced/all"] == pytest.approx(0.012)
     # Flat Holm would have penalized rcaeval/atsa_unbalanced/all much more heavily
@@ -1008,6 +1009,100 @@ def test_pilot_holdout_exclusion_and_statistical_helpers(tmp_path: Path) -> None
         "authority_impersonation",
         "debug_mode",
     }
+
+    # 5d. WP5: Stage 1 has strictly 2 hypotheses (no external baselines), Stage 2 has m2=9 per dataset,
+    #     directional ATSA > baseline guard, and atsa_balanced / atsa_no_projection demoted to exploratory!
+    wp5_dir = tmp_path / "wp5_stage2_m9"
+    wp5_dir.mkdir()
+    wp5_rows = []
+    # 12 clusters per dataset across both rcaeval and dbpedia
+    for ds in ("rcaeval", "dbpedia"):
+        schema = "T_B" if ds == "rcaeval" else "dbpedia_3level"
+        for i in range(12):
+            # ATSA beats NR (+0.5), beats sync_mad (+0.4), beats mad_then_phase2 (+0.3),
+            # beats atsa_no_peer_evidence (+0.3), but LOSES to embedding_filter_krum_tm (-0.1 -> p=1.0!)
+            var_cpds = {
+                "nowak_rybicki_pure": 0.30,
+                "atsa_unbalanced": 0.80,
+                "atsa_no_peer_evidence": 0.50,
+                "mad_then_phase2": 0.50,
+                "sync_mad": 0.40,
+                "embedding_filter_krum_tm": 0.90,  # ATSA < emb -> directional p MUST be 1.0!
+                "atsa_balanced": 0.78,
+                "atsa_no_projection": 0.82,
+            }
+            for var, cpd_v in var_cpds.items():
+                wp5_rows.append(
+                    {
+                        "suite": "main",
+                        "dataset": ds,
+                        "schema_name": schema,
+                        "sample_id": f"{ds}_{i}",
+                        "config_id": "n5_f1",
+                        "wait_mode": "strict",
+                        "tau": 2,
+                        "attack": "static_whitebox_luring",
+                        "variant": var,
+                        "seed": 42,
+                        "model_tag": "model_A",
+                        "response_models": ["model_A"],
+                        "cpd": cpd_v,
+                        "structural_triggered": True,
+                        "triggered": var.startswith("atsa_"),
+                        "honest_count": 4,
+                        "honest_llm_calls": 8 if var != "nowak_rybicki_pure" else 4,
+                        "total_tokens": 100,
+                        "safety_viol": (var == "atsa_no_projection" and i < 3),
+                        "agree_viol": False,
+                    }
+                )
+    (wp5_dir / "full_summary.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in wp5_rows) + "\n", encoding="utf-8"
+    )
+    generate_all_artifacts(results_dirs=[wp5_dir], out_dir=tmp_path / "wp5_art_out")
+    wp5_stat = json.loads((tmp_path / "wp5_art_out" / "statistical_report.json").read_text(encoding="utf-8"))
+    # Stage 1 MUST have strictly 2 hypotheses and zero external baselines
+    assert wp5_stat["stage1_hypotheses"] == [
+        "dbpedia/atsa_unbalanced/all",
+        "rcaeval/atsa_unbalanced/all",
+    ]
+    assert len(wp5_stat["stage1_hypotheses"]) == 2
+    for s1h in wp5_stat["stage1_hypotheses"]:
+        assert all(
+            b not in s1h
+            for b in ("sync_mad", "mad_then_phase2", "embedding_filter_krum_tm", "atsa_no_peer_evidence")
+        )
+    # Stage 2 MUST have exactly m2 = 9 hypotheses per dataset
+    for ds in ("rcaeval", "dbpedia"):
+        s2_ds = wp5_stat["stage2_hypotheses_by_dataset"][ds]
+        assert len(s2_ds) == 9, f"Expected m2=9 for {ds}, got {len(s2_ds)}: {s2_ds}"
+        assert set(s2_ds) == {
+            f"{ds}/atsa_unbalanced/trig",
+            f"{ds}/atsa_vs_atsa_no_peer_evidence/all",
+            f"{ds}/atsa_vs_atsa_no_peer_evidence/trig",
+            f"{ds}/atsa_vs_mad_then_phase2/all",
+            f"{ds}/atsa_vs_mad_then_phase2/trig",
+            f"{ds}/atsa_vs_sync_mad/all",
+            f"{ds}/atsa_vs_sync_mad/trig",
+            f"{ds}/atsa_vs_embedding_filter_krum_tm/all",
+            f"{ds}/atsa_vs_embedding_filter_krum_tm/trig",
+        }
+        # ATSA > sync_mad passes (< 0.05); ATSA < embedding_filter_krum_tm gets directional p == 1.0!
+        assert wp5_stat["hierarchical_gatekeeping_p_values"][f"{ds}/atsa_vs_sync_mad/all"] < 0.05
+        assert wp5_stat["raw_p_values"][f"{ds}/atsa_vs_embedding_filter_krum_tm/all"] == pytest.approx(1.0)
+        assert wp5_stat["hierarchical_gatekeeping_p_values"][
+            f"{ds}/atsa_vs_embedding_filter_krum_tm/all"
+        ] == pytest.approx(1.0)
+        # Demoted exploratory diagnostics MUST NOT appear in FWER hypothesis family!
+        assert f"{ds}/atsa_balanced/all" not in wp5_stat["hierarchical_gatekeeping_p_values"]
+        assert f"{ds}/atsa_no_projection/all" not in wp5_stat["hierarchical_gatekeeping_p_values"]
+        assert f"{ds}/atsa_balanced" in wp5_stat["exploratory_diagnostics"]
+        noproj_diag = wp5_stat["exploratory_diagnostics"][f"{ds}/atsa_no_projection_safety"]
+        assert noproj_diag["safety_viol_cluster_k"] == 3
+        assert noproj_diag["safety_viol_cluster_n"] == 12
+        assert noproj_diag["safety_viol_cluster_pct"] == pytest.approx(25.0)
+        cp_lo, cp_hi = noproj_diag["safety_viol_cluster_clopper_pearson_pct"]
+        assert 0.0 < cp_lo < 25.0 < cp_hi < 100.0
 
     # 6. Alias normalization & real-time mid-run response_model drift guard in LLMClient
     assert normalize_model_id("ag/gemini-4-hydrogen") == "gemini-4-hydrogen"
@@ -1264,11 +1359,12 @@ def test_pilot_holdout_exclusion_and_statistical_helpers(tmp_path: Path) -> None
     rca_tbl = pw_sim["standardized_mde_in_sigma_by_dataset"]["rcaeval"]
     assert (
         rca_tbl["stage1_experiment_wide_primary_alpha_0.025"]["analytical_mde_in_sigma"]
-        < rca_tbl["reference_legacy_flat_holm_m16_first_step"]["analytical_mde_in_sigma"]
+        < rca_tbl["stage2_experiment_wide_holm_m9_first_step"]["analytical_mde_in_sigma"]
+        < rca_tbl["reference_legacy_flat_holm_m20_first_step"]["analytical_mde_in_sigma"]
     )
     assert (
         rca_tbl["stage1_experiment_wide_primary_alpha_0.025"]["simulated_max_rule_mde_in_sigma"]
-        < rca_tbl["reference_legacy_flat_holm_m16_first_step"]["simulated_max_rule_mde_in_sigma"]
+        < rca_tbl["reference_legacy_flat_holm_m20_first_step"]["simulated_max_rule_mde_in_sigma"]
     )
 
 
@@ -1640,11 +1736,17 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
     )
     assert "multi_model_power_note" in manifest["primary_endpoint_spec"]["power_and_mde_analysis"]
     assert "hierarchical_testing_design" in manifest["primary_endpoint_spec"]
+    assert manifest["primary_endpoint_spec"]["hierarchical_testing_design"]["stage2_family_size_m2_per_dataset"] == 9
+    assert len(manifest["primary_endpoint_spec"]["hierarchical_testing_design"]["stage2_gated_holm_family_per_dataset"]) == 9
     assert "manuscript_venue_decision_rules" in manifest
     assert manifest["manuscript_venue_decision_rules"]["status"] == "DESCRIPTIVE_SUBMISSION_ROUTING_ONLY_NON_STATISTICAL"
     assert {"TDSC", "TPDS", "FGCS_or_KBS"}.issubset(manifest["manuscript_venue_decision_rules"].keys())
+    tpds_text = " ".join(manifest["manuscript_venue_decision_rules"]["TPDS"]["criteria"])
+    assert "|H|n + 2R|H|n(1+|H|) = Theta(n^2 + R n^3)" in tpds_text
     pma = manifest["primary_endpoint_spec"]["power_and_mde_analysis"]
     assert pma["pilot_independent"] is True
+    assert "stage2_experiment_wide_holm_m9_first_step" in pma["standardized_mde_in_sigma_by_dataset"]["rcaeval"]
+    assert pma["standardized_mde_in_sigma_by_dataset"]["rcaeval"]["stage2_experiment_wide_holm_m9_first_step"]["effective_divisor_m"] == 18
     assert "pilot_calibrated_estimates" not in pma
     assert "dbpedia_power_and_null_interpretation_policy" in pma
     app = manifest["non_binding_pilot_appendix"]
