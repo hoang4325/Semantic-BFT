@@ -1720,6 +1720,7 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
         dbpedia_limit=15,
         sample_seed=42,
         model_id="mock/audit-model",
+        enforce_clean_git=False,
     )
     assert man_path.is_file()
     assert manifest["schema_version"] == "1.5"
@@ -1760,6 +1761,7 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
         "src/adversary.py",
         "scripts/run_full_benchmark.py",
         "scripts/verify_endpoints.py",
+        "scripts/verify_manifest.py",
         "scripts/exp_scalability.py",
         "prototype/tcp_atsa.py",
     ):
@@ -1768,3 +1770,77 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
     assert manifest["temperature"] == {"distributed_honest": 0.3, "centralized_oracle": 0.0}
     assert (set(manifest["holdout_sample_ids"]["rcaeval"]) & excluded_ids) == set()
     assert (set(manifest["holdout_sample_ids"]["dbpedia"]) & excluded_ids) == set()
+
+
+def test_wp7_verify_manifest_and_freeze_dirty_guard(tmp_path: Path) -> None:
+    """WP7: verify_manifest.py compares script_sha256s vs git blob & working tree; freeze refuses dirty/blob-drift."""
+    import hashlib
+    import shutil
+    import subprocess
+    import sys
+
+    if shutil.which("git") is None:
+        pytest.skip("git executable not available")
+
+    repo = tmp_path / "mini_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=str(repo), check=True)
+
+    f1 = repo / "src" / "atsa.py"
+    f2 = repo / "config" / "expected_models.json"
+    f1.parent.mkdir(parents=True)
+    f2.parent.mkdir(parents=True)
+    f1.write_text("# core\n", encoding="utf-8", newline="\n")
+    f2.write_text('{"models": {}}\n', encoding="utf-8", newline="\n")
+
+    subprocess.run(["git", "add", "src/atsa.py", "config/expected_models.json"], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+    commit_hash = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(repo), text=True).strip()
+
+    man_file = repo / "preregistration_manifest.json"
+    man_payload = {
+        "schema_version": "1.5",
+        "git_commit_hash": commit_hash,
+        "git_working_tree_dirty": False,
+        "script_sha256s": {
+            "src/atsa.py": hashlib.sha256(f1.read_bytes()).hexdigest(),
+            "config/expected_models.json": hashlib.sha256(f2.read_bytes()).hexdigest(),
+        },
+    }
+    man_file.write_text(json.dumps(man_payload, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+    verify_script = Path(__file__).resolve().parent.parent / "scripts" / "verify_manifest.py"
+    ok_proc = subprocess.run(
+        [sys.executable, str(verify_script), "--manifest", str(man_file), "--repo-root", str(repo)],
+        capture_output=True,
+        text=True,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stdout + ok_proc.stderr
+    assert "2/2 matched" in ok_proc.stdout
+
+    # Mutate working-tree file with CRLF drift -> verify_manifest.py MUST exit != 0!
+    f2.write_bytes(b'{"models": {}}\r\n')
+    fail_proc = subprocess.run(
+        [sys.executable, str(verify_script), "--manifest", str(man_file), "--repo-root", str(repo)],
+        capture_output=True,
+        text=True,
+    )
+    assert fail_proc.returncode != 0
+    assert "MISMATCH" in fail_proc.stdout
+
+    # Also verify freeze_preregistration refuses to write when working tree is dirty / differs from HEAD blob
+    if _HAS_DBPEDIA and _HAS_RCAEVAL:
+        with pytest.raises(RuntimeError, match="Refusing to write preregistration_manifest.json"):
+            create_preregistration_manifest(
+                output_path=repo / "refused_manifest.json",
+                exclude_ids_from=[],
+                rcaeval_limit=2,
+                dbpedia_limit=2,
+                sample_seed=42,
+                model_id="mock/test",
+                enforce_clean_git=True,
+                repo_root=repo,
+            )

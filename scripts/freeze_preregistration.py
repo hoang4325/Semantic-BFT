@@ -62,6 +62,18 @@ def _git_info(repo_root: Path) -> tuple[str, bool]:
     return commit, dirty
 
 
+def _git_blob_sha256(repo_root: Path, commit: str, rel_path: str) -> str | None:
+    try:
+        blob = subprocess.check_output(
+            ["git", "show", f"{commit}:{rel_path}"],
+            cwd=str(repo_root),
+            stderr=subprocess.PIPE,
+        )
+        return hashlib.sha256(blob).hexdigest()
+    except Exception:
+        return None
+
+
 def discover_pilot_summary_files(results_root: Path) -> list[Path]:
     """Find all existing Pilot/smoke summary JSONL files under ``results/`` (excluding ``holdout_*`` dirs)."""
     if not results_root.exists():
@@ -365,12 +377,15 @@ def create_preregistration_manifest(
     rcaeval_dir: str | Path = "data/rcaeval_re2",
     dbpedia_path: str | Path = "data/dbpedia/DBPEDIA_test.csv",
     artifact_script_path: str | Path = "scripts/generate_paper_artifacts.py",
+    enforce_clean_git: bool = True,
+    repo_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Freeze Holdout sample IDs, git hash, model metadata, endpoints, and artifact-script SHA-256."""
+    effective_root = Path(repo_root).resolve() if repo_root is not None else _REPO_ROOT
     if exclude_ids_from is not None:
         source_paths = [Path(p) for p in exclude_ids_from]
     else:
-        source_paths = discover_pilot_summary_files(_REPO_ROOT / "results")
+        source_paths = discover_pilot_summary_files(effective_root / "results")
 
     excluded_ids = load_excluded_sample_ids(source_paths) if source_paths else set()
 
@@ -415,12 +430,12 @@ def create_preregistration_manifest(
         except Exception:
             resolved_model = "unset"
 
-    git_commit, git_dirty = _git_info(_REPO_ROOT)
+    git_commit, git_dirty = _git_info(effective_root)
 
     rel_sources: list[str] = []
     for sp in source_paths:
         try:
-            rel_sources.append(sp.resolve().relative_to(_REPO_ROOT.resolve()).as_posix())
+            rel_sources.append(sp.resolve().relative_to(effective_root.resolve()).as_posix())
         except ValueError:
             rel_sources.append(sp.as_posix())
 
@@ -438,16 +453,38 @@ def create_preregistration_manifest(
         "scripts/run_full_benchmark.py",
         "scripts/generate_paper_artifacts.py",
         "scripts/verify_endpoints.py",
+        "scripts/verify_manifest.py",
         "scripts/exp_scalability.py",
         "prototype/tcp_atsa.py",
         "config/expected_models.json",
         "docs/threat_model.md",
     )
     script_sha256s: dict[str, str] = {}
+    blob_mismatches: list[str] = []
     for rel_p in tracked_scripts:
-        full_p = _REPO_ROOT / rel_p
+        full_p = effective_root / rel_p
         if full_p.is_file():
-            script_sha256s[rel_p] = _sha256_file(full_p)
+            wt_sha = _sha256_file(full_p)
+            script_sha256s[rel_p] = wt_sha
+            if enforce_clean_git:
+                head_sha = _git_blob_sha256(effective_root, "HEAD", rel_p)
+                if head_sha != wt_sha:
+                    blob_mismatches.append(
+                        f"{rel_p} (working_tree={wt_sha[:12]} != HEAD_blob={str(head_sha)[:12]})"
+                    )
+
+    if enforce_clean_git:
+        if git_dirty:
+            raise RuntimeError(
+                "Refusing to write preregistration_manifest.json on a dirty git working tree. "
+                "Commit all tracked changes first so git_working_tree_dirty is False."
+            )
+        if blob_mismatches:
+            raise RuntimeError(
+                "Refusing to write preregistration_manifest.json because hashed working-tree file(s) "
+                "differ from git HEAD blob(s) (e.g., uncommitted edits or CRLF/LF drift): "
+                + "; ".join(blob_mismatches)
+            )
 
     # Read endpoint verification status from config/expected_models.json if available.
     expected_models_map: dict[str, dict[str, Any]] = {}
@@ -762,7 +799,11 @@ def create_preregistration_manifest(
 
     out_p = Path(output_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    out_p.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    out_p.write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
     print(
         f"[preregistration] Wrote '{out_p.resolve()}' | "
         f"rcaeval={len(holdout_rca_ids)} dbpedia={len(holdout_db_ids)} | "
