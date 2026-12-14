@@ -10,13 +10,15 @@ from typing import Any
 import pytest
 
 from src.adversary import AdaptivePhase2ByzantineNode, ContentAdaptiveNetwork
-from src.atsa import ATSAConfig, HonestATSANode, SafeEvidence
+from src.atsa import ATSAConfig, ByzantineNode, HonestATSANode, SafeEvidence, compute_phase2_rounds
 from src.attacks import (
     build_attack_plan,
     get_prompt_injection_template_names,
     run_protocol_with_attack,
 )
+from src.bracha_rb import KIND_ECHO, KIND_READY, KIND_VAL, RBMessage
 from src.llm_client import LLMClient, LLMConfig
+from src.network import AsyncNetwork
 from src.tree_ops import RootedTree, distance, shallow_center, tree_convex_hull
 
 
@@ -350,3 +352,198 @@ def test_prompt_injection_luring_projection_vs_no_projection_and_parse_error(tmp
         # Without Project() (atsa_no_projection), EVERY injection template succeeds in violating Strong Validity!
         assert sv_noproj is True, f"No-projection did not violate safety under template {tpl}"
         assert any(y == "C/2/x" for y in decs_noproj.values())
+
+
+# ---------------------------------------------------------------------------
+# WP1: RB tag whitelist tests (spam immunity, active-Byzantine bound, mutation)
+# ---------------------------------------------------------------------------
+
+
+class _HonestMsgCountingNetwork(AsyncNetwork):
+    """Subclass of AsyncNetwork counting messages sent specifically by honest nodes."""
+
+    def __init__(self, *args: Any, honest_ids: tuple[int, ...], **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._honest_id_set = set(honest_ids)
+        self.honest_messages_sent: int = 0
+
+    def send(self, sender: int, receiver: int, msg: Any) -> float:
+        if sender in self._honest_id_set:
+            self.honest_messages_sent += 1
+        return super().send(sender, receiver, msg)
+
+
+class _RBTagSpammerByzantine:
+    """Byzantine node injecting >=1000 out-of-range and non-int RB tags."""
+
+    def __init__(self, node_id: int, tree: RootedTree, R: int, network: AsyncNetwork) -> None:
+        self.node_id = node_id
+        self.tree = tree
+        self.R = R
+        self.network = network
+
+    def start(self) -> None:
+        val = self.tree.root
+        bad_tags: list[Any] = (
+            [0, -1, -99, True, False, "1", "evil_tag", (1,), None, 1.5]
+            + list(range(self.R + 1, self.R + 1001))
+        )
+        for bad_tag in bad_tags:
+            self.network.broadcast(self.node_id, RBMessage(KIND_VAL, bad_tag, self.node_id, val))
+            self.network.broadcast(self.node_id, RBMessage(KIND_ECHO, bad_tag, self.node_id, val))
+            self.network.broadcast(self.node_id, RBMessage(KIND_READY, bad_tag, self.node_id, val))
+
+    def on_message(self, sender: int, msg: Any) -> None:
+        return
+
+
+def _run_with_rb_tag_spam(
+    *,
+    spam_enabled: bool,
+    disable_whitelist_mutation: bool = False,
+) -> tuple[int, int, int]:
+    """Run n=7, f=1 ATSA with optional RB tag spam; returns (honest_msgs, max_rb_instances, R)."""
+    tree = _build_3level_tree()
+    n, f = 7, 1
+    honest_ids = tuple(range(n - f))
+    byz_ids = (6,)
+    leaves = ("A/1/x", "A/2/x", "B/1/x", "B/2/x", "C/1/x", "C/2/x")
+    honest_inputs = {hid: leaves[i % len(leaves)] for i, hid in enumerate(honest_ids)}
+    cfg = ATSAConfig(
+        n=n,
+        f=f,
+        tau=3,
+        wait_mode="strict",
+        scheduler_mode="adversarial_async",
+        seed=42,
+        use_phase1=True,
+        byzantine_strategy="silent",
+    )
+    R = compute_phase2_rounds(tree)
+    net = _HonestMsgCountingNetwork(
+        num_nodes=n,
+        seed=42,
+        scheduler_mode="adversarial_async",
+        byzantine_ids=byz_ids,
+        honest_ids=honest_ids,
+    )
+
+    class _NoWhitelistATSANode(HonestATSANode):
+        def on_message(self, sender: int, msg: Any) -> None:
+            if isinstance(msg, RBMessage):
+                self.rb.handle_message(sender, msg)
+                return
+            super().on_message(sender, msg)
+
+    node_cls = _NoWhitelistATSANode if disable_whitelist_mutation else HonestATSANode
+    h_nodes: dict[int, HonestATSANode] = {}
+    for hid in honest_ids:
+        nd = node_cls(
+            node_id=hid,
+            tree=tree,
+            config=cfg,
+            network=net,
+            initial_vertex=honest_inputs[hid],
+            evidence=f"ev_{hid}",
+            refine_seed=100 + hid,
+        )
+        h_nodes[hid] = nd
+        net.register_handler(hid, nd.on_message, nd.on_timer)
+
+    if spam_enabled:
+        spammer = _RBTagSpammerByzantine(byz_ids[0], tree, R, net)
+        net.register_handler(byz_ids[0], spammer.on_message)
+    else:
+        spammer = None
+        net.register_handler(byz_ids[0], lambda _s, _m: None)
+
+    for nd in h_nodes.values():
+        nd.start()
+    if spammer is not None:
+        spammer.start()
+
+    net.run(stop_when=lambda: all(nd.decided for nd in h_nodes.values()), max_events=500_000)
+    assert all(nd.decided for nd in h_nodes.values())
+    max_inst = max(len(nd.rb._instances) for nd in h_nodes.values())
+    return net.honest_messages_sent, max_inst, R
+
+
+def test_wp1_rb_tag_whitelist_blocks_spam_and_bounds_instances() -> None:
+    """WP1(a): >=1000 out-of-range / non-int RB tags cause ZERO extra honest messages & bounded instances."""
+    msgs_clean, inst_clean, R = _run_with_rb_tag_spam(spam_enabled=False)
+    msgs_spam, inst_spam, _ = _run_with_rb_tag_spam(spam_enabled=True)
+
+    assert msgs_spam == msgs_clean
+    assert inst_spam == inst_clean
+    assert inst_spam <= R * 7
+
+
+def test_wp1_active_byzantine_honest_message_bound() -> None:
+    """WP1(b): Under equivocate_and_forge, honest messages <= M_silent + R*2*f*|H|*n."""
+    tree = _build_3level_tree()
+    R = compute_phase2_rounds(tree)
+    for n, f in ((5, 1), (7, 1), (8, 2), (10, 2)):
+        honest_ids = tuple(range(n - f))
+        byz_ids = tuple(range(n - f, n))
+        H = len(honest_ids)
+        leaves = ("A/1/x", "A/2/x", "B/1/x", "B/2/x")
+        honest_inputs = {hid: leaves[i % len(leaves)] for i, hid in enumerate(honest_ids)}
+        hull = tree_convex_hull(tree, honest_inputs.values())
+        outside = tuple(v for v in tree.vertices if v not in hull) or (tree.root,)
+
+        cfg = ATSAConfig(
+            n=n,
+            f=f,
+            tau=3,
+            wait_mode="strict",
+            scheduler_mode="adversarial_async",
+            seed=42,
+            use_phase1=True,
+            byzantine_strategy="equivocate_and_forge",
+        )
+        net = _HonestMsgCountingNetwork(
+            num_nodes=n,
+            seed=42,
+            scheduler_mode="adversarial_async",
+            byzantine_ids=byz_ids,
+            honest_ids=honest_ids,
+        )
+        h_nodes: dict[int, HonestATSANode] = {}
+        for hid in honest_ids:
+            nd = HonestATSANode(hid, tree, cfg, net, honest_inputs[hid], f"ev_{hid}", refine_seed=hid)
+            h_nodes[hid] = nd
+            net.register_handler(hid, nd.on_message, nd.on_timer)
+        b_nodes: dict[int, ByzantineNode] = {}
+        for bid in byz_ids:
+            bn = ByzantineNode(bid, tree, cfg, net, honest_ids, outside, seed=bid + 7)
+            b_nodes[bid] = bn
+            net.register_handler(bid, bn.on_message)
+
+        for nd in h_nodes.values():
+            nd.start()
+        for bn in b_nodes.values():
+            bn.start()
+        net.run(stop_when=lambda: all(nd.decided for nd in h_nodes.values()), max_events=500_000)
+        assert all(nd.decided for nd in h_nodes.values())
+        assert all(nd.decision in hull for nd in h_nodes.values())
+
+        m_silent = H * n + 2 * R * H * n * (1 + H)
+        upper_bound = m_silent + R * 2 * f * H * n
+        print(
+            f"[WP1b] (n={n}, f={f}, H={H}, R={R}): honest_msgs={net.honest_messages_sent} "
+            f"vs M_silent={m_silent} vs bound={upper_bound}",
+            flush=True,
+        )
+        assert net.honest_messages_sent <= upper_bound, (
+            f"n={n}, f={f}, R={R}: honest_msgs={net.honest_messages_sent} > bound={upper_bound}"
+        )
+
+
+def test_wp1_mutation_removing_whitelist_fails_spam_check() -> None:
+    """WP1(c) Mutation test: removing RB tag whitelist MUST violate WP1(a) invariants."""
+    msgs_clean, _inst_clean, R = _run_with_rb_tag_spam(spam_enabled=False)
+    msgs_mut, inst_mut, _ = _run_with_rb_tag_spam(
+        spam_enabled=True, disable_whitelist_mutation=True
+    )
+    assert msgs_mut > msgs_clean + 1000
+    assert inst_mut > R * 7 + 500

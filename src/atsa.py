@@ -303,6 +303,9 @@ class HonestATSANode:
     def on_message(self, sender: int, msg: Any) -> None:
         """Dispatch incoming network messages."""
         if isinstance(msg, RBMessage):
+            tag = msg.tag
+            if not (isinstance(tag, int) and not isinstance(tag, bool) and 1 <= tag <= self.R):
+                return
             self.rb.handle_message(sender, msg)
             return
 
