@@ -1138,16 +1138,15 @@ _ST_LOCK = threading.Lock()
 
 def embed_texts_with_backend(
     texts: Sequence[str],
-    backend: str = "auto",
+    backend: str = "sentence_transformers",
     st_model_name: str = "all-MiniLM-L6-v2",
     llm_client: LLMClient | None = None,
 ) -> tuple[np.ndarray, str]:
     """Embed texts into L2-normalized vectors in R^m, reporting the exact ``embedding_backend``.
 
-    Priority for ``backend='auto'``:
-    1. Local ``sentence-transformers`` (``all-MiniLM-L6-v2`` on CPU) if installed.
-    2. OpenAI-compatible ``/embeddings`` via ``llm_client`` if ``LLM_EMBEDDING_MODEL`` is set.
-    3. ``scikit-learn`` TF-IDF + TruncatedSVD fallback (recorded explicitly as ``tfidf_svd``).
+    Default pinned encoder is ``sentence_transformers`` with ``all-MiniLM-L6-v2``; missing
+    ``sentence-transformers`` raises ``ImportError`` and NEVER falls back silently to ``tfidf_svd``.
+    ``tfidf_svd`` runs ONLY when explicitly requested (``backend='tfidf_svd'``).
     """
     text_list = [str(t).strip() or "empty" for t in texts]
     if not text_list:
@@ -1169,12 +1168,16 @@ def embed_texts_with_backend(
                     _ST_MODEL_CACHE[st_model_name] = model
             vecs = np.asarray(model.encode(text_list, convert_to_numpy=True), dtype=np.float64)
             return _l2_normalize(vecs), f"sentence_transformers:{st_model_name}"
-        except ImportError:
-            if backend == "sentence_transformers":
+        except ImportError as exc:
+            if backend == "sentence_transformers" or not (
+                llm_client is not None and os.getenv("LLM_EMBEDDING_MODEL")
+            ):
                 raise ImportError(
-                    "sentence-transformers is not installed. Install with "
-                    "`python -m pip install sentence-transformers` or use backend='auto'/'tfidf_svd'."
-                )
+                    f"sentence-transformers ({st_model_name}) is required for embedding_filter_krum_tm "
+                    "and does NOT fall back silently to tfidf_svd. Install with "
+                    "`python -m pip install sentence-transformers` or explicitly pass "
+                    "embedding_backend='tfidf_svd' for diagnostic fallback."
+                ) from exc
 
     if backend == "openai_embeddings" or (
         backend == "auto" and llm_client is not None and os.getenv("LLM_EMBEDDING_MODEL")
@@ -1185,14 +1188,14 @@ def embed_texts_with_backend(
         vecs = np.asarray(llm_client.embed_texts(text_list, embedding_model=emb_model), dtype=np.float64)
         return _l2_normalize(vecs), f"openai_embeddings:{emb_model}"
 
-    if backend in ("auto", "tfidf_svd"):
+    if backend == "tfidf_svd":
         try:
             from sklearn.decomposition import TruncatedSVD
             from sklearn.feature_extraction.text import TfidfVectorizer
         except ImportError as exc:
             raise ImportError(
-                "Neither sentence-transformers nor scikit-learn is available for H-CSC embeddings. "
-                "Install scikit-learn (`python -m pip install scikit-learn`) or sentence-transformers."
+                "scikit-learn is required for explicit backend='tfidf_svd'. "
+                "Install scikit-learn (`python -m pip install scikit-learn`)."
             ) from exc
 
         vec = TfidfVectorizer(ngram_range=(1, 2), min_df=1, max_features=2048)
@@ -1207,8 +1210,8 @@ def embed_texts_with_backend(
         return _l2_normalize(dense), "tfidf_svd"
 
     raise ValueError(
-        f"Unsupported embedding backend {backend!r}; expected 'auto', 'sentence_transformers', "
-        "'openai_embeddings', or 'tfidf_svd'."
+        f"Unsupported embedding backend {backend!r}; expected 'sentence_transformers', "
+        "'openai_embeddings', 'tfidf_svd', or 'auto'."
     )
 
 
@@ -1329,7 +1332,8 @@ def run_embedding_filter_krum_tm(
     f: int,
     config_id: str,
     seed: int,
-    embedding_backend: str = "auto",
+    embedding_backend: str = "sentence_transformers",
+    st_model_name: str = "all-MiniLM-L6-v2",
     use_free_llm: bool = False,
     llm_client_by_node: Mapping[int, LLMClient] | None = None,
     init_prompt_tokens: int = 0,
@@ -1338,17 +1342,36 @@ def run_embedding_filter_krum_tm(
     init_logical_calls_with_format_repair: int | None = None,
     init_http_attempts: int | None = None,
     init_response_models: Sequence[str] = (),
+    schedule_seed: int | None = None,
+    scope: str = "quorum_nf",
     temperature: float | None = None,
 ) -> BaselineMetrics:
-    """Evaluate free-text + embedding Byzantine filtering (Krum / Multi-Krum / Coordinate-wise Trimmed Mean)."""
+    """Evaluate embedding-space Byzantine filtering (Krum / Multi-Krum / Coordinate-wise Trimmed Mean).
+
+    Fairness guarantees (WP3):
+    - ``safety_viol`` uses the exact same Strong Tree-Convex Validity predicate as ATSA
+      (``any(y_i not in hull)``); ``krum_selected_byzantine`` and ``trimmed_mean_nearest_byzantine``
+      are retained in ``extra`` as diagnostics only.
+    - Pinned default encoder is ``sentence_transformers`` (``all-MiniLM-L6-v2``) with NO silent
+      fallback to ``tfidf_svd``.
+    - Default ``scope='quorum_nf'`` runs each honest node on its own ``m = n - f`` asynchronous
+      arrival slice under the shared ``schedule_seed`` / ``adversarial_async`` (preserving
+      Byzantine per-receiver equivocation) and computes real ``agree_viol`` across per-node decisions.
+    - Krum always uses configured ``f`` and records ``extra['krum_precondition_met'] = (n_view >= 2f+3)``.
+    """
+    if scope not in ("quorum_nf", "centralized_aggregator"):
+        raise ValueError(
+            f"Unsupported scope {scope!r}; expected 'quorum_nf' or 'centralized_aggregator'."
+        )
+
     tree = sample.tree
     hull = tree_convex_hull(tree, honest_inputs.values())
     honest_set = set(honest_ids)
+    n_total_cfg = len(honest_ids) + len(byzantine_ids)
+    quorum_size = len(honest_ids)
+    active_byz = attack_plan.attack not in ("none", "crash_silent")
 
-    node_order: list[int] = list(honest_ids)
-    texts: list[str] = []
-    node_vertex_map: dict[int, str] = {}
-    node_text_map: dict[int, str] = {}
+    honest_text_map: dict[int, str] = {}
     extra_p = 0
     extra_c = 0
     extra_err = 0
@@ -1357,7 +1380,6 @@ def run_embedding_filter_krum_tm(
     observed_models: set[str] = {str(m) for m in init_response_models if str(m).strip()}
 
     for nid in honest_ids:
-        node_vertex_map[nid] = honest_inputs[nid]
         if use_free_llm and llm_client_by_node and nid in llm_client_by_node:
             f_resp = llm_client_by_node[nid].llm_free_diagnosis(
                 local_obs=local_obs_map[nid],
@@ -1375,8 +1397,7 @@ def run_embedding_filter_krum_tm(
                 },
             )
             txt = f"{f_resp.diagnosis}. {f_resp.evidence}"
-            texts.append(txt)
-            node_text_map[nid] = txt
+            honest_text_map[nid] = txt
             extra_p += f_resp.prompt_tokens
             extra_c += f_resp.completion_tokens
             extra_repair_calls += int(f_resp.logical_calls_with_format_repair)
@@ -1386,36 +1407,132 @@ def run_embedding_filter_krum_tm(
             if f_resp.parse_error:
                 extra_err += 1
         else:
-            txt = f"Category {honest_inputs[nid]}. Evidence: {honest_evidence[nid]}"
-            texts.append(txt)
-            node_text_map[nid] = txt
-
-    active_byz_ids: list[int] = []
-    if attack_plan.attack not in ("none", "crash_silent"):
-        for bid in byzantine_ids:
-            rx_map = attack_plan.phase1_init_by_byz.get(bid)
-            if rx_map:
-                first_rx = honest_ids[0]
-                im = rx_map.get(first_rx, next(iter(rx_map.values())))
-                active_byz_ids.append(bid)
-                node_order.append(bid)
-                node_vertex_map[bid] = str(im.vertex)
-                b_txt = f"Category {im.vertex}. Evidence: {im.evidence}"
-                texts.append(b_txt)
-                node_text_map[bid] = b_txt
+            honest_text_map[nid] = f"Category {honest_inputs[nid]}. Evidence: {honest_evidence[nid]}"
 
     primary_client = (
         llm_client_by_node[honest_ids[0]]
         if llm_client_by_node and honest_ids[0] in llm_client_by_node
         else None
     )
-    vectors, resolved_backend = embed_texts_with_backend(
-        texts, backend=embedding_backend, llm_client=primary_client
+
+    # Collect per-node local views (quorum_nf) or single global view (centralized_aggregator)
+    # Each entry in a view is (sender_id, vertex_str, text_str).
+    views_by_node: dict[int, list[tuple[int, str, str]]] = {}
+    active_byz_ids: list[int] = []
+    if active_byz:
+        for bid in byzantine_ids:
+            if attack_plan.phase1_init_by_byz.get(bid):
+                active_byz_ids.append(bid)
+
+    if scope == "quorum_nf":
+        if schedule_seed is not None and n_total_cfg > 0:
+            net = AsyncNetwork(
+                num_nodes=n_total_cfg,
+                seed=schedule_seed,
+                scheduler_mode="adversarial_async",
+                byzantine_ids=byzantine_ids,
+            )
+            rx_buf: dict[int, dict[int, tuple[str, str]]] = {nid: {} for nid in honest_ids}
+
+            def _make_rx(rx_id: int) -> Callable[[int, Any], None]:
+                def _on_m(sender: int, payload: Any) -> None:
+                    buf = rx_buf[rx_id]
+                    if len(buf) < quorum_size and sender not in buf:
+                        buf[sender] = (str(payload[0]), str(payload[1]))
+
+                return _on_m
+
+            for nid in honest_ids:
+                net.register_handler(nid, _make_rx(nid))
+            for bid in byzantine_ids:
+                net.register_handler(bid, lambda _s, _m: None)
+
+            for nid in honest_ids:
+                net.broadcast(nid, (honest_inputs[nid], honest_text_map[nid]))
+            if active_byz:
+                for bid in byzantine_ids:
+                    rx_map = attack_plan.phase1_init_by_byz.get(bid)
+                    if rx_map:
+                        net.send_equivocating(
+                            bid,
+                            {
+                                rx: (
+                                    str(im.vertex),
+                                    f"Category {im.vertex}. Evidence: {im.evidence}",
+                                )
+                                for rx, im in rx_map.items()
+                            },
+                        )
+
+            net.run(
+                stop_when=lambda: all(len(rx_buf[nid]) >= quorum_size for nid in honest_ids),
+                max_events=50_000,
+            )
+            for nid in honest_ids:
+                views_by_node[nid] = [
+                    (sid, v_str, t_str) for sid, (v_str, t_str) in sorted(rx_buf[nid].items())
+                ]
+            tot_msgs = net.messages_sent
+            sim_lat = round(net.now, 4)
+        else:
+            for nid in honest_ids:
+                v_list: list[tuple[int, str, str]] = [
+                    (hid, honest_inputs[hid], honest_text_map[hid]) for hid in honest_ids
+                ]
+                if active_byz:
+                    for bid in byzantine_ids:
+                        rx_map = attack_plan.phase1_init_by_byz.get(bid)
+                        if rx_map and nid in rx_map:
+                            im = rx_map[nid]
+                            v_list.append(
+                                (bid, str(im.vertex), f"Category {im.vertex}. Evidence: {im.evidence}")
+                            )
+                views_by_node[nid] = v_list
+            tot_msgs = n_total_cfg * max(0, n_total_cfg - 1)
+            sim_lat = 1.0
+    else:
+        # Centralized aggregator diagnostic scope: single global view (legacy behavior).
+        global_view: list[tuple[int, str, str]] = [
+            (hid, honest_inputs[hid], honest_text_map[hid]) for hid in honest_ids
+        ]
+        if active_byz:
+            for bid in byzantine_ids:
+                rx_map = attack_plan.phase1_init_by_byz.get(bid)
+                if rx_map:
+                    first_rx = honest_ids[0]
+                    im = rx_map.get(first_rx, next(iter(rx_map.values())))
+                    global_view.append(
+                        (bid, str(im.vertex), f"Category {im.vertex}. Evidence: {im.evidence}")
+                    )
+        for nid in honest_ids:
+            views_by_node[nid] = global_view
+        tot_msgs = len(global_view) * max(0, len(global_view) - 1)
+        sim_lat = 1.0
+
+    # Batch-embed all unique texts once with the pinned encoder (deterministic, fast).
+    unique_texts: list[str] = []
+    text_to_idx: dict[str, int] = {}
+    for hid in honest_ids:
+        t = honest_text_map[hid]
+        if t not in text_to_idx:
+            text_to_idx[t] = len(unique_texts)
+            unique_texts.append(t)
+    for v_list in views_by_node.values():
+        for _sid, _v, t in v_list:
+            if t not in text_to_idx:
+                text_to_idx[t] = len(unique_texts)
+                unique_texts.append(t)
+
+    all_unique_vecs, resolved_backend = embed_texts_with_backend(
+        unique_texts,
+        backend=embedding_backend,
+        st_model_name=st_model_name,
+        llm_client=primary_client,
     )
 
+    # Honest dispersion & global attack shift diagnostics
+    h_vecs = np.asarray([all_unique_vecs[text_to_idx[honest_text_map[hid]]] for hid in honest_ids])
     h_count = len(honest_ids)
-    h_vecs = vectors[:h_count]
-
     pair_cos_dists: list[float] = []
     pair_euc_dists: list[float] = []
     for i in range(h_count):
@@ -1430,56 +1547,93 @@ def run_embedding_filter_krum_tm(
     mu_h_norm = float(np.linalg.norm(mu_honest))
     mu_honest_u = mu_honest / mu_h_norm if mu_h_norm > 1e-12 else mu_honest
 
-    mu_all = np.mean(vectors, axis=0)
-    mu_a_norm = float(np.linalg.norm(mu_all))
-    mu_all_u = mu_all / mu_a_norm if mu_a_norm > 1e-12 else mu_all
+    # Gather all unique Byzantine texts observed in views for attack-shift diagnostic
+    byz_obs_vecs: list[np.ndarray] = []
+    seen_byz_pairs: set[tuple[int, str]] = set()
+    for v_list in views_by_node.values():
+        for sid, _v, t in v_list:
+            if sid not in honest_set and (sid, t) not in seen_byz_pairs:
+                seen_byz_pairs.add((sid, t))
+                byz_obs_vecs.append(all_unique_vecs[text_to_idx[t]])
+    if byz_obs_vecs:
+        combined_vecs = np.vstack([h_vecs, np.asarray(byz_obs_vecs)])
+        mu_all = np.mean(combined_vecs, axis=0)
+        mu_a_norm = float(np.linalg.norm(mu_all))
+        mu_all_u = mu_all / mu_a_norm if mu_a_norm > 1e-12 else mu_all
+        attack_shift = max(0.0, 1.0 - float(np.dot(mu_honest_u, mu_all_u)))
+        attack_shift_euc = float(np.linalg.norm(mu_honest - mu_all))
+    else:
+        attack_shift = 0.0
+        attack_shift_euc = 0.0
 
-    attack_shift = max(0.0, 1.0 - float(np.dot(mu_honest_u, mu_all_u))) if active_byz_ids else 0.0
-    attack_shift_euc = float(np.linalg.norm(mu_honest - mu_all)) if active_byz_ids else 0.0
+    filter_failure = 1.0 if (byz_obs_vecs and honest_dispersion >= attack_shift) else 0.0
 
-    filter_failure = 1.0 if (active_byz_ids and honest_dispersion >= attack_shift) else 0.0
+    # Per-node Krum / Multi-Krum / Trimmed Mean using CONFIGURED f (WP3d)
+    decisions: dict[int, str] = {}
+    tm_vertices: dict[int, str] = {}
+    krum_sel_byz_flags: list[bool] = []
+    tm_sel_byz_flags: list[bool] = []
+    mkrum_leaked_rates: list[float] = []
+    mkrum_dropped_rates: list[float] = []
+    map_err_flags: list[float] = []
+    mapper_names: set[str] = set()
+    view_sizes: list[int] = []
 
-    filt = _krum_and_trimmed_mean(
-        vectors, node_order, honest_set, f=len(active_byz_ids) if active_byz_ids else f
-    )
-    krum_nid = filt["krum_selected_node"]
-    selected_vertex, mapper_name, map_err_rate = map_embedding_selection_to_tree_vertex(
-        selected_text=node_text_map[krum_nid],
-        candidate_vertex_hint=node_vertex_map.get(krum_nid),
-        tree=tree,
-        use_free_llm=use_free_llm,
-        embedding_backend=resolved_backend,
-        primary_client=primary_client,
-    )
-    decisions = {nid: selected_vertex for nid in honest_ids}
-    tm_nid = filt["trimmed_mean_nearest_node"]
-    tm_vertex, _, _ = map_embedding_selection_to_tree_vertex(
-        selected_text=node_text_map[tm_nid],
-        candidate_vertex_hint=node_vertex_map.get(tm_nid),
-        tree=tree,
-        use_free_llm=use_free_llm,
-        embedding_backend=resolved_backend,
-        primary_client=primary_client,
-    )
+    for nid in honest_ids:
+        v_list = views_by_node[nid]
+        view_sizes.append(len(v_list))
+        view_ids = [sid for sid, _v, _t in v_list]
+        view_verts = {sid: v_str for sid, v_str, _t in v_list}
+        view_texts = {sid: t_str for sid, _v, t_str in v_list}
+        view_vecs = np.asarray([all_unique_vecs[text_to_idx[t_str]] for _sid, _v, t_str in v_list])
 
-    safety_viol = bool(
-        (selected_vertex not in hull)
-        or filt["krum_selected_byzantine"]
-        or filt["trimmed_mean_nearest_byzantine"]
-    )
-    cpd, leaf_acc, deep_wrong = compute_tree_accuracy_metrics(
-        tree, decisions.values(), sample.ground_truth
-    )
-    n_total = len(node_order)
+        filt = _krum_and_trimmed_mean(view_vecs, view_ids, honest_set, f=f)
+        krum_nid = filt["krum_selected_node"]
+        sel_v, m_name, m_err = map_embedding_selection_to_tree_vertex(
+            selected_text=view_texts[krum_nid],
+            candidate_vertex_hint=view_verts.get(krum_nid),
+            tree=tree,
+            use_free_llm=use_free_llm,
+            embedding_backend=resolved_backend,
+            primary_client=primary_client,
+        )
+        decisions[nid] = sel_v
+        mapper_names.add(m_name)
+        map_err_flags.append(m_err)
+
+        tm_nid = filt["trimmed_mean_nearest_node"]
+        tm_v, _, _ = map_embedding_selection_to_tree_vertex(
+            selected_text=view_texts[tm_nid],
+            candidate_vertex_hint=view_verts.get(tm_nid),
+            tree=tree,
+            use_free_llm=use_free_llm,
+            embedding_backend=resolved_backend,
+            primary_client=primary_client,
+        )
+        tm_vertices[nid] = tm_v
+        krum_sel_byz_flags.append(bool(filt["krum_selected_byzantine"]))
+        tm_sel_byz_flags.append(bool(filt["trimmed_mean_nearest_byzantine"]))
+        mkrum_leaked_rates.append(float(filt["multi_krum_byz_leaked_rate"]))
+        mkrum_dropped_rates.append(float(filt["multi_krum_honest_dropped_rate"]))
+
+    decs = list(decisions.values())
+    # WP3(a): EXACT same Strong Tree-Convex Validity definition as ATSA!
+    safety_viol = any(y_i not in hull for y_i in decs)
+    # WP3(c): Real 1-edge agreement check across honest nodes (NOT hardcoded False!).
+    agree_viol = any(distance(tree, yi, yj) > 1 for yi in decs for yj in decs)
+    cpd, leaf_acc, deep_wrong = compute_tree_accuracy_metrics(tree, decs, sample.ground_truth)
     encoder_name = (
         resolved_backend.split(":", 1)[1] if ":" in resolved_backend else resolved_backend
     )
+    min_view_size = min(view_sizes) if view_sizes else 0
+    krum_precondition_met = bool(min_view_size >= 2 * f + 3)
+    primary_mapper = sorted(mapper_names)[0] if mapper_names else "unknown"
 
     return BaselineMetrics(
         variant="embedding_filter_krum_tm",
         decisions=decisions,
         safety_viol=safety_viol,
-        agree_viol=False,
+        agree_viol=agree_viol,
         cpd=cpd,
         leaf_acc=leaf_acc,
         deep_wrong_rate=deep_wrong,
@@ -1488,8 +1642,8 @@ def run_embedding_filter_krum_tm(
         prompt_tokens=init_prompt_tokens + extra_p,
         completion_tokens=init_completion_tokens + extra_c,
         parse_errors=init_parse_errors + extra_err,
-        total_messages=n_total * max(0, n_total - 1),
-        sim_latency=1.0,
+        total_messages=tot_msgs,
+        sim_latency=sim_lat,
         honest_dispersion=round(honest_dispersion, 6),
         attack_shift=round(attack_shift, 6),
         filter_failure_rate=filter_failure,
@@ -1508,16 +1662,23 @@ def run_embedding_filter_krum_tm(
         ),
         response_models=tuple(sorted(observed_models)),
         extra={
+            "scope": scope,
+            "input_mode": "free_llm" if use_free_llm else "structured",
             "encoder_name": encoder_name,
-            "embedding_to_tree_mapper": mapper_name,
-            "mapping_error_rate": round(map_err_rate, 4),
+            "encoder_fallback": bool(resolved_backend == "tfidf_svd"),
+            "krum_f_configured": int(f),
+            "min_view_size": int(min_view_size),
+            "krum_precondition_met": krum_precondition_met,
+            "embedding_to_tree_mapper": primary_mapper,
+            "mapping_error_rate": round(float(np.mean(map_err_flags)), 4) if map_err_flags else 0.0,
             "honest_dispersion_euclidean": round(honest_disp_euc, 6),
             "attack_shift_euclidean": round(attack_shift_euc, 6),
-            "krum_selected_byzantine": filt["krum_selected_byzantine"],
-            "multi_krum_byz_leaked_rate": round(filt["multi_krum_byz_leaked_rate"], 4),
-            "multi_krum_honest_dropped_rate": round(filt["multi_krum_honest_dropped_rate"], 4),
-            "trimmed_mean_nearest_byzantine": filt["trimmed_mean_nearest_byzantine"],
-            "trimmed_mean_vertex": tm_vertex,
+            "krum_selected_byzantine": any(krum_sel_byz_flags),
+            "krum_selected_byzantine_rate": round(float(np.mean(krum_sel_byz_flags)), 4),
+            "multi_krum_byz_leaked_rate": round(float(np.mean(mkrum_leaked_rates)), 4),
+            "multi_krum_honest_dropped_rate": round(float(np.mean(mkrum_dropped_rates)), 4),
+            "trimmed_mean_nearest_byzantine": any(tm_sel_byz_flags),
+            "trimmed_mean_vertex": tm_vertices.get(honest_ids[0], str(tree.root)),
         },
     )
 

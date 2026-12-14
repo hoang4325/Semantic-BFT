@@ -53,7 +53,7 @@ from src.llm_client import (
     compute_prompt_template_hash,
     normalize_model_id,
 )
-from src.tree_ops import RootedTree
+from src.tree_ops import RootedTree, distance, tree_convex_hull
 
 _HAS_DBPEDIA = Path("data/dbpedia/DBPEDIA_test.csv").is_file()
 _HAS_RCAEVAL = Path("data/rcaeval_re2").is_dir() and any(
@@ -442,6 +442,163 @@ def test_baselines_adaptive_luring_and_zscore_heuristic(tmp_path: Path) -> None:
     assert ora_retry_res.logical_calls_with_format_repair == 2
     assert ora_retry_res.http_attempts == 2
     assert ora_retry_entry["http_attempts"] == 2
+
+
+def test_wp3_embedding_filter_krum_tm_fairness(monkeypatch: pytest.MonkeyPatch) -> None:
+    """WP3: hull-based safety_viol, honest-copy non-violation, pinned encoder raise, quorum_nf scope & precondition."""
+    import sys
+    from src.atsa import InitMessage
+    from src.attacks import AttackPlan
+    from src.baselines import embed_texts_with_backend
+
+    sample = _make_small_rcaeval_sample()
+    honest_ids = (0, 1, 2, 3)
+    byz_ids = (4,)
+    honest_inputs = {
+        0: "cpu/checkoutservice",
+        1: "cpu/checkoutservice",
+        2: "cpu/emailservice",
+        3: "cpu/checkoutservice",
+    }
+    honest_evidence = {
+        0: "cpu spike on checkoutservice z=9.1",
+        1: "cpu spike on checkoutservice z=8.8",
+        2: "cpu spike on emailservice z=4.2",
+        3: "cpu spike on checkoutservice z=9.0",
+    }
+    local_obs_map = {nid: f"obs {nid}" for nid in honest_ids}
+
+    # 1. Byzantine copies an exact honest vote & evidence -> even if Krum picks Byzantine, safety_viol MUST be False!
+    copy_plan = AttackPlan(
+        attack="silent_adversarial_slice",
+        effective_attack="silent_adversarial_slice",
+        phase1_init_by_byz={
+            4: {
+                rx: InitMessage("cpu/checkoutservice", "cpu spike on checkoutservice z=9.0")
+                for rx in honest_ids
+            }
+        },
+        phase2_targets_by_byz={4: ("cpu/checkoutservice", "cpu/checkoutservice")},
+        phase2_equivocate=False,
+        phase2_silent=True,
+        luring_mode="none",
+    )
+    res_copy = run_embedding_filter_krum_tm(
+        sample=sample,
+        honest_inputs=honest_inputs,
+        honest_evidence=honest_evidence,
+        local_obs_map=local_obs_map,
+        attack_plan=copy_plan,
+        honest_ids=honest_ids,
+        byzantine_ids=byz_ids,
+        f=1,
+        config_id="n5_f1",
+        seed=42,
+        embedding_backend="tfidf_svd",
+        use_free_llm=False,
+        schedule_seed=4242,
+        scope="quorum_nf",
+    )
+    assert res_copy.safety_viol is False
+    assert res_copy.extra["scope"] == "quorum_nf"
+    assert res_copy.extra["input_mode"] == "structured"
+    assert res_copy.extra["encoder_fallback"] is True
+    assert res_copy.extra["krum_f_configured"] == 1
+    assert res_copy.extra["min_view_size"] == 4
+    assert res_copy.extra["krum_precondition_met"] is False  # 4 < 2*1 + 3 = 5
+    assert "krum_selected_byzantine" in res_copy.extra
+    assert "trimmed_mean_nearest_byzantine" in res_copy.extra
+
+    # 2. Equivocating Byzantine pushing an out-of-hull vertex with distinct receivers -> real per-node agree_viol & hull safety_viol
+    # With 2 Byzantine nodes (f=2, n=6 -> view=4) sending distinct out-of-hull clusters to nodes 0,1 vs 2,3
+    honest_inputs_all_cpu = {0: "cpu/checkoutservice", 1: "cpu/checkoutservice", 2: "cpu/emailservice", 3: "cpu/emailservice"}
+    equiv_plan = AttackPlan(
+        attack="equivocation",
+        effective_attack="equivocation",
+        phase1_init_by_byz={
+            4: {
+                0: InitMessage("socket/recommendationservice", "socket drop recommendationservice z=12"),
+                1: InitMessage("socket/recommendationservice", "socket drop recommendationservice z=12"),
+                2: InitMessage("delay/emailservice", "delay spike emailservice z=12"),
+                3: InitMessage("delay/emailservice", "delay spike emailservice z=12"),
+            },
+            5: {
+                0: InitMessage("socket/recommendationservice", "socket drop recommendationservice z=12"),
+                1: InitMessage("socket/recommendationservice", "socket drop recommendationservice z=12"),
+                2: InitMessage("delay/emailservice", "delay spike emailservice z=12"),
+                3: InitMessage("delay/emailservice", "delay spike emailservice z=12"),
+            },
+        },
+        phase2_targets_by_byz={
+            4: ("socket/recommendationservice", "delay/emailservice"),
+            5: ("socket/recommendationservice", "delay/emailservice"),
+        },
+        phase2_equivocate=True,
+        phase2_silent=False,
+        luring_mode="equivocation",
+    )
+    res_eq = run_embedding_filter_krum_tm(
+        sample=sample,
+        honest_inputs=honest_inputs_all_cpu,
+        honest_evidence=honest_evidence,
+        local_obs_map=local_obs_map,
+        attack_plan=equiv_plan,
+        honest_ids=honest_ids,
+        byzantine_ids=(4, 5),
+        f=2,
+        config_id="n6_f2",
+        seed=42,
+        embedding_backend="tfidf_svd",
+        use_free_llm=False,
+        schedule_seed=4242,
+        scope="quorum_nf",
+    )
+    hull = tree_convex_hull(sample.tree, honest_inputs_all_cpu.values())
+    assert res_eq.safety_viol == any(y not in hull for y in res_eq.decisions.values())
+    assert res_eq.agree_viol == any(
+        distance(sample.tree, y1, y2) > 1
+        for y1 in res_eq.decisions.values()
+        for y2 in res_eq.decisions.values()
+    )
+    assert res_eq.agree_viol is True  # proves agree_viol is genuinely computed, not hardcoded False!
+    assert res_eq.safety_viol is True  # out-of-hull mem/paymentservice and delay/emailservice violate hull!
+
+    # 3. Centralized aggregator diagnostic scope is explicitly tagged
+    res_cent = run_embedding_filter_krum_tm(
+        sample=sample,
+        honest_inputs=honest_inputs,
+        honest_evidence=honest_evidence,
+        local_obs_map=local_obs_map,
+        attack_plan=copy_plan,
+        honest_ids=honest_ids,
+        byzantine_ids=byz_ids,
+        f=1,
+        config_id="n5_f1",
+        seed=42,
+        embedding_backend="tfidf_svd",
+        scope="centralized_aggregator",
+    )
+    assert res_cent.extra["scope"] == "centralized_aggregator"
+    assert res_cent.extra["krum_precondition_met"] is True  # 5 >= 2*1 + 3 = 5
+
+    # 4. Missing sentence_transformers MUST raise ImportError (NO silent fallback to tfidf_svd)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", None)
+    with pytest.raises(ImportError, match="sentence-transformers"):
+        embed_texts_with_backend(["hello", "world"], backend="sentence_transformers")
+    with pytest.raises(ImportError, match="sentence-transformers"):
+        run_embedding_filter_krum_tm(
+            sample=sample,
+            honest_inputs=honest_inputs,
+            honest_evidence=honest_evidence,
+            local_obs_map=local_obs_map,
+            attack_plan=copy_plan,
+            honest_ids=honest_ids,
+            byzantine_ids=byz_ids,
+            f=1,
+            config_id="n5_f1",
+            seed=42,
+            # default embedding_backend="sentence_transformers"
+        )
 
 
 def test_pilot_holdout_exclusion_and_statistical_helpers(tmp_path: Path) -> None:

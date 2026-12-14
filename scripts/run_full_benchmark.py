@@ -1082,7 +1082,7 @@ def run_full_benchmark(
     max_per_branch: int = 2,
     distributed_temperature: float = 0.3,
     oracle_temperature: float = 0.0,
-    embedding_backend: str = "auto",
+    embedding_backend: str = "sentence_transformers",
     hcsc_free_llm: bool = False,
     exclude_ids_from: Iterable[str | Path] | None = None,
     no_init_cache: bool = False,
@@ -2211,6 +2211,8 @@ def run_full_benchmark(
                         init_logical_calls_with_format_repair=init_repair_calls,
                         init_http_attempts=init_http_attempts,
                         init_response_models=init_resp_models,
+                        schedule_seed=schedule_seed,
+                        scope="quorum_nf",
                         temperature=distributed_temperature,
                     )
                 elif variant_name == "centralized_oracle":
@@ -2549,9 +2551,9 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--embedding-backend",
-        choices=("auto", "sentence_transformers", "openai_embeddings", "tfidf_svd"),
-        default="auto",
-        help="Embedding backend for embedding_filter_krum_tm (default: auto).",
+        choices=("sentence_transformers", "openai_embeddings", "tfidf_svd", "auto"),
+        default="sentence_transformers",
+        help="Pinned embedding backend for embedding_filter_krum_tm (default: sentence_transformers; no silent fallback to tfidf_svd).",
     )
     parser.add_argument(
         "--hcsc-free-llm",
