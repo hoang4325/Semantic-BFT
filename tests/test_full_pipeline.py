@@ -38,6 +38,7 @@ from src.baselines import (
     run_centralized_zscore_heuristic,
     run_coordinate_wise_atsa,
     run_embedding_filter_krum_tm,
+    run_mad_then_phase2,
     run_majority_vote,
     run_sync_mad,
 )
@@ -599,6 +600,154 @@ def test_wp3_embedding_filter_krum_tm_fairness(monkeypatch: pytest.MonkeyPatch) 
             seed=42,
             # default embedding_backend="sentence_transformers"
         )
+
+
+def test_wp4_sync_mad_metrics_mad_then_phase2_and_decoding_parity(tmp_path: Path) -> None:
+    """WP4: real AsyncNetwork metrics in Sync-MAD, mad_then_phase2 exact Phase 2, and decoding-param parity."""
+    from src.atsa import SafeEvidence
+
+    sample = _make_small_rcaeval_sample()
+    honest_ids = (0, 1, 2, 3)
+    byz_ids = (4,)
+    honest_inputs = {
+        0: "cpu/checkoutservice",
+        1: "cpu/checkoutservice",
+        2: "cpu/emailservice",
+        3: "cpu/checkoutservice",
+    }
+    honest_evidence = {nid: f"ev_{nid}" for nid in honest_ids}
+    local_obs_map = {nid: f"obs_{nid}" for nid in honest_ids}
+    plan_crash = build_attack_plan(
+        attack="crash_silent",
+        tree=sample.tree,
+        honest_inputs=honest_inputs,
+        ground_truth=sample.ground_truth,
+        honest_ids=honest_ids,
+        byzantine_ids=byz_ids,
+        seed=42,
+        tau=2,
+    )
+
+    captured_kwargs: list[dict[str, Any]] = []
+
+    def _capture_handler(**kwargs: Any) -> Any:
+        captured_kwargs.append(dict(kwargs))
+        rf_name = ((kwargs.get("response_format") or {}).get("json_schema") or {}).get("name", "")
+        if rf_name == "baseline_hcsc_free":
+            return _fake_resp('{"evidence": "cpu spike", "diagnosis": "cpu/checkoutservice"}')
+        return _fake_resp('{"rationale": "ok", "vertex_id": "cpu/checkoutservice"}')
+
+    client = LLMClient(
+        config=LLMConfig(
+            model="mock/wp4-model",
+            max_tokens=1536,
+            timeout_sec=77.0,
+            request_delay_sec=0.0,
+            max_retries=0,
+        ),
+        log_path=tmp_path / "wp4_calls.jsonl",
+        client=_FakeOpenAIClient(_capture_handler),
+        sleep_fn=lambda _s: None,
+    )
+    client_map = {nid: client for nid in honest_ids}
+
+    # WP4(a): run_sync_mad with schedule_seed uses REAL AsyncNetwork messages & virtual_time (not hardcoded 2*n*(n-1) / 2.0)
+    mad_async = run_sync_mad(
+        sample=sample,
+        honest_inputs=honest_inputs,
+        honest_evidence=honest_evidence,
+        local_obs_map=local_obs_map,
+        attack_plan=plan_crash,
+        honest_ids=honest_ids,
+        byzantine_ids=byz_ids,
+        llm_client_by_node=client_map,
+        f=1,
+        config_id="n5_f1",
+        seed=42,
+        schedule_seed=4242,
+        temperature=0.3,
+    )
+    assert mad_async.total_messages == 4 * 5  # 4 honest nodes broadcast to n=5 nodes (silent Byz sends 0)
+    assert mad_async.sim_latency != 2.0 and mad_async.sim_latency > 0.0
+
+    # WP4(a): without schedule_seed -> Round-0 messages n*(n-1) = 20, NOT doubled to 40!
+    mad_sync = run_sync_mad(
+        sample=sample,
+        honest_inputs=honest_inputs,
+        honest_evidence=honest_evidence,
+        local_obs_map=local_obs_map,
+        attack_plan=plan_crash,
+        honest_ids=honest_ids,
+        byzantine_ids=byz_ids,
+        llm_client_by_node=client_map,
+        f=1,
+        config_id="n5_f1",
+        seed=42,
+        schedule_seed=None,
+        temperature=0.3,
+    )
+    assert mad_sync.total_messages == 5 * 4  # n*(n-1), NOT 2*n*(n-1)
+    assert mad_sync.sim_latency == 1.0
+
+    # WP4(b): mad_then_phase2 runs unfiltered MAD R1 (2|H| logical calls) + exact ATSA Phase 2
+    call_idx = {"i": 0}
+
+    def _lured_mad_handler(**_kwargs: Any) -> Any:
+        call_idx["i"] += 1
+        v = "socket/recommendationservice" if call_idx["i"] <= 3 else "cpu/checkoutservice"
+        return _fake_resp(f'{{"rationale": "lured", "vertex_id": "{v}"}}')
+
+    lured_client = LLMClient(
+        config=LLMConfig(model="mock/wp4-lured", request_delay_sec=0.0, max_retries=0),
+        log_path=tmp_path / "wp4_lured.jsonl",
+        client=_FakeOpenAIClient(_lured_mad_handler),
+        sleep_fn=lambda _s: None,
+    )
+    mtp2 = run_mad_then_phase2(
+        sample=sample,
+        honest_inputs=honest_inputs,
+        honest_evidence=honest_evidence,
+        local_obs_map=local_obs_map,
+        attack_plan=plan_crash,
+        honest_ids=honest_ids,
+        byzantine_ids=byz_ids,
+        llm_client_by_node={nid: lured_client for nid in honest_ids},
+        f=1,
+        config_id="n5_f1",
+        seed=42,
+        schedule_seed=4242,
+        temperature=0.3,
+    )
+    assert mtp2.variant == "mad_then_phase2"
+    assert mtp2.honest_llm_calls == 2 * len(honest_ids)
+    assert mtp2.agree_viol is False  # Phase 2 enforces 1-edge agreement!
+    assert mtp2.safety_viol is True  # Lured MAD outputs pushed Phase 2 outside ORIGINAL honest hull!
+    assert mtp2.extra["phase2_messages"] > 0
+    assert mtp2.extra["phase2_sim_latency"] > 0.0
+    assert mtp2.total_messages == mtp2.extra["mad_round0_messages"] + mtp2.extra["phase2_messages"]
+
+    # WP4(c): Decoding-parameter parity across llm_refine (ATSA), llm_sync_mad_update, and llm_free_diagnosis
+    captured_kwargs.clear()
+    H_i = {"ROOT", "cpu", "cpu/checkoutservice", "cpu/emailservice"}
+    e_safe = [SafeEvidence(0, "cpu/checkoutservice", "ev_0", "cpu/checkoutservice")]
+    client.llm_refine(
+        local_obs="obs_0", tree=sample.tree, H_i=H_i, peer_evidence=e_safe, f=1, temperature=0.3
+    )
+    client.llm_sync_mad_update(
+        local_obs="obs_0",
+        tree_schema=sample.tree_schema_text,
+        tree=sample.tree,
+        peer_proposals=[(1, "cpu/checkoutservice", "ev_1")],
+        f=1,
+        temperature=0.3,
+    )
+    client.llm_free_diagnosis(local_obs="obs_0", dataset="rcaeval", temperature=0.3)
+    assert len(captured_kwargs) == 3
+    temps = [kw["temperature"] for kw in captured_kwargs]
+    max_toks = [kw["max_tokens"] for kw in captured_kwargs]
+    assert temps == [0.3, 0.3, 0.3]
+    assert max_toks == [1536, 1536, 1536]
+    assert client.config.timeout_sec == 77.0
 
 
 def test_pilot_holdout_exclusion_and_statistical_helpers(tmp_path: Path) -> None:
@@ -1335,6 +1484,7 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
         "atsa_balanced",
         "atsa_no_peer_evidence",
         "atsa_no_projection",
+        "mad_then_phase2",
         "coordinate_wise_atsa",
         "centralized_zscore_heuristic",
         "embedding_filter_krum_tm",

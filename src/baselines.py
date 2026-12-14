@@ -293,6 +293,8 @@ def run_sync_mad(
                 for sid, (v_str, ev_str) in rx_buf[nid].items()
                 if sid != nid
             ]
+        r0_messages = net.messages_sent
+        r0_sim_latency = round(net.now, 4)
     else:
         for nid in honest_ids:
             peers: list[tuple[int, str, str]] = [
@@ -307,6 +309,9 @@ def run_sync_mad(
                         im = rx_map[nid]
                         peers.append((bid, str(im.vertex), str(im.evidence)))
             peer_map_by_node[nid] = peers
+        # Round 0 exchanges one broadcast per node; Round 1 LLM update is purely local (do NOT double).
+        r0_messages = n_total * max(0, n_total - 1)
+        r0_sim_latency = 1.0
 
     for nid in honest_ids:
         peer_proposals = peer_map_by_node[nid]
@@ -360,8 +365,8 @@ def run_sync_mad(
         prompt_tokens=init_prompt_tokens + extra_prompt,
         completion_tokens=init_completion_tokens + extra_comp,
         parse_errors=init_parse_errors + extra_parse,
-        total_messages=2 * n_total * max(0, n_total - 1),
-        sim_latency=2.0,
+        total_messages=r0_messages,
+        sim_latency=r0_sim_latency,
         logical_calls_with_format_repair=(
             (
                 init_logical_calls_with_format_repair
@@ -379,6 +384,124 @@ def run_sync_mad(
             "majority_decision": maj_vertex,
             "majority_safety_viol": maj_vertex not in hull,
             "r1_max_llm_latency_ms": round(max_r1_latency_ms, 2),
+        },
+    )
+
+
+def run_mad_then_phase2(
+    sample: BenchmarkSample,
+    honest_inputs: Mapping[int, str],
+    honest_evidence: Mapping[int, str],
+    local_obs_map: Mapping[int, str],
+    attack_plan: AttackPlan,
+    honest_ids: Sequence[int],
+    byzantine_ids: Sequence[int],
+    llm_client_by_node: Mapping[int, LLMClient],
+    f: int,
+    config_id: str,
+    seed: int,
+    init_prompt_tokens: int = 0,
+    init_completion_tokens: int = 0,
+    init_parse_errors: int = 0,
+    init_logical_calls_with_format_repair: int | None = None,
+    init_http_attempts: int | None = None,
+    init_response_models: Sequence[str] = (),
+    schedule_seed: int | None = None,
+    temperature: float | None = None,
+    cached_mad_metrics: BaselineMetrics | None = None,
+) -> BaselineMetrics:
+    """Unfiltered Sync-MAD Round 1 (2|H| calls, no SafeArea/trigger/Project) followed by exact ATSA Phase 2.
+
+    Feeds the per-node MAD Round-1 outputs ``x'_i`` directly into Nowak-Rybicki Pure Phase 2
+    (``use_phase1=False``) using the same ``attack_plan`` and ``schedule_seed``, without modifying
+    ``src/atsa.py``. Safety is evaluated strictly against the original honest convex hull ``conv_T(X_H)``.
+    """
+    tree = sample.tree
+    original_hull = tree_convex_hull(tree, honest_inputs.values())
+    n_total = len(honest_ids) + len(byzantine_ids)
+
+    if cached_mad_metrics is not None and cached_mad_metrics.variant == "sync_mad":
+        mad_res = cached_mad_metrics
+    else:
+        mad_res = run_sync_mad(
+            sample=sample,
+            honest_inputs=honest_inputs,
+            honest_evidence=honest_evidence,
+            local_obs_map=local_obs_map,
+            attack_plan=attack_plan,
+            honest_ids=honest_ids,
+            byzantine_ids=byzantine_ids,
+            llm_client_by_node=llm_client_by_node,
+            f=f,
+            config_id=config_id,
+            seed=seed,
+            init_prompt_tokens=init_prompt_tokens,
+            init_completion_tokens=init_completion_tokens,
+            init_parse_errors=init_parse_errors,
+            init_logical_calls_with_format_repair=init_logical_calls_with_format_repair,
+            init_http_attempts=init_http_attempts,
+            init_response_models=init_response_models,
+            schedule_seed=schedule_seed,
+            temperature=temperature,
+        )
+
+    mad_inputs = {nid: str(mad_res.decisions[nid]) for nid in honest_ids}
+    phase2_seed = schedule_seed if schedule_seed is not None else seed
+    p2_cfg = ATSAConfig(
+        n=n_total,
+        f=f,
+        tau=tree.height,
+        wait_mode="strict",
+        scheduler_mode="adversarial_async",
+        seed=phase2_seed,
+        use_phase1=False,
+    )
+    sim = run_protocol_with_attack(
+        tree=tree,
+        honest_inputs=mad_inputs,
+        honest_evidence=honest_evidence,
+        config=p2_cfg,
+        attack_plan=attack_plan,
+        byzantine_ids=byzantine_ids,
+        refine_fn_by_node=None,
+    )
+
+    decisions = {nid: str(sim.decisions[nid]) for nid in honest_ids}
+    decs = list(decisions.values())
+    # Strong Tree-Convex Validity is checked against ORIGINAL honest inputs X_H, not MAD outputs!
+    safety_viol = any(y_i not in original_hull for y_i in decs)
+    agree_viol = (not sim.all_decided) or any(
+        distance(tree, yi, yj) > 1 for yi in decs for yj in decs
+    )
+    cpd, leaf_acc, deep_wrong = compute_tree_accuracy_metrics(tree, decs, sample.ground_truth)
+
+    return BaselineMetrics(
+        variant="mad_then_phase2",
+        decisions=decisions,
+        safety_viol=safety_viol,
+        agree_viol=agree_viol,
+        cpd=cpd,
+        leaf_acc=leaf_acc,
+        deep_wrong_rate=deep_wrong,
+        honest_llm_calls=mad_res.honest_llm_calls,
+        honest_count=len(honest_ids),
+        prompt_tokens=mad_res.prompt_tokens,
+        completion_tokens=mad_res.completion_tokens,
+        parse_errors=mad_res.parse_errors,
+        total_messages=mad_res.total_messages + sim.network_messages_sent,
+        sim_latency=round(mad_res.sim_latency + sim.virtual_time, 4),
+        logical_calls_with_format_repair=mad_res.logical_calls_with_format_repair,
+        http_attempts=mad_res.http_attempts,
+        response_models=mad_res.response_models,
+        extra={
+            "mad_round0_messages": mad_res.total_messages,
+            "mad_round0_sim_latency": mad_res.sim_latency,
+            "phase2_messages": sim.network_messages_sent,
+            "phase2_sim_latency": round(sim.virtual_time, 4),
+            "phase2_all_decided": sim.all_decided,
+            "mad_pre_phase2_safety_viol": mad_res.safety_viol,
+            "mad_pre_phase2_agree_viol": mad_res.agree_viol,
+            "r1_max_llm_latency_ms": mad_res.extra.get("r1_max_llm_latency_ms", 0.0),
         },
     )
 

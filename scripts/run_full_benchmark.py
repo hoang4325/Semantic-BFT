@@ -51,6 +51,7 @@ from src.baselines import (
     run_centralized_zscore_heuristic,
     run_coordinate_wise_atsa,
     run_embedding_filter_krum_tm,
+    run_mad_then_phase2,
     run_majority_vote,
     run_sync_mad,
 )
@@ -828,6 +829,7 @@ def _build_tasks_for_suite(
             ("atsa_no_projection", None),
             ("majority_vote", None),
             ("sync_mad", None),
+            ("mad_then_phase2", None),
             ("bla_weak_validity", None),
             ("coordinate_wise_atsa", None),
             ("embedding_filter_krum_tm", None),
@@ -922,6 +924,7 @@ def _build_tasks_for_suite(
             ("atsa_no_projection", None),
             ("majority_vote", None),
             ("sync_mad", None),
+            ("mad_then_phase2", None),
             ("bla_weak_validity", None),
             ("coordinate_wise_atsa", None),
             ("embedding_filter_krum_tm", None),
@@ -1548,6 +1551,7 @@ def run_full_benchmark(
             nr_cpd_ref: float | None = existing_nr_cpd.get(nr_lookup_key)
             nr_dist_ref: float | None = existing_nr_dist.get(nr_lookup_key)
         atsa_cpd_ref: float | None = None
+        cached_sync_mad: BaselineMetrics | None = None
         task_cache_hits = 0
         task_api_calls = 0
 
@@ -1918,6 +1922,30 @@ def run_full_benchmark(
                         init_response_models=init_resp_models,
                         schedule_seed=schedule_seed,
                         temperature=distributed_temperature,
+                    )
+                    cached_sync_mad = b_metrics
+                elif variant_name == "mad_then_phase2":
+                    b_metrics = run_mad_then_phase2(
+                        sample=sample,
+                        honest_inputs=honest_inputs,
+                        honest_evidence=honest_evidence,
+                        local_obs_map=local_obs_map,
+                        attack_plan=attack_plan,
+                        honest_ids=honest_ids,
+                        byzantine_ids=byz_ids,
+                        llm_client_by_node=client_pool.map_for_nodes(honest_ids),
+                        f=f,
+                        config_id=task.qcfg.config_id,
+                        seed=task.seed,
+                        init_prompt_tokens=init_p_tok,
+                        init_completion_tokens=init_c_tok,
+                        init_parse_errors=init_parse_errs,
+                        init_logical_calls_with_format_repair=init_repair_calls,
+                        init_http_attempts=init_http_attempts,
+                        init_response_models=init_resp_models,
+                        schedule_seed=schedule_seed,
+                        temperature=distributed_temperature,
+                        cached_mad_metrics=cached_sync_mad,
                     )
                 elif variant_name in ("bla_weak_validity", "coordinate_wise_atsa"):
                     bla_key = (
