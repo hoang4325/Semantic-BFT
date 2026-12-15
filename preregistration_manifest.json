@@ -1,9 +1,24 @@
 {
-  "schema_version": "1.5",
-  "created_utc": "2026-12-15T09:04:31.844503+00:00",
-  "git_commit_hash": "6c2988bafd17890ce5ca455f046b98eb191e9d91",
+  "schema_version": "1.6",
+  "created_utc": "2026-12-15T10:05:40.618549+00:00",
+  "git_commit_hash": "ab795daa2a28b2701b5fbfd868cee6548fc9631e",
   "git_working_tree_dirty": false,
-  "recommended_git_tag": "v1.5-prereg-freeze",
+  "recommended_git_tag": "v1.6-prereg-freeze",
+  "patch_notes_vs_v1_5": {
+    "supersedes_tag": "v1.5-prereg-freeze",
+    "core_protocol_files_unchanged": [
+      "src/tree_ops.py",
+      "src/network.py",
+      "src/bracha_rb.py",
+      "src/atsa.py"
+    ],
+    "fixes": [
+      "Mục A: Aligned suite=='main' defaults in scripts/run_full_benchmark.py to QuorumSpec(5,1) and the exact 4 preregistered attacks (crash_silent, silent_adversarial_slice, static_whitebox_luring, trigger_spam), keeping all 13 variants and Holdout counts (RCAEval=80, DBpedia=200). out_of_hull, valid_but_wrong_luring, and 7:1 remain covered by attacks/pareto/slack/luring_frontier suites.",
+      "Mục B: Enforced manifest-driven confirmatory filtering in scripts/generate_paper_artifacts.py (PRIMARY_QUORUM_SPEC='5:1', PRIMARY_CONFIG_ID='n5_f1', PRIMARY_ATTACKS, PRIMARY_WAIT_MODE='strict' loaded and cross-checked from preregistration_manifest.json). Stage 1/Stage 2 strictly include only suite=='main' & config_id=='n5_f1' & attack in PRIMARY_ATTACKS & wait_mode=='strict'; out-of-spec main records are isolated as exploratory (and raise ValueError under --strict-family); missing registered primary attacks (e.g. trigger_spam) raise ValueError under --strict-family.",
+      "Mục C: Added 5 confirmatory filter invariance, missing-attack strict-mode, mutation (drop config / drop attack filter), manifest cross-check, and dev-only _build_tasks_for_suite tests in tests/test_v16_confirmatory_spec.py.",
+      "Mục D: Aligned scripts/run_full_benchmark.py defaults for max_per_branch (2 -> 1, matching protocol_parameters.max_per_branch_balanced) and sample_seed (None -> 42, matching sample_seed=42)."
+    ]
+  },
   "model_id": "ag/gemini-4-hydrogen",
   "primary_confirmatory_model": {
     "model_id": "ag/gemini-4-hydrogen",
@@ -118,6 +133,7 @@
     ],
     "multi_model_rule": "single_confirmatory_primary_plus_descriptive_open_replication",
     "multi_model_cli_guard": "generate_paper_artifacts.py raises ValueError whenever >1 model_tag is present in results without an explicit --confirmatory-models list matching this manifest.",
+    "primary_confirmatory_filter_guard": "generate_paper_artifacts.py loads and cross-checks PRIMARY_QUORUM_SPEC ('5:1' -> 'n5_f1'), PRIMARY_ATTACKS (4 preregistered attacks), PRIMARY_WAIT_MODE ('strict'), and PRIMARY_TAU_BY_DATASET from preregistration_manifest.json; Stage 1/Stage 2 strictly filter to suite=='main', config_id=='n5_f1', attack in PRIMARY_ATTACKS, and wait_mode=='strict'. Out-of-spec main records are excluded into exploratory_out_of_spec_main (and raise ValueError in strict mode); any missing registered primary attack raises ValueError in strict mode.",
     "metric": "All Samples CPD (paired by sample_id); Triggered Subset CPD evaluated in Stage 2 (shared structural_triggered)",
     "datasets_and_schemas": [
       "rcaeval:T_B",
@@ -335,7 +351,7 @@
     }
   },
   "artifact_generator_script": "scripts/generate_paper_artifacts.py",
-  "artifact_generator_sha256": "2ec0ea225597a5fafa113d76372897d3eeaab96857bc7adaa2a4686c584b5159",
+  "artifact_generator_sha256": "eefa5c2a08ac6871ca582fb132cc011cae71aaf16a80d9f0c0b90db2b1eb7937",
   "script_sha256s": {
     "requirements.txt": "238554f86bb458fde1b8ff53d95b3afdb98c75e95d0efd81bcfc5e3304a3ed11",
     "src/tree_ops.py": "d652f9f9066d00d69fdd9944e269100001e458a339d0620a389e9edbb90953b1",
@@ -347,8 +363,8 @@
     "src/baselines.py": "63165a53d5f41a1346da69f3293ebfd053d086c725143cc786799f27f05bb26d",
     "src/datasets.py": "087d227f6ef912d6d42550734bc49ee2c57adf42fab4bf6596a7b2d9106fcabf",
     "src/llm_client.py": "2675371b5498ae834434d2dbae24b943a8cde1ccdc5b260dd4d26452c776e156",
-    "scripts/run_full_benchmark.py": "9c09792e5fc392d74ab702cc90c20cf247a635a9da5a619c5ac55000154b0677",
-    "scripts/generate_paper_artifacts.py": "2ec0ea225597a5fafa113d76372897d3eeaab96857bc7adaa2a4686c584b5159",
+    "scripts/run_full_benchmark.py": "b671c70c787fcce35c33bdc942139a398ab2fad620cf9406203359f4f23f0ff5",
+    "scripts/generate_paper_artifacts.py": "eefa5c2a08ac6871ca582fb132cc011cae71aaf16a80d9f0c0b90db2b1eb7937",
     "scripts/verify_endpoints.py": "a1f4eb4445e9369855849a22526cae99230d0a058c0728bdb4dc3223ded7c53d",
     "scripts/verify_manifest.py": "0a1b4a05fa60d6895a69f58df8df7d0c3b7cdcc061d9eecfe3e43134b4a01544",
     "scripts/exp_scalability.py": "9bed0a7e0a23c5708fd4472fa7bf33fe1a9b80e66bde4f694f7d71294b5fd415",
