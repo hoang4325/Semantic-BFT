@@ -827,6 +827,113 @@ def test_wp4_sync_mad_metrics_mad_then_phase2_and_decoding_parity(tmp_path: Path
     assert client.config.timeout_sec == 77.0
 
 
+def test_mucc_mad_then_phase2_inherits_task_config_and_matches_defaults(tmp_path: Path) -> None:
+    """Mục C: mad_then_phase2 inherits wait_mode/tau/scheduler_mode and matches primary defaults identically."""
+    sample = _make_small_rcaeval_sample()
+    honest_ids = (0, 1, 2, 3)
+    byz_ids = (4,)
+    honest_inputs = {
+        0: "cpu/checkoutservice",
+        1: "cpu/checkoutservice",
+        2: "cpu/emailservice",
+        3: "cpu/checkoutservice",
+    }
+    honest_evidence = {nid: f"ev_{nid}" for nid in honest_ids}
+    local_obs_map = {nid: f"obs_{nid}" for nid in honest_ids}
+    plan_crash = build_attack_plan(
+        attack="crash_silent",
+        tree=sample.tree,
+        honest_inputs=honest_inputs,
+        ground_truth=sample.ground_truth,
+        honest_ids=honest_ids,
+        byzantine_ids=byz_ids,
+        seed=42,
+        tau=sample.tree.height,
+    )
+
+    def _make_client() -> LLMClient:
+        return LLMClient(
+            config=LLMConfig(model="mock/mucc", request_delay_sec=0.0, max_retries=0),
+            log_path=tmp_path / "mucc_calls.jsonl",
+            client=_FakeOpenAIClient(
+                lambda **_kw: _fake_resp('{"rationale": "ok", "vertex_id": "cpu/checkoutservice"}')
+            ),
+            sleep_fn=lambda _s: None,
+        )
+
+    c_def = _make_client()
+    res_default = run_mad_then_phase2(
+        sample=sample,
+        honest_inputs=honest_inputs,
+        honest_evidence=honest_evidence,
+        local_obs_map=local_obs_map,
+        attack_plan=plan_crash,
+        honest_ids=honest_ids,
+        byzantine_ids=byz_ids,
+        llm_client_by_node={nid: c_def for nid in honest_ids},
+        f=1,
+        config_id="n5_f1",
+        seed=42,
+        schedule_seed=4242,
+        temperature=0.3,
+    )
+    c_exp = _make_client()
+    res_explicit_primary = run_mad_then_phase2(
+        sample=sample,
+        honest_inputs=honest_inputs,
+        honest_evidence=honest_evidence,
+        local_obs_map=local_obs_map,
+        attack_plan=plan_crash,
+        honest_ids=honest_ids,
+        byzantine_ids=byz_ids,
+        llm_client_by_node={nid: c_exp for nid in honest_ids},
+        f=1,
+        config_id="n5_f1",
+        seed=42,
+        schedule_seed=4242,
+        temperature=0.3,
+        wait_mode="strict",
+        tau=sample.tree.height,
+        scheduler_mode="adversarial_async",
+    )
+    # Primary configuration produces bit-for-bit identical output to defaults!
+    assert res_explicit_primary.decisions == res_default.decisions
+    assert res_explicit_primary.safety_viol == res_default.safety_viol
+    assert res_explicit_primary.agree_viol == res_default.agree_viol
+    assert res_explicit_primary.cpd == pytest.approx(res_default.cpd)
+    assert res_explicit_primary.total_messages == res_default.total_messages
+    assert res_explicit_primary.sim_latency == pytest.approx(res_default.sim_latency)
+    assert res_explicit_primary.extra["phase2_messages"] == res_default.extra["phase2_messages"]
+    assert res_explicit_primary.extra["phase2_wait_mode"] == "strict"
+    assert res_explicit_primary.extra["phase2_tau"] == sample.tree.height
+    assert res_explicit_primary.extra["phase2_scheduler_mode"] == "adversarial_async"
+
+    # Custom task config propagates cleanly into Phase 2
+    c_alt = _make_client()
+    res_custom = run_mad_then_phase2(
+        sample=sample,
+        honest_inputs=honest_inputs,
+        honest_evidence=honest_evidence,
+        local_obs_map=local_obs_map,
+        attack_plan=plan_crash,
+        honest_ids=honest_ids,
+        byzantine_ids=byz_ids,
+        llm_client_by_node={nid: c_alt for nid in honest_ids},
+        f=1,
+        config_id="n5_f1",
+        seed=42,
+        schedule_seed=4242,
+        temperature=0.3,
+        wait_mode="optimistic",
+        tau=1,
+        scheduler_mode="random_async",
+    )
+    assert res_custom.agree_viol is False
+    assert res_custom.extra["phase2_wait_mode"] == "optimistic"
+    assert res_custom.extra["phase2_tau"] == 1
+    assert res_custom.extra["phase2_scheduler_mode"] == "random_async"
+
+
 def test_pilot_holdout_exclusion_and_statistical_helpers(tmp_path: Path) -> None:
     # 1. Pilot holdout exclusion (--exclude-ids-from) guarantees 0% overlap when data/ is present
     if _HAS_DBPEDIA and _HAS_RCAEVAL:

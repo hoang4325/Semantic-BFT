@@ -231,6 +231,7 @@ def run_sync_mad(
     init_http_attempts: int | None = None,
     init_response_models: Sequence[str] = (),
     schedule_seed: int | None = None,
+    scheduler_mode: str = "adversarial_async",
     temperature: float | None = None,
 ) -> BaselineMetrics:
     """Synchronous 2-round Multi-Agent Debate without SafeArea or deterministic Projection.
@@ -260,7 +261,7 @@ def run_sync_mad(
         net = AsyncNetwork(
             num_nodes=n_total,
             seed=schedule_seed,
-            scheduler_mode="adversarial_async",
+            scheduler_mode=scheduler_mode,
             byzantine_ids=byzantine_ids,
         )
         rx_buf: dict[int, dict[int, tuple[str, str]]] = {nid: {} for nid in honest_ids}
@@ -411,16 +412,22 @@ def run_mad_then_phase2(
     schedule_seed: int | None = None,
     temperature: float | None = None,
     cached_mad_metrics: BaselineMetrics | None = None,
+    wait_mode: str = "strict",
+    tau: int | None = None,
+    scheduler_mode: str = "adversarial_async",
 ) -> BaselineMetrics:
     """Unfiltered Sync-MAD Round 1 (2|H| calls, no SafeArea/trigger/Project) followed by exact ATSA Phase 2.
 
     Feeds the per-node MAD Round-1 outputs ``x'_i`` directly into Nowak-Rybicki Pure Phase 2
-    (``use_phase1=False``) using the same ``attack_plan`` and ``schedule_seed``, without modifying
-    ``src/atsa.py``. Safety is evaluated strictly against the original honest convex hull ``conv_T(X_H)``.
+    (``use_phase1=False``) inheriting task ``wait_mode``, ``tau``, and ``scheduler_mode`` (defaulting
+    to ``strict``, ``tree.height``, ``adversarial_async``) using the same ``attack_plan`` and
+    ``schedule_seed``, without modifying ``src/atsa.py``. Safety is evaluated strictly against the
+    original honest convex hull ``conv_T(X_H)``.
     """
     tree = sample.tree
     original_hull = tree_convex_hull(tree, honest_inputs.values())
     n_total = len(honest_ids) + len(byzantine_ids)
+    eff_tau = tree.height if tau is None else int(tau)
 
     if cached_mad_metrics is not None and cached_mad_metrics.variant == "sync_mad":
         mad_res = cached_mad_metrics
@@ -444,6 +451,7 @@ def run_mad_then_phase2(
             init_http_attempts=init_http_attempts,
             init_response_models=init_response_models,
             schedule_seed=schedule_seed,
+            scheduler_mode=scheduler_mode,
             temperature=temperature,
         )
 
@@ -452,9 +460,9 @@ def run_mad_then_phase2(
     p2_cfg = ATSAConfig(
         n=n_total,
         f=f,
-        tau=tree.height,
-        wait_mode="strict",
-        scheduler_mode="adversarial_async",
+        tau=eff_tau,
+        wait_mode=wait_mode,  # type: ignore[arg-type]
+        scheduler_mode=scheduler_mode,  # type: ignore[arg-type]
         seed=phase2_seed,
         use_phase1=False,
     )
@@ -501,6 +509,9 @@ def run_mad_then_phase2(
             "phase2_messages": sim.network_messages_sent,
             "phase2_sim_latency": round(sim.virtual_time, 4),
             "phase2_all_decided": sim.all_decided,
+            "phase2_wait_mode": wait_mode,
+            "phase2_tau": eff_tau,
+            "phase2_scheduler_mode": scheduler_mode,
             "mad_pre_phase2_safety_viol": mad_res.safety_viol,
             "mad_pre_phase2_agree_viol": mad_res.agree_viol,
             "r1_max_llm_latency_ms": mad_res.extra.get("r1_max_llm_latency_ms", 0.0),

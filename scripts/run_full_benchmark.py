@@ -1946,6 +1946,9 @@ def run_full_benchmark(
                         schedule_seed=schedule_seed,
                         temperature=distributed_temperature,
                         cached_mad_metrics=cached_sync_mad,
+                        wait_mode=task.wait_mode,
+                        tau=task.tau,
+                        scheduler_mode="adversarial_async",
                     )
                 elif variant_name in ("bla_weak_validity", "coordinate_wise_atsa"):
                     bla_key = (
