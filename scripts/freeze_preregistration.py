@@ -552,11 +552,26 @@ def create_preregistration_manifest(
     ]
 
     manifest: dict[str, Any] = {
-        "schema_version": "1.5",
+        "schema_version": "1.6",
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "git_commit_hash": git_commit,
         "git_working_tree_dirty": git_dirty,
-        "recommended_git_tag": "v1.5-prereg-freeze",
+        "recommended_git_tag": "v1.6-prereg-freeze",
+        "patch_notes_vs_v1_5": {
+            "supersedes_tag": "v1.5-prereg-freeze",
+            "core_protocol_files_unchanged": [
+                "src/tree_ops.py",
+                "src/network.py",
+                "src/bracha_rb.py",
+                "src/atsa.py",
+            ],
+            "fixes": [
+                "Mục A: Aligned suite=='main' defaults in scripts/run_full_benchmark.py to QuorumSpec(5,1) and the exact 4 preregistered attacks (crash_silent, silent_adversarial_slice, static_whitebox_luring, trigger_spam), keeping all 13 variants and Holdout counts (RCAEval=80, DBpedia=200). out_of_hull, valid_but_wrong_luring, and 7:1 remain covered by attacks/pareto/slack/luring_frontier suites.",
+                "Mục B: Enforced manifest-driven confirmatory filtering in scripts/generate_paper_artifacts.py (PRIMARY_QUORUM_SPEC='5:1', PRIMARY_CONFIG_ID='n5_f1', PRIMARY_ATTACKS, PRIMARY_WAIT_MODE='strict' loaded and cross-checked from preregistration_manifest.json). Stage 1/Stage 2 strictly include only suite=='main' & config_id=='n5_f1' & attack in PRIMARY_ATTACKS & wait_mode=='strict'; out-of-spec main records are isolated as exploratory (and raise ValueError under --strict-family); missing registered primary attacks (e.g. trigger_spam) raise ValueError under --strict-family.",
+                "Mục C: Added 5 confirmatory filter invariance, missing-attack strict-mode, mutation (drop config / drop attack filter), manifest cross-check, and dev-only _build_tasks_for_suite tests in tests/test_v16_confirmatory_spec.py.",
+                "Mục D: Aligned scripts/run_full_benchmark.py defaults for max_per_branch (2 -> 1, matching protocol_parameters.max_per_branch_balanced) and sample_seed (None -> 42, matching sample_seed=42).",
+            ],
+        },
         "model_id": resolved_model,
         "primary_confirmatory_model": primary_model_record,
         "descriptive_replication_open_models": structured_open_replication,
@@ -620,6 +635,14 @@ def create_preregistration_manifest(
             "multi_model_cli_guard": (
                 "generate_paper_artifacts.py raises ValueError whenever >1 model_tag is present in results "
                 "without an explicit --confirmatory-models list matching this manifest."
+            ),
+            "primary_confirmatory_filter_guard": (
+                "generate_paper_artifacts.py loads and cross-checks PRIMARY_QUORUM_SPEC ('5:1' -> 'n5_f1'), "
+                "PRIMARY_ATTACKS (4 preregistered attacks), PRIMARY_WAIT_MODE ('strict'), and PRIMARY_TAU_BY_DATASET "
+                "from preregistration_manifest.json; Stage 1/Stage 2 strictly filter to suite=='main', "
+                "config_id=='n5_f1', attack in PRIMARY_ATTACKS, and wait_mode=='strict'. Out-of-spec main "
+                "records are excluded into exploratory_out_of_spec_main (and raise ValueError in strict mode); "
+                "any missing registered primary attack raises ValueError in strict mode."
             ),
             "metric": "All Samples CPD (paired by sample_id); Triggered Subset CPD evaluated in Stage 2 (shared structural_triggered)",
             "datasets_and_schemas": ["rcaeval:T_B", "rcaeval:T_A", "dbpedia:dbpedia_3level"],

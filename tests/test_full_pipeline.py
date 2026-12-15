@@ -1935,7 +1935,7 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
     )
     assert "slice_loss_vs_luring_decomposition" in stat_json
 
-    # 6. Verify scripts/freeze_preregistration.py creates a complete v1.5 manifest with 0% Pilot overlap
+    # 6. Verify scripts/freeze_preregistration.py creates a complete v1.6 manifest with 0% Pilot overlap
     man_path = tmp_path / "preregistration_manifest.json"
     manifest = create_preregistration_manifest(
         output_path=man_path,
@@ -1947,8 +1947,9 @@ def test_ablations_lemma3_refine_cache_and_all_artifacts(tmp_path: Path) -> None
         enforce_clean_git=False,
     )
     assert man_path.is_file()
-    assert manifest["schema_version"] == "1.5"
-    assert manifest["recommended_git_tag"] == "v1.5-prereg-freeze"
+    assert manifest["schema_version"] == "1.6"
+    assert manifest["recommended_git_tag"] == "v1.6-prereg-freeze"
+    assert "patch_notes_vs_v1_5" in manifest
     assert manifest["holdout_counts"] == {"rcaeval": 10, "dbpedia": 15, "pilot_overlap": 0}
     assert "Experiment-Wide" in manifest["primary_endpoint"]
     assert manifest["primary_endpoint_spec"]["alpha"] == 0.05
@@ -2026,7 +2027,7 @@ def test_wp7_verify_manifest_and_freeze_dirty_guard(tmp_path: Path) -> None:
 
     man_file = repo / "preregistration_manifest.json"
     man_payload = {
-        "schema_version": "1.5",
+        "schema_version": "1.6",
         "git_commit_hash": commit_hash,
         "git_working_tree_dirty": False,
         "script_sha256s": {

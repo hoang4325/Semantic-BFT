@@ -552,3 +552,10 @@ def test_v16_e_build_tasks_main_generates_exact_preregistered_config_attack_set_
     assert {"out_of_hull", "valid_but_wrong_luring"}.issubset({t.attack for t in attacks_tasks})
     assert "n7_f1" in {t.qcfg.config_id for t in pareto_tasks}
     assert "n7_f1" in {t.qcfg.config_id for t in slack_tasks}
+
+    # Mục D default alignment checks against manifest protocol_parameters & temperature
+    cli_defaults = rfb._parse_args([])
+    assert cli_defaults.max_per_branch == manifest["protocol_parameters"]["max_per_branch_balanced"] == 1
+    assert cli_defaults.sample_seed == manifest["sample_seed"] == 42
+    assert cli_defaults.distributed_temperature == pytest.approx(manifest["temperature"]["distributed_honest"])
+    assert cli_defaults.oracle_temperature == pytest.approx(manifest["temperature"]["centralized_oracle"])

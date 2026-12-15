@@ -1081,8 +1081,8 @@ def run_full_benchmark(
     configs: list[QuorumSpec] | None = None,
     attacks: list[str] | None = None,
     seeds: list[int] | None = None,
-    sample_seed: int | None = None,
-    max_per_branch: int = 2,
+    sample_seed: int = 42,
+    max_per_branch: int = 1,
     distributed_temperature: float = 0.3,
     oracle_temperature: float = 0.0,
     embedding_backend: str = "sentence_transformers",
@@ -2559,14 +2559,14 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--sample-seed",
         type=int,
-        default=None,
-        help="Dataset stratified-sampling seed (defaults to first value in --seeds).",
+        default=42,
+        help="Dataset stratified-sampling seed matching preregistration_manifest.json (default: 42).",
     )
     parser.add_argument(
         "--max-per-branch",
         type=int,
-        default=2,
-        help="Explicit max_per_branch for atsa_balanced token-compression ablation (default: 2).",
+        default=1,
+        help="Explicit max_per_branch for atsa_balanced token-compression ablation matching preregistration_manifest.json (default: 1).",
     )
     parser.add_argument(
         "--distributed-temperature",
