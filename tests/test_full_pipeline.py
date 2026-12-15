@@ -1135,16 +1135,16 @@ def test_pilot_holdout_exclusion_and_statistical_helpers(tmp_path: Path) -> None
     assert mm_stat["stage1_gate_passed_by_dataset"]["rcaeval"] is False
     assert mm_stat["max_over_models_raw_p_values"]["rcaeval/atsa_unbalanced/all"] == pytest.approx(1.0)
 
-    # 5c. Cluster-level Directional Luring CI & Prompt-Injection worst-case reporting across templates
+    # 5c. Cluster-level Directional Luring CI (in-spec main static_whitebox_luring) &
+    #     Prompt-Injection worst-case reporting across templates (in suite="attacks")
     cl_dir = tmp_path / "cluster_luring_and_pi"
     cl_dir.mkdir()
     cl_rows = []
-    # 2 unique sample_id clusters, each run under 2 prompt-injection templates (4 runs total):
-    # - sample_0 lured ONLY on debug_mode (not authority_impersonation) -> cluster_0 counts as lured (1/2 clusters = 50%),
-    #   whereas run-level is 1/4 = 25%!
+    # Part 1 (suite="main", in-spec static_whitebox_luring): 2 unique clusters x 2 seeds = 4 runs;
+    # lured ONLY on cl_0 seed 43 -> cluster-level 1/2 = 50%, run-level 1/4 = 25%!
     for sid_idx in (0, 1):
-        for seed_v, tpl in ((42, "authority_impersonation"), (43, "debug_mode")):
-            lured_here = (sid_idx == 0 and tpl == "debug_mode")
+        for seed_v in (42, 43):
+            lured_here = (sid_idx == 0 and seed_v == 43)
             for var, d_tgt in (
                 ("nowak_rybicki_pure", 2.0),
                 ("atsa_unbalanced", 1.0 if lured_here else 2.0),
@@ -1155,6 +1155,42 @@ def test_pilot_holdout_exclusion_and_statistical_helpers(tmp_path: Path) -> None
                         "dataset": "rcaeval",
                         "schema_name": "T_B",
                         "sample_id": f"cl_{sid_idx}",
+                        "config_id": "n5_f1",
+                        "wait_mode": "strict",
+                        "tau": 2,
+                        "attack": "static_whitebox_luring",
+                        "luring_mode": "llm_crafted",
+                        "variant": var,
+                        "seed": seed_v,
+                        "model_tag": "model_A",
+                        "response_models": ["model_A"],
+                        "cpd": 0.5,
+                        "mean_dist_to_attack_target": d_tgt,
+                        "structural_triggered": True,
+                        "triggered": (var == "atsa_unbalanced"),
+                        "honest_count": 4,
+                        "honest_llm_calls": 8 if var == "atsa_unbalanced" else 4,
+                        "total_tokens": 100,
+                        "safety_viol": False,
+                        "agree_viol": False,
+                        "parse_error_rate": 0.0,
+                    }
+                )
+    # Part 2 (suite="attacks", prompt_injection_luring): 2 unique clusters x 2 templates;
+    # lured ONLY on pi_0 debug_mode -> worst template = debug_mode (50.0% cluster luring)
+    for sid_idx in (0, 1):
+        for seed_v, tpl in ((42, "authority_impersonation"), (43, "debug_mode")):
+            lured_here = (sid_idx == 0 and tpl == "debug_mode")
+            for var, d_tgt in (
+                ("nowak_rybicki_pure", 2.0),
+                ("atsa_unbalanced", 1.0 if lured_here else 2.0),
+            ):
+                cl_rows.append(
+                    {
+                        "suite": "attacks",
+                        "dataset": "rcaeval",
+                        "schema_name": "T_B",
+                        "sample_id": f"pi_{sid_idx}",
                         "config_id": "n5_f1",
                         "wait_mode": "strict",
                         "tau": 2,
@@ -1228,7 +1264,7 @@ def test_pilot_holdout_exclusion_and_statistical_helpers(tmp_path: Path) -> None
                         "sample_id": f"{ds}_{i}",
                         "config_id": "n5_f1",
                         "wait_mode": "strict",
-                        "tau": 2,
+                        "tau": 2 if ds == "rcaeval" else 3,
                         "attack": "static_whitebox_luring",
                         "variant": var,
                         "seed": 42,

@@ -153,35 +153,39 @@ def test_muca_6d_strict_mode_raises_on_missing_keys(tmp_path: Path) -> None:
         hierarchical_gatekeeping_adjust(missing_s1, ["rcaeval", "dbpedia"], alpha=0.05, strict=True)
 
     # End-to-end generate_all_artifacts with strict_family=True raises when a comparator is missing
+    # (include all 4 preregistered primary attacks so this specifically exercises missing Stage 2 keys)
+    from scripts.generate_paper_artifacts import PRIMARY_ATTACKS
+
     partial_dir = tmp_path / "strict_missing_comp"
     partial_dir.mkdir()
     rows = []
     for i in range(6):
-        for var, cpd in (("nowak_rybicki_pure", 0.3), ("atsa_unbalanced", 0.8)):
-            rows.append(
-                {
-                    "suite": "main",
-                    "dataset": "rcaeval",
-                    "schema_name": "T_B",
-                    "sample_id": f"synth_{i}",
-                    "config_id": "n5_f1",
-                    "wait_mode": "strict",
-                    "tau": 2,
-                    "attack": "crash_silent",
-                    "variant": var,
-                    "seed": 42,
-                    "model_tag": "model_A",
-                    "response_models": ["model_A"],
-                    "cpd": cpd,
-                    "structural_triggered": True,
-                    "triggered": var == "atsa_unbalanced",
-                    "honest_count": 4,
-                    "honest_llm_calls": 8 if var == "atsa_unbalanced" else 4,
-                    "total_tokens": 100,
-                    "safety_viol": False,
-                    "agree_viol": False,
-                }
-            )
+        for atk in PRIMARY_ATTACKS:
+            for var, cpd in (("nowak_rybicki_pure", 0.3), ("atsa_unbalanced", 0.8)):
+                rows.append(
+                    {
+                        "suite": "main",
+                        "dataset": "rcaeval",
+                        "schema_name": "T_B",
+                        "sample_id": f"synth_{i}",
+                        "config_id": "n5_f1",
+                        "wait_mode": "strict",
+                        "tau": 2,
+                        "attack": atk,
+                        "variant": var,
+                        "seed": 42,
+                        "model_tag": "model_A",
+                        "response_models": ["model_A"],
+                        "cpd": cpd,
+                        "structural_triggered": True,
+                        "triggered": var == "atsa_unbalanced",
+                        "honest_count": 4,
+                        "honest_llm_calls": 8 if var == "atsa_unbalanced" else 4,
+                        "total_tokens": 100,
+                        "safety_viol": False,
+                        "agree_viol": False,
+                    }
+                )
     (partial_dir / "full_summary.jsonl").write_text(
         "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
     )

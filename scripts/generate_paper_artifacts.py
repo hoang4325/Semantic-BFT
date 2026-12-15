@@ -19,6 +19,7 @@ from collections import Counter, defaultdict
 import json
 import math
 from pathlib import Path
+import re
 import sys
 from typing import Any, Mapping, Sequence
 
@@ -46,6 +47,116 @@ STAGE2_FIXED_KEY_SUFFIXES: tuple[str, ...] = (
     ),
 )
 STAGE2_FIXED_FAMILY_SIZE: int = len(STAGE2_FIXED_KEY_SUFFIXES)  # strictly 9 per dataset
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_MANIFEST_PATH = _REPO_ROOT / "preregistration_manifest.json"
+
+
+def canonicalize_config_id(raw: str) -> str:
+    """Normalize quorum identifiers across manifest (``'5:1'``) and record (``'n5_f1'``) formats."""
+    s = str(raw or "").strip()
+    m_colon = re.fullmatch(r"(\d+)\s*:\s*(\d+)", s)
+    if m_colon:
+        return f"n{int(m_colon.group(1))}_f{int(m_colon.group(2))}"
+    m_nf = re.fullmatch(r"[nN](\d+)_[fF](\d+)", s)
+    if m_nf:
+        return f"n{int(m_nf.group(1))}_f{int(m_nf.group(2))}"
+    return s
+
+
+def _normalize_attack_name(raw: str) -> str:
+    """Normalize legacy attack aliases to canonical v1.5/v1.6 names."""
+    s = str(raw or "").strip()
+    if s == "none":
+        return "crash_silent"
+    if s == "adaptive_luring":
+        return "static_whitebox_luring"
+    return s
+
+
+def load_primary_spec_from_manifest(
+    manifest_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Load and cross-check primary confirmatory filter parameters from ``preregistration_manifest.json``.
+
+    Verifies that ``protocol_parameters`` and ``primary_endpoint_spec`` agree on quorum config,
+    the 4 preregistered attacks, ``wait_mode``, and ``tau_by_dataset`` so constants never drift
+    silently from the frozen manifest.
+    """
+    path = Path(manifest_path) if manifest_path is not None else DEFAULT_MANIFEST_PATH
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Preregistration manifest not found at '{path.resolve()}'. "
+            "Confirmatory primary filter parameters must be loaded and cross-checked against it."
+        )
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    pp = manifest.get("protocol_parameters")
+    pes = manifest.get("primary_endpoint_spec")
+    if not isinstance(pp, dict) or not isinstance(pes, dict):
+        raise ValueError(
+            f"Manifest '{path}' must contain both 'protocol_parameters' and 'primary_endpoint_spec'."
+        )
+
+    pp_quorum = str(pp.get("primary_quorum_config", "")).strip()
+    pes_quorum = str(pes.get("quorum_config", "")).strip()
+    if not pp_quorum or not pes_quorum:
+        raise ValueError(
+            f"Manifest '{path}' is missing primary quorum config in protocol_parameters/primary_endpoint_spec."
+        )
+    pp_cfg_id = canonicalize_config_id(pp_quorum)
+    pes_cfg_id = canonicalize_config_id(pes_quorum)
+    if pp_cfg_id != pes_cfg_id:
+        raise ValueError(
+            f"Manifest mismatch between protocol_parameters.primary_quorum_config={pp_quorum!r} "
+            f"({pp_cfg_id!r}) and primary_endpoint_spec.quorum_config={pes_quorum!r} ({pes_cfg_id!r})."
+        )
+
+    pp_attacks = tuple(_normalize_attack_name(a) for a in (pp.get("attacks") or []))
+    pes_attacks = tuple(_normalize_attack_name(a) for a in (pes.get("attacks") or []))
+    if not pp_attacks or pp_attacks != pes_attacks:
+        raise ValueError(
+            f"Manifest mismatch between protocol_parameters.attacks={list(pp_attacks)} "
+            f"and primary_endpoint_spec.attacks={list(pes_attacks)}."
+        )
+
+    pp_wait = str(pp.get("wait_mode", "")).strip()
+    pes_wait = str(pes.get("wait_mode", "")).strip()
+    if not pp_wait or pp_wait != pes_wait:
+        raise ValueError(
+            f"Manifest mismatch between protocol_parameters.wait_mode={pp_wait!r} "
+            f"and primary_endpoint_spec.wait_mode={pes_wait!r}."
+        )
+
+    pp_tau = {str(k): int(v) for k, v in (pp.get("tau_by_dataset") or {}).items()}
+    pes_tau = {str(k): int(v) for k, v in (pes.get("tau_by_dataset") or {}).items()}
+    if not pp_tau or pp_tau != pes_tau:
+        raise ValueError(
+            f"Manifest mismatch between protocol_parameters.tau_by_dataset={pp_tau} "
+            f"and primary_endpoint_spec.tau_by_dataset={pes_tau}."
+        )
+
+    return {
+        "manifest_path": str(path),
+        "schema_version": str(manifest.get("schema_version", "unknown")),
+        "primary_quorum_spec": pes_quorum,
+        "primary_config_id": pes_cfg_id,
+        "primary_attacks": pes_attacks,
+        "primary_wait_mode": pes_wait,
+        "primary_tau_by_dataset": pes_tau,
+    }
+
+
+_MANIFEST_PRIMARY_SPEC = load_primary_spec_from_manifest()
+# Primary confirmatory constants loaded directly from preregistration_manifest.json:
+# - PRIMARY_QUORUM_SPEC == "5:1" (manifest notation)
+# - PRIMARY_CONFIG_ID   == "n5_f1" (actual config_id written by QuorumSpec(5, 1).config_id in records)
+# - PRIMARY_ATTACKS     == ("crash_silent", "silent_adversarial_slice", "static_whitebox_luring", "trigger_spam")
+# - PRIMARY_WAIT_MODE   == "strict"
+PRIMARY_QUORUM_SPEC: str = _MANIFEST_PRIMARY_SPEC["primary_quorum_spec"]
+PRIMARY_CONFIG_ID: str = _MANIFEST_PRIMARY_SPEC["primary_config_id"]
+PRIMARY_ATTACKS: tuple[str, ...] = _MANIFEST_PRIMARY_SPEC["primary_attacks"]
+PRIMARY_WAIT_MODE: str = _MANIFEST_PRIMARY_SPEC["primary_wait_mode"]
+PRIMARY_TAU_BY_DATASET: dict[str, int] = dict(_MANIFEST_PRIMARY_SPEC["primary_tau_by_dataset"])
 EXPLORATORY_DIAGNOSTIC_VARIANTS = (
     "atsa_balanced",
     "atsa_no_projection",
@@ -901,16 +1012,220 @@ def _get_triggered_pair_keys(records: Sequence[Mapping[str, Any]]) -> set[tuple[
     }
 
 
+def filter_confirmatory_main_records(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    primary_config_id: str = PRIMARY_CONFIG_ID,
+    primary_attacks: Sequence[str] = PRIMARY_ATTACKS,
+    primary_wait_mode: str = PRIMARY_WAIT_MODE,
+    primary_tau_by_dataset: Mapping[str, int] = PRIMARY_TAU_BY_DATASET,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Strictly separate in-spec confirmatory ``suite == 'main'`` records from out-of-spec records.
+
+    Confirmatory inference (Stage 1 and Stage 2) MUST ONLY use records satisfying ALL of:
+    1. ``suite == "main"``
+    2. ``canonicalize_config_id(config_id) == canonicalize_config_id(primary_config_id)``
+    3. ``_normalize_attack_name(attack) in primary_attacks``
+    4. ``wait_mode == primary_wait_mode`` (``"strict"``)
+    5. ``abs(noise_level) < 1e-12`` (baseline noiseless ``main`` suite)
+
+    Out-of-spec ``suite == "main"`` records are NEVER allowed into confirmatory inference:
+    - When ``strict=True``: raises ``ValueError`` if ANY out-of-spec ``suite == "main"`` record is
+      present, if 0 in-spec records remain, OR if ANY dataset is missing ANY attack in
+      ``primary_attacks`` (e.g., missing ``trigger_spam``).
+    - When ``strict=False``: isolates out-of-spec ``suite == "main"`` records into
+      ``out_of_spec_main_records`` so they can be reported separately as ``exploratory``.
+    """
+    target_cfg = canonicalize_config_id(primary_config_id)
+    target_attacks = tuple(_normalize_attack_name(a) for a in primary_attacks)
+    target_attack_set = set(target_attacks)
+    target_wait = str(primary_wait_mode).strip()
+
+    confirmatory_records: list[dict[str, Any]] = []
+    out_of_spec_main_records: list[dict[str, Any]] = []
+    out_of_spec_breakdown: Counter[str] = Counter()
+    tau_mismatches = 0
+
+    for rec in records:
+        if str(rec.get("suite", "")).strip() != "main":
+            continue
+        cfg = canonicalize_config_id(str(rec.get("config_id", "")))
+        atk = _normalize_attack_name(str(rec.get("attack", "")))
+        wm = str(rec.get("wait_mode", "")).strip()
+        nl = float(rec.get("noise_level", 0.0))
+
+        reasons: list[str] = []
+        if cfg != target_cfg:
+            reasons.append(f"config_id={rec.get('config_id')!r}")
+        if atk not in target_attack_set:
+            reasons.append(f"attack={rec.get('attack')!r}")
+        if wm != target_wait:
+            reasons.append(f"wait_mode={wm!r}")
+        if abs(nl) > 1e-12:
+            reasons.append(f"noise_level={nl!r}")
+
+        if reasons:
+            out_of_spec_main_records.append(dict(rec))
+            out_of_spec_breakdown[f"{cfg}|{atk}|{wm}|nl={nl:g}"] += 1
+        else:
+            rec_copy = dict(rec)
+            confirmatory_records.append(rec_copy)
+            ds = str(rec_copy.get("dataset", ""))
+            if (
+                ds in primary_tau_by_dataset
+                and rec_copy.get("tau") is not None
+                and int(rec_copy["tau"]) != int(primary_tau_by_dataset[ds])
+            ):
+                tau_mismatches += 1
+
+    datasets_in_conf = sorted({str(r["dataset"]) for r in confirmatory_records})
+    present_attacks_by_dataset: dict[str, list[str]] = {}
+    missing_attacks_by_dataset: dict[str, list[str]] = {}
+    for ds in datasets_in_conf:
+        present = sorted(
+            {
+                _normalize_attack_name(str(r.get("attack", "")))
+                for r in confirmatory_records
+                if str(r.get("dataset", "")) == ds
+            }
+        )
+        present_attacks_by_dataset[ds] = present
+        missing_attacks_by_dataset[ds] = [a for a in target_attacks if a not in present]
+
+    if strict:
+        if out_of_spec_main_records:
+            raise ValueError(
+                f"Strict confirmatory filter failed: suite=='main' contains "
+                f"{len(out_of_spec_main_records)} out-of-spec record(s) outside "
+                f"(config_id={target_cfg!r}, attacks={list(target_attacks)}, wait_mode={target_wait!r}): "
+                f"{dict(sorted(out_of_spec_breakdown.items()))}"
+            )
+        if not confirmatory_records:
+            raise ValueError(
+                f"Strict confirmatory filter failed: 0 in-spec suite=='main' records matched "
+                f"(config_id={target_cfg!r}, attacks={list(target_attacks)}, wait_mode={target_wait!r})."
+            )
+        missing_nonempty = {ds: miss for ds, miss in missing_attacks_by_dataset.items() if miss}
+        if missing_nonempty:
+            raise ValueError(
+                f"Strict confirmatory filter failed: missing registered primary attack(s) in "
+                f"suite=='main' data: {missing_nonempty}. Required attacks: {list(target_attacks)}."
+            )
+
+    return {
+        "confirmatory_records": confirmatory_records,
+        "out_of_spec_main_records": out_of_spec_main_records,
+        "out_of_spec_breakdown": dict(sorted(out_of_spec_breakdown.items())),
+        "present_attacks_by_dataset": present_attacks_by_dataset,
+        "missing_attacks_by_dataset": missing_attacks_by_dataset,
+        "tau_mismatches": tau_mismatches,
+    }
+
+
+def _summarize_and_write_exploratory_out_of_spec_main(
+    out_of_spec_recs: Sequence[Mapping[str, Any]],
+    out_path: Path,
+    breakdown: Mapping[str, int],
+) -> dict[str, Any]:
+    """Summarize out-of-spec ``suite == 'main'`` records explicitly as exploratory (outside confirmatory)."""
+    summary: dict[str, Any] = {
+        "role": "exploratory_out_of_spec_main_excluded_from_confirmatory",
+        "excluded_from_confirmatory_family": True,
+        "count": len(out_of_spec_recs),
+        "breakdown_by_config_attack_wait": dict(breakdown),
+        "per_group_summary": {},
+        "table_path": None,
+    }
+    if not out_of_spec_recs:
+        return summary
+
+    grouped: dict[tuple[str, str, str, str, str], list[Mapping[str, Any]]] = defaultdict(list)
+    for r in out_of_spec_recs:
+        gk = (
+            str(r.get("dataset", "")),
+            canonicalize_config_id(str(r.get("config_id", ""))),
+            _normalize_attack_name(str(r.get("attack", ""))),
+            str(r.get("wait_mode", "")),
+            str(r.get("variant", "")),
+        )
+        grouped[gk].append(r)
+
+    tex_lines = [
+        r"\begin{table*}[t]",
+        r"\centering",
+        r"\scriptsize",
+        r"\caption{\textbf{Exploratory} summary of out-of-spec \texttt{suite==main} records excluded from confirmatory Stage~1/Stage~2 inference (outside primary quorum \texttt{5:1}, the 4 preregistered attacks, or \texttt{wait\_mode==strict}). Descriptive only; no confirmatory significance tests are performed on these records.}",
+        r"\label{tab:exploratory_out_of_spec_main}",
+        r"\begin{tabular}{llllllccc}",
+        r"\toprule",
+        r"Dataset & Config & Attack & Wait & Method & Role & Runs & Mean CPD & Safety/Agree (\%) \\",
+        r"\midrule",
+    ]
+    for (ds, cfg, atk, wm, var), rows in sorted(grouped.items()):
+        n_runs = len(rows)
+        n_clusters = len({_cluster_id(r) for r in rows})
+        mean_cpd = float(np.mean([float(r.get("cpd", 0.0)) for r in rows]))
+        safety_pct = 100.0 * float(np.mean([1.0 if r.get("safety_viol") else 0.0 for r in rows]))
+        agree_pct = 100.0 * float(np.mean([1.0 if r.get("agree_viol") else 0.0 for r in rows]))
+        gkey = f"{ds}/{cfg}/{atk}/{wm}/{var}"
+        summary["per_group_summary"][gkey] = {
+            "role": "exploratory",
+            "n_runs": n_runs,
+            "n_clusters": n_clusters,
+            "mean_cpd": round(mean_cpd, 4),
+            "safety_viol_pct": round(safety_pct, 2),
+            "agree_viol_pct": round(agree_pct, 2),
+        }
+        tex_lines.append(
+            f"{_latex_escape(ds)} & {_latex_escape(cfg)} & "
+            f"{_latex_escape(ATTACK_DISPLAY.get(atk, atk))} & {_latex_escape(wm)} & "
+            f"{VARIANT_DISPLAY.get(var, _latex_escape(var))} & Exploratory & "
+            f"{n_runs} & ${mean_cpd:.3f}$ & {safety_pct:.1f} / {agree_pct:.1f} \\\\"
+        )
+
+    tex_lines.extend([r"\bottomrule", r"\end{tabular}", r"\end{table*}", ""])
+    out_path.write_text("\n".join(tex_lines), encoding="utf-8")
+    summary["table_path"] = str(out_path.name)
+    return summary
+
+
 def generate_table_main(
     records: list[dict[str, Any]],
     out_path: Path,
     confirmatory_models: Sequence[str] | None = None,
     strict_family: bool = False,
+    manifest_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Generate booktabs LaTeX main comparison table with All & Triggered subsets and multi-model gatekeeping."""
-    main_recs = [r for r in records if r.get("suite") == "main"]
-    if not main_recs:
-        main_recs = list(records)
+    spec = (
+        load_primary_spec_from_manifest(manifest_path)
+        if manifest_path is not None
+        else {
+            "manifest_path": _MANIFEST_PRIMARY_SPEC["manifest_path"],
+            "schema_version": _MANIFEST_PRIMARY_SPEC["schema_version"],
+            "primary_quorum_spec": PRIMARY_QUORUM_SPEC,
+            "primary_config_id": PRIMARY_CONFIG_ID,
+            "primary_attacks": PRIMARY_ATTACKS,
+            "primary_wait_mode": PRIMARY_WAIT_MODE,
+            "primary_tau_by_dataset": PRIMARY_TAU_BY_DATASET,
+        }
+    )
+    filter_res = filter_confirmatory_main_records(
+        records,
+        primary_config_id=spec["primary_config_id"],
+        primary_attacks=spec["primary_attacks"],
+        primary_wait_mode=spec["primary_wait_mode"],
+        primary_tau_by_dataset=spec["primary_tau_by_dataset"],
+        strict=strict_family,
+    )
+    main_recs: list[dict[str, Any]] = filter_res["confirmatory_records"]
+    out_of_spec_main_recs: list[dict[str, Any]] = filter_res["out_of_spec_main_records"]
+    exploratory_out_of_spec_main = _summarize_and_write_exploratory_out_of_spec_main(
+        out_of_spec_main_recs,
+        out_path.parent / "table_exploratory_out_of_spec_main.tex",
+        filter_res["out_of_spec_breakdown"],
+    )
 
     datasets_present = sorted({str(r["dataset"]) for r in main_recs})
     models_present = sorted({str(r.get("model_tag", "default")) for r in main_recs})
@@ -933,6 +1248,26 @@ def generate_table_main(
     ]
     if not display_main_recs:
         display_main_recs = list(main_recs)
+
+    if strict_family and eval_models:
+        missing_per_model: dict[str, list[str]] = {}
+        for m_tag in eval_models:
+            for ds in datasets_present:
+                present_m = {
+                    _normalize_attack_name(str(r.get("attack", "")))
+                    for r in main_recs
+                    if str(r.get("model_tag", "default")) == m_tag
+                    and str(r.get("dataset", "")) == ds
+                }
+                miss_m = [a for a in spec["primary_attacks"] if a not in present_m]
+                if miss_m:
+                    missing_per_model[f"{m_tag}/{ds}"] = miss_m
+        if missing_per_model:
+            raise ValueError(
+                f"Strict confirmatory filter failed: confirmatory model(s) missing registered "
+                f"primary attack(s) in suite=='main': {missing_per_model}. "
+                f"Required attacks: {list(spec['primary_attacks'])}."
+            )
 
     nr_by_key = {
         _pair_key(r): float(r["cpd"])
@@ -1149,7 +1484,7 @@ def generate_table_main(
         r"\begin{table*}[t]",
         r"\centering",
         r"\scriptsize",
-        r"\caption{Main benchmark results reporting \textbf{All Samples} and \textbf{Triggered Subset} in parallel. Primary ATSA is separated from Phase-1 ablations, distributed baselines, and centralized references. 95\% CIs on CPD / $\Delta$CPD use 10,000-resample Cluster Bootstrap by \texttt{sample\_id}; Directional Luring Rate is evaluated strictly on triggered targeted-attack runs ($d_T(y, v_{\text{target}}) < d_T(y_{\text{NR}}, v_{\text{target}})$) and aggregated at the independent \texttt{sample\_id} cluster level with exact 95\% Clopper--Pearson CIs. Confirmatory hypothesis testing uses experiment-wide two-stage parallel-split serial gatekeeping (strong-sense FWER $\le 0.05$ across $D=2$ datasets, $\alpha/2=0.025$ per dataset): Stage~1 tests ONLY \texttt{atsa\_unbalanced} vs.\ Nowak--Rybicki Pure on All Samples ($^{*} p_{\text{adj}}<0.05$, $^{**} p_{\text{adj}}<0.01$); iff Stage~1 rejects, Stage~2 tests $m_2=9$ directional Holm--Bonferroni hypotheses per dataset (\texttt{atsa\_unbalanced} Triggered vs.\ NR and \texttt{atsa\_unbalanced} $>$ \{\texttt{atsa\_no\_peer\_evidence}, \texttt{mad\_then\_phase2}, \texttt{sync\_mad}, \texttt{embedding\_filter\_krum\_tm}\} on All \& Triggered; $^{\dagger} p_{\text{adj}}<0.05$, $^{\dagger\dagger} p_{\text{adj}}<0.01$ denotes ATSA superiority over that comparator). \texttt{atsa\_balanced} and \texttt{atsa\_no\_projection} are exploratory diagnostics outside the FWER budget (\texttt{atsa\_no\_projection} reports cluster-level Safety Violation Rate [95\% CP CI] with no CPD hypothesis test).}",
+        r"\caption{Main confirmatory benchmark results strictly filtered to \texttt{suite==main}, primary quorum \texttt{5:1} (\texttt{n5\_f1}), \texttt{wait\_mode==strict}, and the 4 preregistered attacks (\texttt{crash\_silent}, \texttt{silent\_adversarial\_slice}, \texttt{static\_whitebox\_luring}, \texttt{trigger\_spam}), reporting \textbf{All Samples} and \textbf{Triggered Subset} in parallel. Primary ATSA is separated from Phase-1 ablations, distributed baselines, and centralized references. 95\% CIs on CPD / $\Delta$CPD use 10,000-resample Cluster Bootstrap by \texttt{sample\_id}; Directional Luring Rate is evaluated strictly on triggered targeted-attack runs ($d_T(y, v_{\text{target}}) < d_T(y_{\text{NR}}, v_{\text{target}})$) and aggregated at the independent \texttt{sample\_id} cluster level with exact 95\% Clopper--Pearson CIs. Confirmatory hypothesis testing uses experiment-wide two-stage parallel-split serial gatekeeping (strong-sense FWER $\le 0.05$ across $D=2$ datasets, $\alpha/2=0.025$ per dataset): Stage~1 tests ONLY \texttt{atsa\_unbalanced} vs.\ Nowak--Rybicki Pure on All Samples ($^{*} p_{\text{adj}}<0.05$, $^{**} p_{\text{adj}}<0.01$); iff Stage~1 rejects, Stage~2 tests $m_2=9$ directional Holm--Bonferroni hypotheses per dataset (\texttt{atsa\_unbalanced} Triggered vs.\ NR and \texttt{atsa\_unbalanced} $>$ \{\texttt{atsa\_no\_peer\_evidence}, \texttt{mad\_then\_phase2}, \texttt{sync\_mad}, \texttt{embedding\_filter\_krum\_tm}\} on All \& Triggered; $^{\dagger} p_{\text{adj}}<0.05$, $^{\dagger\dagger} p_{\text{adj}}<0.01$ denotes ATSA superiority over that comparator). \texttt{atsa\_balanced} and \texttt{atsa\_no\_projection} are exploratory diagnostics outside the FWER budget (\texttt{atsa\_no\_projection} reports cluster-level Safety Violation Rate [95\% CP CI] with no CPD hypothesis test).}",
         r"\label{tab:main_results}",
         r"\begin{tabular}{llcccccccc}",
         r"\toprule",
@@ -1265,6 +1600,22 @@ def generate_table_main(
     out_path.write_text("\n".join(lines), encoding="utf-8")
 
     return {
+        "primary_confirmatory_spec_enforced": {
+            "manifest_path": spec["manifest_path"],
+            "manifest_schema_version": spec["schema_version"],
+            "suite": "main",
+            "primary_quorum_spec": spec["primary_quorum_spec"],
+            "primary_config_id": spec["primary_config_id"],
+            "primary_attacks": list(spec["primary_attacks"]),
+            "primary_wait_mode": spec["primary_wait_mode"],
+            "primary_tau_by_dataset": dict(spec["primary_tau_by_dataset"]),
+            "confirmatory_records_used": len(main_recs),
+            "out_of_spec_main_records_excluded": len(out_of_spec_main_recs),
+            "present_primary_attacks_by_dataset": filter_res["present_attacks_by_dataset"],
+            "missing_primary_attacks_by_dataset": filter_res["missing_attacks_by_dataset"],
+            "tau_mismatches_in_confirmatory_main": filter_res["tau_mismatches"],
+        },
+        "exploratory_out_of_spec_main": exploratory_out_of_spec_main,
         "raw_p_values": raw_p_family,
         "stage1_hypotheses": gate_res["stage1_hypotheses"],
         "stage2_family_size_m2": gate_res["stage2_family_size_m2"],
@@ -2380,6 +2731,7 @@ def generate_all_artifacts(
     strict_model_check: bool = True,
     confirmatory_models: Sequence[str] | None = None,
     strict_family: bool = False,
+    manifest_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Generate LaTeX tables, figures, error analysis JSONL, and statistical_report.json."""
     _configure_matplotlib()
@@ -2406,6 +2758,7 @@ def generate_all_artifacts(
         out_path / "table_main.tex",
         confirmatory_models=confirmatory_models,
         strict_family=strict_family,
+        manifest_path=manifest_path,
     )
     generate_table_schema_ablation(records, out_path / "table_schema_ablation.tex")
     token_overhead = generate_token_overhead_table(records, out_path / "table_token_overhead.tex")
@@ -2557,6 +2910,12 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Allow missing Stage 1 / Stage 2 keys (padded with p=1.0 and listed in missing_keys) even when --confirmatory-models is set.",
     )
+    parser.add_argument(
+        "--manifest-path",
+        type=str,
+        default=None,
+        help="Optional path to preregistration_manifest.json for cross-checking primary confirmatory filters.",
+    )
     return parser.parse_args(argv)
 
 
@@ -2571,6 +2930,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         strict_model_check=(not args.allow_mixed_models),
         confirmatory_models=args.confirmatory_models,
         strict_family=strict_family,
+        manifest_path=args.manifest_path,
     )
 
 
