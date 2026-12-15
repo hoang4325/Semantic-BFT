@@ -74,6 +74,12 @@ from src.tree_ops import RootedTree, depth, distance, lca_set, shallow_center
 
 SUITE_CHOICES = ("main", "pareto", "attacks", "slack", "luring_frontier", "all")
 ALL_ATTACKS: tuple[str, ...] = CANONICAL_ATTACKS
+PRIMARY_MAIN_ATTACKS: tuple[str, ...] = (
+    "crash_silent",
+    "silent_adversarial_slice",
+    "static_whitebox_luring",
+    "trigger_spam",
+)
 ATSA_FAMILY_VARIANTS = (
     "nowak_rybicki_pure",
     "atsa_unbalanced",
@@ -813,14 +819,8 @@ def _build_tasks_for_suite(
     if suite == "main":
         db_lim = limit_override if limit_override is not None else 200
         rca_lim = limit_override if limit_override is not None else 80
-        cfgs = configs_override or [QuorumSpec(5, 1), QuorumSpec(7, 1)]
-        atks: list[str] = norm_override or [
-            "crash_silent",
-            "silent_adversarial_slice",
-            "out_of_hull",
-            "valid_but_wrong_luring",
-            "static_whitebox_luring",
-        ]
+        cfgs = configs_override or [QuorumSpec(5, 1)]
+        atks: list[str] = norm_override or list(PRIMARY_MAIN_ATTACKS)
         base_variants: tuple[tuple[str, int | None], ...] = (
             ("nowak_rybicki_pure", None),
             ("atsa_unbalanced", None),
