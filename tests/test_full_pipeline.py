@@ -602,6 +602,83 @@ def test_wp3_embedding_filter_krum_tm_fairness(monkeypatch: pytest.MonkeyPatch) 
         )
 
 
+def test_mucb_pinned_encoder_config_and_strict_version_revision_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mục B: Verify pinned encoder config exists in config/expected_models.json and strict version/revision enforcement."""
+    import re
+    import sys
+    import types
+    import numpy as np
+    from src.baselines import _ST_MODEL_CACHE, embed_texts_with_backend, load_pinned_encoder_config
+
+    pinned = load_pinned_encoder_config()
+    assert pinned["backend"] == "sentence_transformers"
+    assert pinned["model_name"] == "all-MiniLM-L6-v2"
+    assert re.fullmatch(r"[0-9a-fA-F]{40}", pinned["revision"])
+    assert pinned["sentence_transformers_version"]
+    assert pinned["transformers_version"]
+    assert pinned["torch_version"]
+
+    # Confirm requirements.txt pins exact sentence-transformers==<version>
+    req_txt = Path("requirements.txt").read_text(encoding="utf-8")
+    assert f"sentence-transformers=={pinned['sentence_transformers_version']}" in req_txt
+    assert f"transformers=={pinned['transformers_version']}" in req_txt
+    assert "torch==" in req_txt
+
+    # Mock sentence_transformers module to verify revision=... is passed and mismatches raise RuntimeError
+    init_calls: list[dict[str, Any]] = []
+
+    class _FakeST:
+        def __init__(self, model_name: str, device: str = "cpu", revision: str | None = None) -> None:
+            init_calls.append({"model_name": model_name, "device": device, "revision": revision})
+
+        def encode(self, texts: list[str], convert_to_numpy: bool = True) -> np.ndarray:
+            return np.asarray([[float(i + 1), 1.0] for i in range(len(texts))], dtype=np.float64)
+
+    fake_mod = types.ModuleType("sentence_transformers")
+    fake_mod.__version__ = pinned["sentence_transformers_version"]  # type: ignore[attr-defined]
+    fake_mod.SentenceTransformer = _FakeST  # type: ignore[attr-defined]
+
+    saved_cache = dict(_ST_MODEL_CACHE)
+    _ST_MODEL_CACHE.clear()
+    try:
+        monkeypatch.setitem(sys.modules, "sentence_transformers", fake_mod)
+
+        # 1. Exact version + default pinned revision -> succeeds and passes revision=...
+        vecs, backend_label = embed_texts_with_backend(["alpha", "beta"], backend="sentence_transformers")
+        assert vecs.shape == (2, 2)
+        assert backend_label == f"sentence_transformers:all-MiniLM-L6-v2@{pinned['revision'][:12]}"
+        assert len(init_calls) == 1
+        assert init_calls[0]["revision"] == pinned["revision"]
+        assert init_calls[0]["device"] == "cpu"
+
+        # 2. Wrong revision -> MUST raise RuntimeError (no silent fallback)
+        with pytest.raises(RuntimeError, match="revision mismatch"):
+            embed_texts_with_backend(
+                ["alpha", "beta"],
+                backend="sentence_transformers",
+                st_revision="0" * 40,
+            )
+
+        # 3. Wrong model name -> MUST raise RuntimeError (no silent fallback)
+        with pytest.raises(RuntimeError, match="model mismatch"):
+            embed_texts_with_backend(
+                ["alpha", "beta"],
+                backend="sentence_transformers",
+                st_model_name="some-other-encoder",
+            )
+
+        # 4. Wrong installed sentence-transformers version -> MUST raise RuntimeError (no silent fallback)
+        fake_mod.__version__ = "0.0.1-mismatched"  # type: ignore[attr-defined]
+        _ST_MODEL_CACHE.clear()
+        with pytest.raises(RuntimeError, match="version mismatch"):
+            embed_texts_with_backend(["alpha", "beta"], backend="sentence_transformers")
+    finally:
+        _ST_MODEL_CACHE.clear()
+        _ST_MODEL_CACHE.update(saved_cache)
+
+
 def test_wp4_sync_mad_metrics_mad_then_phase2_and_decoding_parity(tmp_path: Path) -> None:
     """WP4: real AsyncNetwork metrics in Sync-MAD, mad_then_phase2 exact Phase 2, and decoding-param parity."""
     from src.atsa import SafeEvidence

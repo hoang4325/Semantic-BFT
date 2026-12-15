@@ -53,5 +53,14 @@
       "mean_latency_sec": null,
       "error": "NotFoundError: Error code: 404 - {'error': {'message': 'No active credentials for provider: deepseek', 'type': 'invalid_request_error', 'code': 'model_not_found'}}"
     }
+  },
+  "embedding_encoder": {
+    "backend": "sentence_transformers",
+    "model_name": "all-MiniLM-L6-v2",
+    "hf_repo_id": "sentence-transformers/all-MiniLM-L6-v2",
+    "revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+    "sentence_transformers_version": "6.3.0",
+    "transformers_version": "5.27.0",
+    "torch_version": "2.15.0+cpu"
   }
 }

@@ -203,14 +203,25 @@ def verify_endpoints(
                 flush=True,
             )
 
-    payload = {
+    out_p = Path(output_path)
+    existing_encoder: dict[str, Any] | None = None
+    if out_p.is_file():
+        try:
+            prev_payload = json.loads(out_p.read_text(encoding="utf-8"))
+            if isinstance(prev_payload.get("embedding_encoder"), dict):
+                existing_encoder = prev_payload["embedding_encoder"]
+        except (OSError, json.JSONDecodeError):
+            existing_encoder = None
+
+    payload: dict[str, Any] = {
         "schema_version": "1.0",
         "verified_utc": datetime.now(timezone.utc).isoformat(),
         "probe_type": "synthetic_non_holdout_dev_prompt_via_ClientPool",
         "num_requests_per_model": int(num_requests),
         "models": results_by_model,
     }
-    out_p = Path(output_path)
+    if existing_encoder is not None:
+        payload["embedding_encoder"] = existing_encoder
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n",

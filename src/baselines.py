@@ -20,8 +20,10 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field
+import json
 import math
 import os
+from pathlib import Path
 import random
 import re
 import threading
@@ -1255,8 +1257,51 @@ def run_coordinate_wise_atsa(
 # 4. H-CSC Free-Text + Embedding Filtering Baseline
 # ---------------------------------------------------------------------------
 
-_ST_MODEL_CACHE: dict[str, Any] = {}
+_ST_MODEL_CACHE: dict[tuple[str, str], Any] = {}
 _ST_LOCK = threading.Lock()
+_DEFAULT_EXPECTED_MODELS_PATH = Path(__file__).resolve().parent.parent / "config" / "expected_models.json"
+
+
+def load_pinned_encoder_config(config_path: str | Path | None = None) -> dict[str, str]:
+    """Load and validate the pinned sentence-transformers encoder config from ``config/expected_models.json``."""
+    cfg_p = Path(config_path) if config_path is not None else _DEFAULT_EXPECTED_MODELS_PATH
+    if not cfg_p.is_file():
+        raise RuntimeError(
+            f"Pinned encoder config file not found at '{cfg_p.resolve()}'. "
+            "Cannot load sentence_transformers encoder without pinned version & revision."
+        )
+    try:
+        raw = json.loads(cfg_p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Failed to parse pinned encoder config '{cfg_p}': {exc}") from exc
+
+    enc = raw.get("embedding_encoder")
+    if not isinstance(enc, dict):
+        raise RuntimeError(
+            f"Missing 'embedding_encoder' block in '{cfg_p}'. "
+            "Pin model_name, revision, and sentence_transformers_version before running."
+        )
+    model_name = str(enc.get("model_name", "")).strip()
+    revision = str(enc.get("revision", "")).strip()
+    st_ver = str(enc.get("sentence_transformers_version", "")).strip()
+    if not model_name or not revision or not st_ver:
+        raise RuntimeError(
+            f"Incomplete 'embedding_encoder' pin in '{cfg_p}': "
+            f"model_name={model_name!r}, revision={revision!r}, sentence_transformers_version={st_ver!r}."
+        )
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", revision):
+        raise RuntimeError(
+            f"Pinned encoder revision must be a 40-char git commit SHA, got {revision!r} in '{cfg_p}'."
+        )
+    return {
+        "backend": str(enc.get("backend", "sentence_transformers")).strip(),
+        "model_name": model_name,
+        "hf_repo_id": str(enc.get("hf_repo_id", f"sentence-transformers/{model_name}")).strip(),
+        "revision": revision,
+        "sentence_transformers_version": st_ver,
+        "transformers_version": str(enc.get("transformers_version", "")).strip(),
+        "torch_version": str(enc.get("torch_version", "")).strip(),
+    }
 
 
 def embed_texts_with_backend(
@@ -1264,12 +1309,15 @@ def embed_texts_with_backend(
     backend: str = "sentence_transformers",
     st_model_name: str = "all-MiniLM-L6-v2",
     llm_client: LLMClient | None = None,
+    st_revision: str | None = None,
+    pinned_config_path: str | Path | None = None,
 ) -> tuple[np.ndarray, str]:
     """Embed texts into L2-normalized vectors in R^m, reporting the exact ``embedding_backend``.
 
-    Default pinned encoder is ``sentence_transformers`` with ``all-MiniLM-L6-v2``; missing
-    ``sentence-transformers`` raises ``ImportError`` and NEVER falls back silently to ``tfidf_svd``.
-    ``tfidf_svd`` runs ONLY when explicitly requested (``backend='tfidf_svd'``).
+    Default pinned encoder is ``sentence_transformers`` with ``all-MiniLM-L6-v2`` at the exact
+    commit ``revision`` and package version recorded in ``config/expected_models.json``. Missing
+    ``sentence-transformers`` or ANY version/revision/model mismatch raises immediately with ZERO
+    silent fallback to ``tfidf_svd``. ``tfidf_svd`` runs ONLY when explicitly requested.
     """
     text_list = [str(t).strip() or "empty" for t in texts]
     if not text_list:
@@ -1281,26 +1329,49 @@ def embed_texts_with_backend(
         return arr / norms
 
     if backend in ("auto", "sentence_transformers"):
-        try:
-            from sentence_transformers import SentenceTransformer  # type: ignore
+        pinned = load_pinned_encoder_config(pinned_config_path)
+        allowed_names = {pinned["model_name"], pinned["hf_repo_id"]}
+        if st_model_name not in allowed_names:
+            raise RuntimeError(
+                f"Embedding model mismatch: requested {st_model_name!r}, but pinned config requires "
+                f"{pinned['model_name']!r} (no silent fallback)."
+            )
+        req_revision = pinned["revision"] if st_revision is None else str(st_revision).strip()
+        if req_revision != pinned["revision"]:
+            raise RuntimeError(
+                f"Embedding revision mismatch for {st_model_name!r}: requested {req_revision!r}, "
+                f"but pinned config requires {pinned['revision']!r} (no silent fallback)."
+            )
 
-            with _ST_LOCK:
-                model = _ST_MODEL_CACHE.get(st_model_name)
-                if model is None:
-                    model = SentenceTransformer(st_model_name, device="cpu")
-                    _ST_MODEL_CACHE[st_model_name] = model
-            vecs = np.asarray(model.encode(text_list, convert_to_numpy=True), dtype=np.float64)
-            return _l2_normalize(vecs), f"sentence_transformers:{st_model_name}"
+        try:
+            import sentence_transformers as _st_mod  # type: ignore
+            from sentence_transformers import SentenceTransformer  # type: ignore
         except ImportError as exc:
             if backend == "sentence_transformers" or not (
                 llm_client is not None and os.getenv("LLM_EMBEDDING_MODEL")
             ):
                 raise ImportError(
-                    f"sentence-transformers ({st_model_name}) is required for embedding_filter_krum_tm "
-                    "and does NOT fall back silently to tfidf_svd. Install with "
-                    "`python -m pip install sentence-transformers` or explicitly pass "
+                    f"sentence-transformers=={pinned['sentence_transformers_version']} ({st_model_name}@{req_revision[:12]}) "
+                    "is required for embedding_filter_krum_tm and does NOT fall back silently to tfidf_svd. "
+                    "Install pinned versions from requirements.txt or explicitly pass "
                     "embedding_backend='tfidf_svd' for diagnostic fallback."
                 ) from exc
+        else:
+            installed_st_ver = str(getattr(_st_mod, "__version__", "") or "").strip()
+            if installed_st_ver != pinned["sentence_transformers_version"]:
+                raise RuntimeError(
+                    f"sentence-transformers version mismatch: installed {installed_st_ver!r}, "
+                    f"but pinned config requires {pinned['sentence_transformers_version']!r} "
+                    "(no silent fallback; install exact versions from requirements.txt)."
+                )
+            cache_key = (st_model_name, req_revision)
+            with _ST_LOCK:
+                model = _ST_MODEL_CACHE.get(cache_key)
+                if model is None:
+                    model = SentenceTransformer(st_model_name, device="cpu", revision=req_revision)
+                    _ST_MODEL_CACHE[cache_key] = model
+            vecs = np.asarray(model.encode(text_list, convert_to_numpy=True), dtype=np.float64)
+            return _l2_normalize(vecs), f"sentence_transformers:{st_model_name}@{req_revision[:12]}"
 
     if backend == "openai_embeddings" or (
         backend == "auto" and llm_client is not None and os.getenv("LLM_EMBEDDING_MODEL")
@@ -1788,6 +1859,11 @@ def run_embedding_filter_krum_tm(
             "scope": scope,
             "input_mode": "free_llm" if use_free_llm else "structured",
             "encoder_name": encoder_name,
+            "encoder_revision": (
+                load_pinned_encoder_config()["revision"]
+                if resolved_backend.startswith("sentence_transformers:")
+                else None
+            ),
             "encoder_fallback": bool(resolved_backend == "tfidf_svd"),
             "krum_f_configured": int(f),
             "min_view_size": int(min_view_size),
