@@ -810,11 +810,15 @@ def test_pilot_holdout_exclusion_and_statistical_helpers(tmp_path: Path) -> None
     h_res = hierarchical_gatekeeping_adjust(raw_hier, ["rcaeval", "dbpedia"], alpha=0.05)
     h_p = h_res["hierarchical_gatekeeping_p_values"]
     assert h_res["datasets_in_experiment_wide_split"] == 2
+    assert h_res["stage2_family_size_m2"] == 9
     assert h_res["stage1_hypotheses"] == ["rcaeval/atsa_unbalanced/all", "dbpedia/atsa_unbalanced/all"]
+    assert len(h_res["stage2_hypotheses_by_dataset"]["rcaeval"]) == 9
+    assert len(h_res["stage2_hypotheses_by_dataset"]["dbpedia"]) == 9
+    assert len(h_res["missing_keys"]) == 14
     assert h_res["stage1_gate_passed_by_dataset"] == {"rcaeval": True, "dbpedia": False}
     assert h_p["rcaeval/atsa_unbalanced/all"] == pytest.approx(0.024)  # 2 * 0.012
-    assert h_p["rcaeval/atsa_unbalanced/trig"] == pytest.approx(0.024)  # max(0.024, 2*(2*0.004=0.008)=0.016)
-    assert h_p["rcaeval/atsa_vs_sync_mad/all"] == pytest.approx(0.060)  # max(0.024, 2*(1*0.030)=0.060)
+    assert h_p["rcaeval/atsa_unbalanced/trig"] == pytest.approx(0.072)  # max(0.024, 2*(9*0.004=0.036)=0.072)
+    assert h_p["rcaeval/atsa_vs_sync_mad/all"] == pytest.approx(0.480)  # max(0.024, 2*(8*0.030=0.240)=0.480)
     assert h_p["dbpedia/atsa_unbalanced/all"] == pytest.approx(0.360)  # 2 * 0.180
     assert h_p["dbpedia/atsa_unbalanced/trig"] == pytest.approx(0.360)
     assert h_p["dbpedia/atsa_vs_sync_mad/all"] == pytest.approx(0.360)

@@ -30,12 +30,22 @@ import numpy as np
 from scipy import stats
 
 PRIMARY_VARIANTS = ("atsa_unbalanced",)
+STAGE1_KEY_SUFFIX: str = "atsa_unbalanced/all"
 STAGE2_COMPARATOR_BASELINES = (
     "atsa_no_peer_evidence",
     "mad_then_phase2",
     "sync_mad",
     "embedding_filter_krum_tm",
 )
+STAGE2_FIXED_KEY_SUFFIXES: tuple[str, ...] = (
+    "atsa_unbalanced/trig",
+    *(
+        f"atsa_vs_{comp}/{subset}"
+        for comp in STAGE2_COMPARATOR_BASELINES
+        for subset in ("all", "trig")
+    ),
+)
+STAGE2_FIXED_FAMILY_SIZE: int = len(STAGE2_FIXED_KEY_SUFFIXES)  # strictly 9 per dataset
 EXPLORATORY_DIAGNOSTIC_VARIANTS = (
     "atsa_balanced",
     "atsa_no_projection",
@@ -249,11 +259,22 @@ def _normalize_model_id(raw_model: str) -> str:
     return s.strip()
 
 
+def expected_stage1_keys(datasets_present: Sequence[str]) -> list[str]:
+    """Return the fixed Stage 1 hypothesis keys (one per dataset: ``{ds}/atsa_unbalanced/all``)."""
+    return [f"{ds}/{STAGE1_KEY_SUFFIX}" for ds in datasets_present]
+
+
+def expected_stage2_keys_for_dataset(ds: str) -> list[str]:
+    """Return the fixed Stage 2 Holm family keys (strictly m2 = 9) for dataset ``ds``."""
+    return [f"{ds}/{suf}" for suf in STAGE2_FIXED_KEY_SUFFIXES]
+
+
 def hierarchical_gatekeeping_adjust(
     raw_p_family: Mapping[str, float],
     datasets_present: Sequence[str],
     alpha: float = 0.05,
     per_model_raw_p: Mapping[str, Mapping[str, float]] | None = None,
+    strict: bool = False,
 ) -> dict[str, Any]:
     """Experiment-wide two-stage parallel-split serial gatekeeping with multi-model intersection-union.
 
@@ -262,65 +283,86 @@ def hierarchical_gatekeeping_adjust(
     - Multi-model intersection-union replication rule (when ``per_model_raw_p`` is provided):
       for every hypothesis ``h`` and dataset ``d``,
       ``p_iu(h, d) = max_{m in M} p_m(h, d)``,
-      where each ``p_m(h, d) = max(p_cluster_bootstrap_10k, p_wilcoxon)`` (and missing models default to 1.0).
+      where each ``p_m(h, d) = max(p_cluster_bootstrap_10k, p_wilcoxon)`` (and missing keys/models default to 1.0).
       The claim "ATSA improves" holds ONLY when EVERY confirmatory model passes.
     - Let ``D = max(1, len(datasets_present))`` (``D = 2`` for joint RCAEval + DBpedia; ``D = 1`` for a single dataset).
-    - Stage 1 (Primary Confirmatory Gate per dataset ``d``, budget ``alpha / D``):
+    - Stage 1 (Primary Confirmatory Gate per dataset ``d``, budget ``alpha / D``; strictly 2 hypotheses across D=2):
       ``p_adj(H_{1,d}) = min(1.0, D * p_iu(d / atsa_unbalanced / all))``.
-    - Stage 2 (Secondary Mechanistic & Ablation Holm Family per dataset ``d``, ``m_2 <= 7``, gated on Stage 1):
+      If a Stage 1 key is missing, it is assigned ``p = 1.0`` and Stage 2 does not open for that dataset.
+    - Stage 2 (Secondary Directional Holm Family per dataset ``d``, FIXED ``m_2 = 9``, gated on Stage 1):
+      Always evaluated over the 9 predefined keys ``STAGE2_FIXED_KEY_SUFFIXES`` per dataset regardless of
+      missing comparators or missing triggered subsets:
       ``p_adj(H_{2,d,j}) = max(p_adj(H_{1,d}), min(1.0, D * p_Holm_Stage2_d(H_{2,d,j})))``.
+      Any missing key is padded with ``p = 1.0`` and listed in ``missing_keys`` (never dropped, so Holm
+      thresholds ``alpha_stage2 / (9 - k + 1)`` never loosen). When ``strict=True``, any missing Stage 1 or
+      Stage 2 key raises ``ValueError``.
 
     Proof of exact strong-sense experiment-wide FWER <= alpha:
     Taking ``max_m p_m`` is an intersection-union test (Berger 1982) that preserves level <= alpha/D
-    without inflating FWER; within each dataset ``d``, serial gatekeeping controls dataset FWER <= alpha/D;
-    by Boole's inequality across the D datasets, total FWER <= sum_d (alpha / D) = alpha under all null configs.
+    without inflating FWER; within each dataset ``d``, serial gatekeeping over the fixed Stage 2 family
+    (``m_2 = 9``) controls dataset FWER <= alpha/D; by Boole's inequality across the D datasets, total
+    FWER <= sum_d (alpha / D) = alpha under all null configs.
     """
     d_count = max(1, len(datasets_present))
+    fixed_s1_keys = expected_stage1_keys(datasets_present)
+    fixed_s2_by_ds: dict[str, list[str]] = {
+        ds: expected_stage2_keys_for_dataset(ds) for ds in datasets_present
+    }
+    all_fixed_keys: list[str] = []
+    for ds in datasets_present:
+        all_fixed_keys.append(f"{ds}/{STAGE1_KEY_SUFFIX}")
+        all_fixed_keys.extend(fixed_s2_by_ds[ds])
 
     def _run_single_gatekeeping(p_map: Mapping[str, float]) -> dict[str, Any]:
         exp_adj: dict[str, float] = {}
         pds_adj: dict[str, float] = {}
         s1_exp: dict[str, bool] = {}
         s1_pds: dict[str, bool] = {}
-        for ds in datasets_present:
-            gate_key = f"{ds}/atsa_unbalanced/all"
-            ds_prefix = f"{ds}/"
-            ds_keys = [k for k in p_map if k.startswith(ds_prefix)]
-            if gate_key in p_map:
-                p_gate_raw = float(p_map[gate_key])
-                p_gate_exp = min(1.0, p_gate_raw * d_count)
-                pds_adj[gate_key] = p_gate_raw
-                exp_adj[gate_key] = p_gate_exp
-                s1_pds[ds] = bool(p_gate_raw < alpha)
-                s1_exp[ds] = bool(p_gate_exp < alpha)
-            else:
-                p_gate_raw = 1.0
-                p_gate_exp = 1.0
-                s1_pds[ds] = False
-                s1_exp[ds] = False
+        fixed_padded_all: dict[str, float] = {}
 
-            sec_raw = {k: float(p_map[k]) for k in ds_keys if k != gate_key}
+        for ds in datasets_present:
+            gate_key = f"{ds}/{STAGE1_KEY_SUFFIX}"
+            p_gate_raw = float(p_map.get(gate_key, 1.0))
+            p_gate_exp = min(1.0, p_gate_raw * d_count)
+            pds_adj[gate_key] = p_gate_raw
+            exp_adj[gate_key] = p_gate_exp
+            s1_pds[ds] = bool(p_gate_raw < alpha)
+            s1_exp[ds] = bool(p_gate_exp < alpha)
+            fixed_padded_all[gate_key] = p_gate_raw
+
+            # Fixed m2 = 9 Stage 2 family regardless of missing keys in input data
+            sec_raw = {k: float(p_map.get(k, 1.0)) for k in fixed_s2_by_ds[ds]}
+            assert len(sec_raw) == STAGE2_FIXED_FAMILY_SIZE
+            for k, v in sec_raw.items():
+                fixed_padded_all[k] = v
+
             sec_holm = holm_bonferroni_adjust(sec_raw)
             for k, adj_p in sec_holm.items():
                 pds_adj[k] = max(p_gate_raw, adj_p)
                 exp_adj[k] = max(p_gate_exp, min(1.0, adj_p * d_count))
+
         return {
             "exp_wide": exp_adj,
             "per_ds": pds_adj,
             "s1_exp": s1_exp,
             "s1_per_ds": s1_pds,
-            "flat_holm": holm_bonferroni_adjust(p_map),
+            "flat_holm": holm_bonferroni_adjust(fixed_padded_all),
         }
 
+    missing_keys_set: set[str] = set()
     if per_model_raw_p:
         model_names = list(per_model_raw_p.keys())
-        all_keys: set[str] = set(raw_p_family.keys())
-        for m_map in per_model_raw_p.values():
-            all_keys.update(m_map.keys())
-        max_over_models: dict[str, float] = {
-            k: max(float(per_model_raw_p[m].get(k, 1.0)) for m in model_names)
-            for k in sorted(all_keys)
-        }
+        max_over_models: dict[str, float] = {}
+        for k in all_fixed_keys:
+            if any(k not in per_model_raw_p[m] for m in model_names):
+                missing_keys_set.add(k)
+            max_over_models[k] = max(float(per_model_raw_p[m].get(k, 1.0)) for m in model_names)
+        missing_keys = sorted(missing_keys_set)
+        if strict and missing_keys:
+            raise ValueError(
+                f"Strict confirmatory gatekeeping failed: missing {len(missing_keys)} required "
+                f"Stage 1/Stage 2 key(s): {missing_keys}"
+            )
         per_model_gatekeeping: dict[str, dict[str, float]] = {
             m: _run_single_gatekeeping(per_model_raw_p[m])["exp_wide"]
             for m in model_names
@@ -329,32 +371,34 @@ def hierarchical_gatekeeping_adjust(
             m: _run_single_gatekeeping(per_model_raw_p[m])["s1_exp"]
             for m in model_names
         }
-        effective_p_map = max_over_models
+        effective_p_map: Mapping[str, float] = max_over_models
     else:
         model_names = []
-        max_over_models = {k: float(v) for k, v in raw_p_family.items()}
+        max_over_models = {}
+        for k in all_fixed_keys:
+            if k not in raw_p_family:
+                missing_keys_set.add(k)
+                max_over_models[k] = 1.0
+            else:
+                max_over_models[k] = float(raw_p_family[k])
+        missing_keys = sorted(missing_keys_set)
+        if strict and missing_keys:
+            raise ValueError(
+                f"Strict confirmatory gatekeeping failed: missing {len(missing_keys)} required "
+                f"Stage 1/Stage 2 key(s): {missing_keys}"
+            )
         per_model_gatekeeping = {}
         per_model_stage1_passed = {}
-        effective_p_map = raw_p_family
+        effective_p_map = max_over_models
 
     main_gate = _run_single_gatekeeping(effective_p_map)
-    stage1_hyps = [
-        f"{ds}/atsa_unbalanced/all"
-        for ds in datasets_present
-        if f"{ds}/atsa_unbalanced/all" in effective_p_map
-    ]
-    stage2_hyps_by_ds = {
-        ds: sorted(
-            k
-            for k in effective_p_map
-            if k.startswith(f"{ds}/") and k != f"{ds}/atsa_unbalanced/all"
-        )
-        for ds in datasets_present
-    }
     return {
         "datasets_in_experiment_wide_split": d_count,
-        "stage1_hypotheses": stage1_hyps,
-        "stage2_hypotheses_by_dataset": stage2_hyps_by_ds,
+        "stage1_hypotheses": list(fixed_s1_keys),
+        "stage2_family_size_m2": STAGE2_FIXED_FAMILY_SIZE,
+        "stage2_hypotheses_by_dataset": {ds: list(fixed_s2_by_ds[ds]) for ds in datasets_present},
+        "missing_keys": missing_keys,
+        "strict_mode": bool(strict),
         "confirmatory_models_evaluated": model_names,
         "per_model_raw_p_values": (
             {m: {k: float(v) for k, v in pm.items()} for m, pm in per_model_raw_p.items()}
@@ -861,6 +905,7 @@ def generate_table_main(
     records: list[dict[str, Any]],
     out_path: Path,
     confirmatory_models: Sequence[str] | None = None,
+    strict_family: bool = False,
 ) -> dict[str, Any]:
     """Generate booktabs LaTeX main comparison table with All & Triggered subsets and multi-model gatekeeping."""
     main_recs = [r for r in records if r.get("suite") == "main"]
@@ -1004,7 +1049,7 @@ def generate_table_main(
                         ],
                     }
 
-        # Populate confirmatory Stage 1 (atsa_unbalanced vs NR, all) and Stage 2 (m2 <= 9 per dataset):
+        # Populate confirmatory Stage 1 (atsa_unbalanced vs NR, all) and fixed Stage 2 (m2 = 9 per dataset):
         #   1. atsa_unbalanced vs NR on triggered_subset
         #   2..9. atsa_unbalanced > {atsa_no_peer_evidence, mad_then_phase2, sync_mad, embedding_filter_krum_tm}
         #         on both {all, triggered_subset}.
@@ -1020,19 +1065,19 @@ def generate_table_main(
             nr_full_tr = [r for r in nr_full_all if _pair_key(r) in triggered_pair_keys]
 
             # Stage 1 Primary Gate: {ds}/atsa_unbalanced/all (ATSA > NR)
-            d_s1, p_s1 = _directional_paired_p(atsa_disp_all, nr_disp_all, seed_offset=1)
-            raw_p_family[f"{ds}/atsa_unbalanced/all"] = p_s1
-            stage2_atsa_vs_baseline_ci[f"{ds}/atsa_unbalanced/all"] = d_s1
-            for m_tag in eval_models:
-                ma = [r for r in atsa_full_all if str(r.get("model_tag", "default")) == m_tag]
-                mb = [r for r in nr_full_all if str(r.get("model_tag", "default")) == m_tag]
-                if ma and mb:
-                    md, mp = _directional_paired_p(ma, mb, seed_offset=1)
-                    per_model_mean_delta[m_tag][f"{ds}/atsa_unbalanced/all"] = round(md["mean"], 6)
-                    per_model_raw_p[m_tag][f"{ds}/atsa_unbalanced/all"] = mp
-                else:
-                    per_model_mean_delta[m_tag][f"{ds}/atsa_unbalanced/all"] = 0.0
-                    per_model_raw_p[m_tag][f"{ds}/atsa_unbalanced/all"] = 1.0
+            if nr_disp_all:
+                d_s1, p_s1 = _directional_paired_p(atsa_disp_all, nr_disp_all, seed_offset=1)
+                raw_p_family[f"{ds}/atsa_unbalanced/all"] = p_s1
+                stage2_atsa_vs_baseline_ci[f"{ds}/atsa_unbalanced/all"] = d_s1
+                for m_tag in eval_models:
+                    ma = [r for r in atsa_full_all if str(r.get("model_tag", "default")) == m_tag]
+                    mb = [r for r in nr_full_all if str(r.get("model_tag", "default")) == m_tag]
+                    if ma and mb:
+                        md, mp = _directional_paired_p(ma, mb, seed_offset=1)
+                        per_model_mean_delta[m_tag][f"{ds}/atsa_unbalanced/all"] = round(md["mean"], 6)
+                        per_model_raw_p[m_tag][f"{ds}/atsa_unbalanced/all"] = mp
+                    else:
+                        per_model_mean_delta[m_tag][f"{ds}/atsa_unbalanced/all"] = 0.0
 
             # Stage 2 Hypothesis #1: {ds}/atsa_unbalanced/trig (ATSA > NR on Triggered Subset)
             if atsa_disp_tr and nr_disp_tr:
@@ -1048,7 +1093,6 @@ def generate_table_main(
                         per_model_raw_p[m_tag][f"{ds}/atsa_unbalanced/trig"] = mp
                     else:
                         per_model_mean_delta[m_tag][f"{ds}/atsa_unbalanced/trig"] = 0.0
-                        per_model_raw_p[m_tag][f"{ds}/atsa_unbalanced/trig"] = 1.0
 
             # Stage 2 Hypotheses #2..9: ATSA > comparator on {all, triggered_subset}
             for c_idx, comp in enumerate(STAGE2_COMPARATOR_BASELINES):
@@ -1074,7 +1118,6 @@ def generate_table_main(
                         per_model_raw_p[m_tag][h_all] = mp
                     else:
                         per_model_mean_delta[m_tag][h_all] = 0.0
-                        per_model_raw_p[m_tag][h_all] = 1.0
 
                 if atsa_disp_tr and comp_disp_tr:
                     h_tr = f"{ds}/atsa_vs_{comp}/trig"
@@ -1092,13 +1135,13 @@ def generate_table_main(
                             per_model_raw_p[m_tag][h_tr] = mp
                         else:
                             per_model_mean_delta[m_tag][h_tr] = 0.0
-                            per_model_raw_p[m_tag][h_tr] = 1.0
 
     gate_res = hierarchical_gatekeeping_adjust(
         raw_p_family,
         datasets_present,
         alpha=0.05,
         per_model_raw_p=per_model_raw_p if eval_models else None,
+        strict=strict_family,
     )
     hier_adjusted = gate_res["hierarchical_gatekeeping_p_values"]
 
@@ -1224,7 +1267,10 @@ def generate_table_main(
     return {
         "raw_p_values": raw_p_family,
         "stage1_hypotheses": gate_res["stage1_hypotheses"],
+        "stage2_family_size_m2": gate_res["stage2_family_size_m2"],
         "stage2_hypotheses_by_dataset": gate_res["stage2_hypotheses_by_dataset"],
+        "missing_keys": gate_res["missing_keys"],
+        "strict_mode": gate_res["strict_mode"],
         "stage2_atsa_vs_baseline_cluster_ci": stage2_atsa_vs_baseline_ci,
         "exploratory_diagnostics": exploratory_diagnostics,
         "models_present_in_results": models_present,
@@ -2333,6 +2379,7 @@ def generate_all_artifacts(
     out_dir: str | Path = "paper_artifacts",
     strict_model_check: bool = True,
     confirmatory_models: Sequence[str] | None = None,
+    strict_family: bool = False,
 ) -> dict[str, Any]:
     """Generate LaTeX tables, figures, error analysis JSONL, and statistical_report.json."""
     _configure_matplotlib()
@@ -2358,6 +2405,7 @@ def generate_all_artifacts(
         records,
         out_path / "table_main.tex",
         confirmatory_models=confirmatory_models,
+        strict_family=strict_family,
     )
     generate_table_schema_ablation(records, out_path / "table_schema_ablation.tex")
     token_overhead = generate_token_overhead_table(records, out_path / "table_token_overhead.tex")
@@ -2499,16 +2547,30 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional explicit list of confirmatory model_tags for the multi-model intersection-union max_m p_m rule.",
     )
+    parser.add_argument(
+        "--strict-family",
+        action="store_true",
+        help="Raise ValueError if any fixed Stage 1 / Stage 2 Holm family key (1 + 9 per dataset) is missing. Enabled automatically when --confirmatory-models is passed unless --allow-missing-family-keys is set.",
+    )
+    parser.add_argument(
+        "--allow-missing-family-keys",
+        action="store_true",
+        help="Allow missing Stage 1 / Stage 2 keys (padded with p=1.0 and listed in missing_keys) even when --confirmatory-models is set.",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = _parse_args(argv)
+    strict_family = bool(
+        args.strict_family or (args.confirmatory_models and not args.allow_missing_family_keys)
+    )
     generate_all_artifacts(
         results_dirs=args.results_dirs,
         out_dir=args.out_dir,
         strict_model_check=(not args.allow_mixed_models),
         confirmatory_models=args.confirmatory_models,
+        strict_family=strict_family,
     )
 
 
