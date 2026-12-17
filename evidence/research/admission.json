@@ -1,0 +1,5 @@
+{
+  "trials": 60,
+  "deliveries_to_correct": 180120,
+  "max_buffered_actions_per_node": 684
+}

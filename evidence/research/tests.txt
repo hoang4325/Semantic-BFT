@@ -1,0 +1,8 @@
+.....................s........................ss.s...................... [ 80%]
+..................                                                       [100%]
+=========================== short test summary info ===========================
+SKIPPED [1] tests\test_full_pipeline.py:1624: Real DBpedia and RCAEval datasets not present in data/ on clean checkout.
+SKIPPED [1] tests\test_pilot_pipeline.py:393: Real DBpedia CSV not present in data/ on clean checkout.
+SKIPPED [1] tests\test_pilot_pipeline.py:473: Real RCAEval RE2 dataset not present in data/ on clean checkout.
+SKIPPED [1] tests\test_pilot_pipeline.py:584: Real DBpedia and RCAEval datasets not present in data/ on clean checkout.
+86 passed, 4 skipped in 220.80s (0:03:40)

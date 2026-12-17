@@ -1,0 +1,91 @@
+{
+  "suite": "post-report-exploratory",
+  "sizes": [
+    [
+      4,
+      1,
+      1
+    ],
+    [
+      5,
+      1,
+      1
+    ],
+    [
+      7,
+      2,
+      2
+    ],
+    [
+      8,
+      2,
+      2
+    ],
+    [
+      10,
+      3,
+      3
+    ],
+    [
+      7,
+      2,
+      1
+    ],
+    [
+      4,
+      0,
+      0
+    ]
+  ],
+  "trees": [
+    [
+      "path",
+      3
+    ],
+    [
+      "path",
+      8
+    ],
+    [
+      "balanced",
+      4
+    ],
+    [
+      "star",
+      2
+    ]
+  ],
+  "extra_path": [
+    1,
+    16,
+    32
+  ],
+  "seeds": [
+    100,
+    101,
+    102,
+    103,
+    104
+  ],
+  "faults": [
+    "silent",
+    "split",
+    "targeted"
+  ],
+  "variants": [
+    "anchored",
+    "safe",
+    "pass",
+    "nr",
+    "center",
+    "medoid",
+    "support",
+    "self",
+    "sac_batch",
+    "sac_projected",
+    "no_projection"
+  ],
+  "tau": 2,
+  "delay": 2,
+  "jitter": 1
+}

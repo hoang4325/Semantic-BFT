@@ -1,0 +1,25 @@
+{
+  "os": "Windows-10-10.0.19045-SP0",
+  "processor": "Intel64 Family 6 Model 154 Stepping 3, GenuineIntel",
+  "cores": 14,
+  "logical_processors": 20,
+  "total_ram": 34070847488,
+  "python": "3.14.7 (tags/v3.14.7:823f032, Aug  5 2026, 10:51:32) [MSC v.1944 64 bit (AMD64)]",
+  "packages": {
+    "cryptography": "50.0.0",
+    "psutil": "7.2.2",
+    "hypothesis": "6.177.1",
+    "pytest": "9.1.1",
+    "numpy": "2.5.3",
+    "openai": "3.1.0",
+    "python-dotenv": "1.2.2",
+    "httpx": "0.28.1",
+    "pandas": "3.1.2",
+    "scipy": "1.18.1",
+    "pyyaml": "6.0.3",
+    "matplotlib": "3.11.2",
+    "scikit-learn": "1.9.1",
+    "ruff": "0.17.7"
+  },
+  "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+}

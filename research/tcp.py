@@ -8,7 +8,9 @@ import time
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
+from unittest.mock import patch
 
+import vnext.tcp as transport
 from vnext.core import Case
 from vnext.tcp import HEADER, replay_tcp, run_tcp
 
@@ -21,11 +23,34 @@ def profile(trace, h):
         label = {"I": "INIT", "W": "WITNESS", "R": obj[1]}[obj[0]]
         counts[("honest." if i < h else "faulty.") + label] += 1
         total += len(payload.encode())
-    return dict(
-        by_kind=dict(counts),
-        payload_bytes=total,
-        signed_bytes=total + (4 + 64 + HEADER.size) * len(trace),
-    )
+    return {
+        "by_kind": dict(counts),
+        "payload_bytes": total,
+        "signed_bytes": total + (4 + 64 + HEADER.size) * len(trace),
+    }
+
+
+def timed(c, trace):
+    """Observe relay return before run_tcp consumes times. Single coordinator only."""
+    original = transport.relay
+    observations = []
+
+    def observe(*args, **kwargs):
+        result = original(*args, **kwargs)
+        observations.extend(result["times"])
+        return result
+
+    with patch.object(transport, "relay", observe):
+        row = run_tcp(c, timeout=90, trace=trace)
+    if (
+        len(observations) != c.h
+        or observations != sorted(observations)
+        or observations[-1] != row["decision_ms"]
+        or observations[-1] > row["cutoff"]["ms"]
+    ):
+        raise AssertionError("relay observation mismatch")
+    row.update(first_ms=observations[0], observation_ms=observations)
+    return row
 
 
 def collect(root):
@@ -37,7 +62,7 @@ def collect(root):
                 trace = []
                 start = time.perf_counter()
                 try:
-                    row = run_tcp(c, timeout=90, trace=trace)
+                    row = timed(c, trace)
                     row.update(profile(trace, c.h))
                     row["replayed"] = replay_tcp(c, trace) == row["nodes"]
                     if (
@@ -64,12 +89,12 @@ def collect(root):
                     ValueError,
                     AssertionError,
                 ) as exc:
-                    row = dict(
-                        case=asdict(c),
-                        error=type(exc).__name__,
-                        terminated=False,
-                        wall_s=time.perf_counter() - start,
-                    )
+                    row = {
+                        "case": asdict(c),
+                        "error": type(exc).__name__,
+                        "terminated": False,
+                        "wall_s": time.perf_counter() - start,
+                    }
                 print(json.dumps(row, sort_keys=True), file=out, flush=True)
             print(n, "finished", flush=True)
 
