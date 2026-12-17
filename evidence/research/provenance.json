@@ -1,0 +1,814 @@
+{
+  "current": {
+    "holdout_v16_main": {
+      "malformed": 0,
+      "rows": 464,
+      "sha256": "cd5395a756b99187aaa02b1cfc4756739c78125fd5aea3bec6950760a37d4241",
+      "stable": true
+    },
+    "holdout_v16_main_rca_TA": {
+      "malformed": 0,
+      "rows": 152,
+      "sha256": "1ab2433126012daa45dc4cc599df7c805027a9cd3f760713e6323f66079caee1",
+      "stable": true
+    },
+    "holdout_v16_main_rca_TB": {
+      "malformed": 0,
+      "rows": 177,
+      "sha256": "18390d48767d579518b5d671da4c83922e84c000d24c92ee64fd820a1174ce18",
+      "stable": true
+    }
+  },
+  "grid": {
+    "errors": {
+      "ambiguous_duplicates": 0,
+      "schedule_mismatch": 0
+    },
+    "expected": 53760,
+    "expected_strata": {
+      "dbpedia/dbpedia_3level/atsa_balanced": 2400,
+      "dbpedia/dbpedia_3level/atsa_no_peer_evidence": 2400,
+      "dbpedia/dbpedia_3level/atsa_no_projection": 2400,
+      "dbpedia/dbpedia_3level/atsa_unbalanced": 2400,
+      "dbpedia/dbpedia_3level/bla_weak_validity": 2400,
+      "dbpedia/dbpedia_3level/centralized_oracle": 2400,
+      "dbpedia/dbpedia_3level/coordinate_wise_atsa": 2400,
+      "dbpedia/dbpedia_3level/embedding_filter_krum_tm": 2400,
+      "dbpedia/dbpedia_3level/mad_then_phase2": 2400,
+      "dbpedia/dbpedia_3level/majority_vote": 2400,
+      "dbpedia/dbpedia_3level/nowak_rybicki_pure": 2400,
+      "dbpedia/dbpedia_3level/sync_mad": 2400,
+      "rcaeval/T_A/atsa_balanced": 960,
+      "rcaeval/T_A/atsa_no_peer_evidence": 960,
+      "rcaeval/T_A/atsa_no_projection": 960,
+      "rcaeval/T_A/atsa_unbalanced": 960,
+      "rcaeval/T_A/bla_weak_validity": 960,
+      "rcaeval/T_A/centralized_oracle": 960,
+      "rcaeval/T_A/centralized_zscore_heuristic": 960,
+      "rcaeval/T_A/coordinate_wise_atsa": 960,
+      "rcaeval/T_A/embedding_filter_krum_tm": 960,
+      "rcaeval/T_A/mad_then_phase2": 960,
+      "rcaeval/T_A/majority_vote": 960,
+      "rcaeval/T_A/nowak_rybicki_pure": 960,
+      "rcaeval/T_A/sync_mad": 960,
+      "rcaeval/T_B/atsa_balanced": 960,
+      "rcaeval/T_B/atsa_no_peer_evidence": 960,
+      "rcaeval/T_B/atsa_no_projection": 960,
+      "rcaeval/T_B/atsa_unbalanced": 960,
+      "rcaeval/T_B/bla_weak_validity": 960,
+      "rcaeval/T_B/centralized_oracle": 960,
+      "rcaeval/T_B/centralized_zscore_heuristic": 960,
+      "rcaeval/T_B/coordinate_wise_atsa": 960,
+      "rcaeval/T_B/embedding_filter_krum_tm": 960,
+      "rcaeval/T_B/mad_then_phase2": 960,
+      "rcaeval/T_B/majority_vote": 960,
+      "rcaeval/T_B/nowak_rybicki_pure": 960,
+      "rcaeval/T_B/sync_mad": 960
+    },
+    "grid_ok": false,
+    "missing": 52967,
+    "observed_strata": {
+      "dbpedia/dbpedia_3level/atsa_balanced": 39,
+      "dbpedia/dbpedia_3level/atsa_no_peer_evidence": 39,
+      "dbpedia/dbpedia_3level/atsa_no_projection": 39,
+      "dbpedia/dbpedia_3level/atsa_unbalanced": 39,
+      "dbpedia/dbpedia_3level/bla_weak_validity": 38,
+      "dbpedia/dbpedia_3level/centralized_oracle": 38,
+      "dbpedia/dbpedia_3level/coordinate_wise_atsa": 38,
+      "dbpedia/dbpedia_3level/embedding_filter_krum_tm": 38,
+      "dbpedia/dbpedia_3level/mad_then_phase2": 39,
+      "dbpedia/dbpedia_3level/majority_vote": 39,
+      "dbpedia/dbpedia_3level/nowak_rybicki_pure": 39,
+      "dbpedia/dbpedia_3level/sync_mad": 39,
+      "rcaeval/T_A/atsa_balanced": 12,
+      "rcaeval/T_A/atsa_no_peer_evidence": 12,
+      "rcaeval/T_A/atsa_no_projection": 12,
+      "rcaeval/T_A/atsa_unbalanced": 12,
+      "rcaeval/T_A/bla_weak_validity": 12,
+      "rcaeval/T_A/centralized_oracle": 11,
+      "rcaeval/T_A/centralized_zscore_heuristic": 11,
+      "rcaeval/T_A/coordinate_wise_atsa": 11,
+      "rcaeval/T_A/embedding_filter_krum_tm": 11,
+      "rcaeval/T_A/mad_then_phase2": 12,
+      "rcaeval/T_A/majority_vote": 12,
+      "rcaeval/T_A/nowak_rybicki_pure": 12,
+      "rcaeval/T_A/sync_mad": 12,
+      "rcaeval/T_B/atsa_balanced": 14,
+      "rcaeval/T_B/atsa_no_peer_evidence": 14,
+      "rcaeval/T_B/atsa_no_projection": 14,
+      "rcaeval/T_B/atsa_unbalanced": 14,
+      "rcaeval/T_B/bla_weak_validity": 13,
+      "rcaeval/T_B/centralized_oracle": 13,
+      "rcaeval/T_B/centralized_zscore_heuristic": 13,
+      "rcaeval/T_B/coordinate_wise_atsa": 13,
+      "rcaeval/T_B/embedding_filter_krum_tm": 13,
+      "rcaeval/T_B/mad_then_phase2": 14,
+      "rcaeval/T_B/majority_vote": 14,
+      "rcaeval/T_B/nowak_rybicki_pure": 14,
+      "rcaeval/T_B/sync_mad": 14
+    },
+    "observed_unique": 793
+  },
+  "ledger": [
+    {
+      "attacks": [
+        "adaptive_luring",
+        "crash_silent",
+        "silent_adversarial_slice",
+        "trigger_spam"
+      ],
+      "design_influence": "unknown",
+      "id_hash": "1db7fbe145f047d88c624ca89ee412a6956a1bfb6c06a5e6160c311f96bd30fa",
+      "pilot": false,
+      "rca_holdout": true,
+      "review_history": "unknown",
+      "run_revision": "unknown",
+      "schemas": [
+        "T_B"
+      ],
+      "sources": {
+        "holdout_full_m1": 48,
+        "holdout_smoke_5": 48
+      },
+      "variants": [
+        "atsa_balanced",
+        "atsa_no_peer_evidence",
+        "atsa_no_projection",
+        "atsa_unbalanced",
+        "bla_weak_validity",
+        "centralized_oracle",
+        "centralized_zscore_heuristic",
+        "coordinate_wise_atsa",
+        "embedding_filter_krum_tm",
+        "majority_vote",
+        "nowak_rybicki_pure",
+        "sync_mad"
+      ]
+    },
+    {
+      "attacks": [
+        "adaptive_luring",
+        "crash_silent",
+        "silent_adversarial_slice",
+        "trigger_spam"
+      ],
+      "design_influence": "unknown",
+      "id_hash": "f543ff6c3f1ecdf34d5b72488aed32e76683bfcbc58d202efeacaf78b97c0221",
+      "pilot": false,
+      "rca_holdout": true,
+      "review_history": "unknown",
+      "run_revision": "unknown",
+      "schemas": [
+        "T_B"
+      ],
+      "sources": {
+        "holdout_full_m1": 48
+      },
+      "variants": [
+        "atsa_balanced",
+        "atsa_no_peer_evidence",
+        "atsa_no_projection",
+        "atsa_unbalanced",
+        "bla_weak_validity",
+        "centralized_oracle",
+        "centralized_zscore_heuristic",
+        "coordinate_wise_atsa",
+        "embedding_filter_krum_tm",
+        "majority_vote",
+        "nowak_rybicki_pure",
+        "sync_mad"
+      ]
+    },
+    {
+      "attacks": [
+        "adaptive_luring",
+        "crash_silent",
+        "silent_adversarial_slice",
+        "trigger_spam"
+      ],
+      "design_influence": "unknown",
+      "id_hash": "a65e7d97b4bb38138a1d7337330194210bf8fd3a27fffc7aed9b466528ae47c5",
+      "pilot": false,
+      "rca_holdout": true,
+      "review_history": "unknown",
+      "run_revision": "unknown",
+      "schemas": [
+        "T_B"
+      ],
+      "sources": {
+        "holdout_full_m1": 48
+      },
+      "variants": [
+        "atsa_balanced",
+        "atsa_no_peer_evidence",
+        "atsa_no_projection",
+        "atsa_unbalanced",
+        "bla_weak_validity",
+        "centralized_oracle",
+        "centralized_zscore_heuristic",
+        "coordinate_wise_atsa",
+        "embedding_filter_krum_tm",
+        "majority_vote",
+        "nowak_rybicki_pure",
+        "sync_mad"
+      ]
+    },
+    {
+      "attacks": [
+        "adaptive_luring",
+        "crash_silent",
+        "silent_adversarial_slice",
+        "trigger_spam"
+      ],
+      "design_influence": "unknown",
+      "id_hash": "51aaaf13339bb5d7692e6ff2316c15d23e05b44f50b2faef65d1e709c50e0461",
+      "pilot": false,
+      "rca_holdout": true,
+      "review_history": "unknown",
+      "run_revision": "unknown",
+      "schemas": [
+        "T_B"
+      ],
+      "sources": {
+        "holdout_full_m1": 48
+      },
+      "variants": [
+        "atsa_balanced",
+        "atsa_no_peer_evidence",
+        "atsa_no_projection",
+        "atsa_unbalanced",
+        "bla_weak_validity",
+        "centralized_oracle",
+        "centralized_zscore_heuristic",
+        "coordinate_wise_atsa",
+        "embedding_filter_krum_tm",
+        "majority_vote",
+        "nowak_rybicki_pure",
+        "sync_mad"
+      ]
+    },
+    {
+      "attacks": [
+        "adaptive_luring",
+        "crash_silent",
+        "silent_adversarial_slice",
+        "trigger_spam"
+      ],
+      "design_influence": "unknown",
+      "id_hash": "4a46c2364ad075b6e67861f2deb426378bc7cd034df7cfc7c08511f5f73d5474",
+      "pilot": false,
+      "rca_holdout": true,
+      "review_history": "unknown",
+      "run_revision": "unknown",
+      "schemas": [
+        "T_B"
+      ],
+      "sources": {
+        "holdout_full_m1": 48
+      },
+      "variants": [
+        "atsa_balanced",
+        "atsa_no_peer_evidence",
+        "atsa_no_projection",
+        "atsa_unbalanced",
+        "bla_weak_validity",
+        "centralized_oracle",
+        "centralized_zscore_heuristic",
+        "coordinate_wise_atsa",
+        "embedding_filter_krum_tm",
+        "majority_vote",
+        "nowak_rybicki_pure",
+        "sync_mad"
+      ]
+    },
+    {
+      "attacks": [
+        "adaptive_luring",
+        "crash_silent",
+        "silent_adversarial_slice",
+        "trigger_spam"
+      ],
+      "design_influence": "unknown",
+      "id_hash": "b9e8800d189c78952c05ad828559fc14933d4bdea306cda737d4de16a4da3aa2",
+      "pilot": false,
+      "rca_holdout": true,
+      "review_history": "unknown",
+      "run_revision": "unknown",
+      "schemas": [
+        "T_B"
+      ],
+      "sources": {
+        "holdout_full_m1": 48
+      },
+      "variants": [
+        "atsa_balanced",
+        "atsa_no_peer_evidence",
+        "atsa_no_projection",
+        "atsa_unbalanced",
+        "bla_weak_validity",
+        "centralized_oracle",
+        "centralized_zscore_heuristic",
+        "coordinate_wise_atsa",
+        "embedding_filter_krum_tm",
+        "majority_vote",
+        "nowak_rybicki_pure",
+        "sync_mad"
+      ]
+    },
+    {
+      "attacks": [
+        "adaptive_luring",
+        "crash_silent",
+        "silent_adversarial_slice",
+        "trigger_spam"
+      ],
+      "design_influence": "unknown",
+      "id_hash": "4608cc0ab499954e0f55acf4b8f2016fb7a0d2f1f07c92c6338f886e11caf6f6",
+      "pilot": false,
+      "rca_holdout": true,
+      "review_history": "unknown",
+      "run_revision": "unknown",
+      "schemas": [
+        "T_B"
+      ],
+      "sources": {
+        "holdout_full_m1": 48
+      },
+      "variants": [
+        "atsa_balanced",
+        "atsa_no_peer_evidence",
+        "atsa_no_projection",
+        "atsa_unbalanced",
+        "bla_weak_validity",
+        "centralized_oracle",
+        "centralized_zscore_heuristic",
+        "coordinate_wise_atsa",
+        "embedding_filter_krum_tm",
+        "majority_vote",
+        "nowak_rybicki_pure",
+        "sync_mad"
+      ]
+    },
+    {
+      "attacks": [
+        "adaptive_luring",
+        "crash_silent",
+        "silent_adversarial_slice",
+        "trigger_spam"
+      ],
+      "design_influence": "unknown",
+      "id_hash": "dab5501af05d1bb5d06feb336bb998875cc9ae7bb32f30e73769c433b827cbff",
+      "pilot": false,
+      "rca_holdout": true,
+      "review_history": "unknown",
+      "run_revision": "unknown",
+      "schemas": [
+        "T_B"
+      ],
+      "sources": {
+        "holdout_full_m1": 48
+      },
+      "variants": [
+        "atsa_balanced",
+        "atsa_no_peer_evidence",
+        "atsa_no_projection",
+        "atsa_unbalanced",
+        "bla_weak_validity",
+        "centralized_oracle",
+        "centralized_zscore_heuristic",
+        "coordinate_wise_atsa",
+        "embedding_filter_krum_tm",
+        "majority_vote",
+        "nowak_rybicki_pure",
+        "sync_mad"
+      ]
+    },
+    {
+      "attacks": [
+        "adaptive_luring",
+        "crash_silent",
+        "silent_adversarial_slice",
+        "trigger_spam"
+      ],
+      "design_influence": "unknown",
+      "id_hash": "a1879ff21dd6186c8f3e796dd54a283362bd9d9a3ca085db6e98999d14071c46",
+      "pilot": false,
+      "rca_holdout": true,
+      "review_history": "unknown",
+      "run_revision": "unknown",
+      "schemas": [
+        "T_B"
+      ],
+      "sources": {
+        "holdout_full_m1": 48,
+        "holdout_smoke_5": 48
+      },
+      "variants": [
+        "atsa_balanced",
+        "atsa_no_peer_evidence",
+        "atsa_no_projection",
+        "atsa_unbalanced",
+        "bla_weak_validity",
+        "centralized_oracle",
+        "centralized_zscore_heuristic",
+        "coordinate_wise_atsa",
+        "embedding_filter_krum_tm",
+        "majority_vote",
+        "nowak_rybicki_pure",
+        "sync_mad"
+      ]
+    },
+    {
+      "attacks": [
+        "adaptive_luring",
+        "crash_silent",
+        "silent_adversarial_slice",
+        "trigger_spam"
+      ],
+      "design_influence": "unknown",
+      "id_hash": "0fe853c4288d944fc9487cad071cab61aa53be0cb414ddb17429bbdb3ab4724f",
+      "pilot": false,
+      "rca_holdout": true,
+      "review_history": "unknown",
+      "run_revision": "unknown",
+      "schemas": [
+        "T_B"
+      ],
+      "sources": {
+        "holdout_full_m1": 48,
+        "holdout_smoke_5": 48
+      },
+      "variants": [
+        "atsa_balanced",
+        "atsa_no_peer_evidence",
+        "atsa_no_projection",
+        "atsa_unbalanced",
+        "bla_weak_validity",
+        "centralized_oracle",
+        "centralized_zscore_heuristic",
+        "coordinate_wise_atsa",
+        "embedding_filter_krum_tm",
+        "majority_vote",
+        "nowak_rybicki_pure",
+        "sync_mad"
+      ]
+    },
+    {
+      "attacks": [
+        "adaptive_luring",
+        "crash_silent",
+        "silent_adversarial_slice",
+        "trigger_spam"
+      ],
+      "design_influence": "unknown",
+      "id_hash": "a67ea6fff0636a5f56996918ca03ae5e6e7689bfd7a7e64403fd0c5c29af2784",
+      "pilot": false,
+      "rca_holdout": true,
+      "review_history": "unknown",
+      "run_revision": "unknown",
+      "schemas": [
+        "T_B"
+      ],
+      "sources": {
+        "holdout_full_m1": 48
+      },
+      "variants": [
+        "atsa_balanced",
+        "atsa_no_peer_evidence",
+        "atsa_no_projection",
+        "atsa_unbalanced",
+        "bla_weak_validity",
+        "centralized_oracle",
+        "centralized_zscore_heuristic",
+        "coordinate_wise_atsa",
+        "embedding_filter_krum_tm",
+        "majority_vote",
+        "nowak_rybicki_pure",
+        "sync_mad"
+      ]
+    },
+    {
+      "attacks": [
+        "adaptive_luring",
+        "crash_silent",
+        "silent_adversarial_slice",
+        "trigger_spam"
+      ],
+      "design_influence": "unknown",
+      "id_hash": "5f2aefd8eaacda180a4b0452b3f04cf98d55efdc63c7a3cc91d9e18c824bbbfb",
+      "pilot": false,
+      "rca_holdout": true,
+      "review_history": "unknown",
+      "run_revision": "unknown",
+      "schemas": [
+        "T_B"
+      ],
+      "sources": {
+        "holdout_full_m1": 48
+      },
+      "variants": [
+        "atsa_balanced",
+        "atsa_no_peer_evidence",
+        "atsa_no_projection",
+        "atsa_unbalanced",
+        "bla_weak_validity",
+        "centralized_oracle",
+        "centralized_zscore_heuristic",
+        "coordinate_wise_atsa",
+        "embedding_filter_krum_tm",
+        "majority_vote",
+        "nowak_rybicki_pure",
+        "sync_mad"
+      ]
+    },
+    {
+      "attacks": [
+        "adaptive_luring",
+        "crash_silent",
+        "silent_adversarial_slice",
+        "trigger_spam"
+      ],
+      "design_influence": "unknown",
+      "id_hash": "bbf29039be0fdebe43f9080b9d3794dbd998ea4aa79a27b93b6e416378f2f078",
+      "pilot": false,
+      "rca_holdout": true,
+      "review_history": "unknown",
+      "run_revision": "unknown",
+      "schemas": [
+        "T_B"
+      ],
+      "sources": {
+        "holdout_full_m1": 48
+      },
+      "variants": [
+        "atsa_balanced",
+        "atsa_no_peer_evidence",
+        "atsa_no_projection",
+        "atsa_unbalanced",
+        "bla_weak_validity",
+        "centralized_oracle",
+        "centralized_zscore_heuristic",
+        "coordinate_wise_atsa",
+        "embedding_filter_krum_tm",
+        "majority_vote",
+        "nowak_rybicki_pure",
+        "sync_mad"
+      ]
+    },
+    {
+      "attacks": [
+        "adaptive_luring",
+        "crash_silent",
+        "silent_adversarial_slice",
+        "trigger_spam"
+      ],
+      "design_influence": "unknown",
+      "id_hash": "eb3e712e250f64c19656aa005f2ef1f3fd9d7914bac6ffeb321fb565244434eb",
+      "pilot": false,
+      "rca_holdout": true,
+      "review_history": "unknown",
+      "run_revision": "unknown",
+      "schemas": [
+        "T_B"
+      ],
+      "sources": {
+        "holdout_full_m1": 48,
+        "holdout_smoke_5": 48
+      },
+      "variants": [
+        "atsa_balanced",
+        "atsa_no_peer_evidence",
+        "atsa_no_projection",
+        "atsa_unbalanced",
+        "bla_weak_validity",
+        "centralized_oracle",
+        "centralized_zscore_heuristic",
+        "coordinate_wise_atsa",
+        "embedding_filter_krum_tm",
+        "majority_vote",
+        "nowak_rybicki_pure",
+        "sync_mad"
+      ]
+    },
+    {
+      "attacks": [
+        "adaptive_luring",
+        "crash_silent",
+        "silent_adversarial_slice",
+        "trigger_spam"
+      ],
+      "design_influence": "unknown",
+      "id_hash": "51b8b05b6c51f9ba4c3f8313173bd10fa3031f8cdb8277a70784e1ecee541705",
+      "pilot": false,
+      "rca_holdout": true,
+      "review_history": "unknown",
+      "run_revision": "unknown",
+      "schemas": [
+        "T_B"
+      ],
+      "sources": {
+        "holdout_full_m1": 48
+      },
+      "variants": [
+        "atsa_balanced",
+        "atsa_no_peer_evidence",
+        "atsa_no_projection",
+        "atsa_unbalanced",
+        "bla_weak_validity",
+        "centralized_oracle",
+        "centralized_zscore_heuristic",
+        "coordinate_wise_atsa",
+        "embedding_filter_krum_tm",
+        "majority_vote",
+        "nowak_rybicki_pure",
+        "sync_mad"
+      ]
+    },
+    {
+      "attacks": [
+        "adaptive_luring",
+        "crash_silent",
+        "silent_adversarial_slice",
+        "trigger_spam"
+      ],
+      "design_influence": "unknown",
+      "id_hash": "5edc0590dd920a005ce465b5f2272e1293532ab54b68fcd75aea484ecf93a097",
+      "pilot": false,
+      "rca_holdout": true,
+      "review_history": "unknown",
+      "run_revision": "unknown",
+      "schemas": [
+        "T_B"
+      ],
+      "sources": {
+        "holdout_full_m1": 48,
+        "holdout_smoke_5": 48
+      },
+      "variants": [
+        "atsa_balanced",
+        "atsa_no_peer_evidence",
+        "atsa_no_projection",
+        "atsa_unbalanced",
+        "bla_weak_validity",
+        "centralized_oracle",
+        "centralized_zscore_heuristic",
+        "coordinate_wise_atsa",
+        "embedding_filter_krum_tm",
+        "majority_vote",
+        "nowak_rybicki_pure",
+        "sync_mad"
+      ]
+    },
+    {
+      "attacks": [
+        "adaptive_luring",
+        "crash_silent",
+        "silent_adversarial_slice",
+        "trigger_spam"
+      ],
+      "design_influence": "unknown",
+      "id_hash": "2f68817403585e801df2df713ba9d8212f98066e7d0fe599968d8fd2feb99727",
+      "pilot": false,
+      "rca_holdout": true,
+      "review_history": "unknown",
+      "run_revision": "unknown",
+      "schemas": [
+        "T_B"
+      ],
+      "sources": {
+        "holdout_full_m1": 48
+      },
+      "variants": [
+        "atsa_balanced",
+        "atsa_no_peer_evidence",
+        "atsa_no_projection",
+        "atsa_unbalanced",
+        "bla_weak_validity",
+        "centralized_oracle",
+        "centralized_zscore_heuristic",
+        "coordinate_wise_atsa",
+        "embedding_filter_krum_tm",
+        "majority_vote",
+        "nowak_rybicki_pure",
+        "sync_mad"
+      ]
+    },
+    {
+      "attacks": [
+        "adaptive_luring",
+        "crash_silent",
+        "silent_adversarial_slice",
+        "trigger_spam"
+      ],
+      "design_influence": "unknown",
+      "id_hash": "a2edeaa6038b263e553f34b3768cebc9935a8344c969b53be1979d8a66ca9bcb",
+      "pilot": false,
+      "rca_holdout": true,
+      "review_history": "unknown",
+      "run_revision": "unknown",
+      "schemas": [
+        "T_B"
+      ],
+      "sources": {
+        "holdout_full_m1": 48
+      },
+      "variants": [
+        "atsa_balanced",
+        "atsa_no_peer_evidence",
+        "atsa_no_projection",
+        "atsa_unbalanced",
+        "bla_weak_validity",
+        "centralized_oracle",
+        "centralized_zscore_heuristic",
+        "coordinate_wise_atsa",
+        "embedding_filter_krum_tm",
+        "majority_vote",
+        "nowak_rybicki_pure",
+        "sync_mad"
+      ]
+    },
+    {
+      "attacks": [
+        "adaptive_luring",
+        "crash_silent",
+        "silent_adversarial_slice",
+        "trigger_spam"
+      ],
+      "design_influence": "unknown",
+      "id_hash": "2f09946fdb3c16859cd53d9d5e7e67a7f45bff1abb8fce526da56ff6c3472c8a",
+      "pilot": false,
+      "rca_holdout": true,
+      "review_history": "unknown",
+      "run_revision": "unknown",
+      "schemas": [
+        "T_B"
+      ],
+      "sources": {
+        "holdout_full_m1": 48
+      },
+      "variants": [
+        "atsa_balanced",
+        "atsa_no_peer_evidence",
+        "atsa_no_projection",
+        "atsa_unbalanced",
+        "bla_weak_validity",
+        "centralized_oracle",
+        "centralized_zscore_heuristic",
+        "coordinate_wise_atsa",
+        "embedding_filter_krum_tm",
+        "majority_vote",
+        "nowak_rybicki_pure",
+        "sync_mad"
+      ]
+    },
+    {
+      "attacks": [
+        "adaptive_luring",
+        "crash_silent",
+        "silent_adversarial_slice",
+        "trigger_spam"
+      ],
+      "design_influence": "unknown",
+      "id_hash": "7bfa5a883291488b46892d15851206535da3cf9779b1510fd731583b63dd39db",
+      "pilot": false,
+      "rca_holdout": true,
+      "review_history": "unknown",
+      "run_revision": "unknown",
+      "schemas": [
+        "T_B"
+      ],
+      "sources": {
+        "holdout_full_m1": 48
+      },
+      "variants": [
+        "atsa_balanced",
+        "atsa_no_peer_evidence",
+        "atsa_no_projection",
+        "atsa_unbalanced",
+        "bla_weak_validity",
+        "centralized_oracle",
+        "centralized_zscore_heuristic",
+        "coordinate_wise_atsa",
+        "embedding_filter_krum_tm",
+        "majority_vote",
+        "nowak_rybicki_pure",
+        "sync_mad"
+      ]
+    }
+  ],
+  "old": {
+    "holdout_full_m1": {
+      "malformed": 0,
+      "rows": 960,
+      "sha256": "59c45f4bebeacf63e9234d8fc24a49de797ad6f0d2751591e127645039d8092b",
+      "stable": true
+    },
+    "holdout_smoke_5": {
+      "malformed": 0,
+      "rows": 240,
+      "sha256": "dfbb0c08412eabd18988ac9bd2474325abd500570bfcbe18502c315802319ace",
+      "stable": true
+    }
+  },
+  "scope": "metadata only, provisional, no blinding or outcome certification"
+}

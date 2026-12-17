@@ -1,0 +1,27 @@
+{
+  "delayed": {
+    "cutoff": [
+      5.0,
+      360
+    ],
+    "drain": [
+      1002.0,
+      390
+    ],
+    "decisions": [
+      0,
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "exhaustive": {
+    "trees": 21,
+    "views": 7198
+  },
+  "random": {
+    "seed": 20261217,
+    "trials": 3000
+  }
+}

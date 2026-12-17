@@ -1,0 +1,7 @@
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Progress(17) at 2026-12-17 20:41:54: 21,127 states generated, 3,348 distinct states found, 0 states left on queue.
+Model checking completed. No error has been found.
+21127 states generated, 3348 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 17.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 7 and the 95th percentile is 4).
+Finished in 02s at (2026-12-17 20:41:54)
