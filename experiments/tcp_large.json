@@ -1,0 +1,33 @@
+{
+  "suite": "vnext-exploratory",
+  "mode": "tcp",
+  "sizes": [
+    [
+      32,
+      10
+    ],
+    [
+      64,
+      21
+    ],
+    [
+      100,
+      33
+    ]
+  ],
+  "diameters": [
+    2
+  ],
+  "delay": 2,
+  "jitter": 1,
+  "tau": 2,
+  "seeds": [
+    17
+  ],
+  "faults": [
+    "silent"
+  ],
+  "variants": [
+    "anchored"
+  ]
+}

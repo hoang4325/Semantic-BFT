@@ -1,0 +1,220 @@
+{
+  "counts": {
+    "paired": 640,
+    "scale": 6,
+    "tcp": 4,
+    "tcp_large": 3,
+    "semantic": 8,
+    "force": 1
+  },
+  "paired": {
+    "anchored": {
+      "n": 40,
+      "invalid": 0,
+      "disagree": 0,
+      "mean_cpd": 0.8562,
+      "anchored_minus": 0.0,
+      "ci95": [
+        0.0,
+        0.0
+      ],
+      "mean_mock_queries": 4.05,
+      "mean_honest_sends": 1963.5
+    },
+    "safe": {
+      "n": 40,
+      "invalid": 0,
+      "disagree": 0,
+      "mean_cpd": 0.8,
+      "anchored_minus": 0.0563,
+      "ci95": [
+        0.0,
+        0.1562
+      ],
+      "mean_mock_queries": 3.75,
+      "mean_honest_sends": 1963.5
+    },
+    "nr": {
+      "n": 40,
+      "invalid": 0,
+      "disagree": 0,
+      "mean_cpd": 0.4625,
+      "anchored_minus": 0.3937,
+      "ci95": [
+        0.1875,
+        0.5938
+      ],
+      "mean_mock_queries": 0,
+      "mean_honest_sends": 1921.5
+    },
+    "sac": {
+      "n": 40,
+      "invalid": 0,
+      "disagree": 32,
+      "mean_cpd": 0.676,
+      "anchored_minus": 0.1802,
+      "ci95": [
+        0.0292,
+        0.3146
+      ],
+      "mean_mock_queries": 42.675,
+      "mean_honest_sends": 42
+    },
+    "mad": {
+      "n": 40,
+      "invalid": 0,
+      "disagree": 2,
+      "mean_cpd": 0.9083,
+      "anchored_minus": -0.0521,
+      "ci95": [
+        -0.1125,
+        0.0
+      ],
+      "mean_mock_queries": 6,
+      "mean_honest_sends": 42
+    },
+    "mad_phase2": {
+      "n": 40,
+      "invalid": 0,
+      "disagree": 0,
+      "mean_cpd": 0.9,
+      "anchored_minus": -0.0437,
+      "ci95": [
+        -0.1062,
+        0.0
+      ],
+      "mean_mock_queries": 6,
+      "mean_honest_sends": 1963.5
+    },
+    "majority": {
+      "n": 40,
+      "invalid": 0,
+      "disagree": 2,
+      "mean_cpd": 0.9042,
+      "anchored_minus": -0.0479,
+      "ci95": [
+        -0.1083,
+        0.0
+      ],
+      "mean_mock_queries": 0,
+      "mean_honest_sends": 42
+    },
+    "krum": {
+      "n": 40,
+      "invalid": 0,
+      "disagree": 6,
+      "mean_cpd": 0.85,
+      "anchored_minus": 0.0063,
+      "ci95": [
+        -0.0771,
+        0.0979
+      ],
+      "mean_mock_queries": 0,
+      "mean_honest_sends": 42
+    },
+    "tm": {
+      "n": 40,
+      "invalid": 0,
+      "disagree": 8,
+      "mean_cpd": 0.7958,
+      "anchored_minus": 0.0604,
+      "ci95": [
+        -0.0458,
+        0.1729
+      ],
+      "mean_mock_queries": 0,
+      "mean_honest_sends": 42
+    },
+    "bla": {
+      "n": 40,
+      "invalid": 4,
+      "disagree": 0,
+      "mean_cpd": 0.0688,
+      "anchored_minus": 0.7875,
+      "ci95": [
+        0.5687,
+        0.9625
+      ],
+      "mean_mock_queries": 0,
+      "mean_honest_sends": 161.8
+    },
+    "center": {
+      "n": 40,
+      "invalid": 0,
+      "disagree": 0,
+      "mean_cpd": 0.45,
+      "anchored_minus": 0.4062,
+      "ci95": [
+        0.2,
+        0.6
+      ],
+      "mean_mock_queries": 0,
+      "mean_honest_sends": 1963.5
+    },
+    "medoid": {
+      "n": 40,
+      "invalid": 0,
+      "disagree": 0,
+      "mean_cpd": 0.6438,
+      "anchored_minus": 0.2125,
+      "ci95": [
+        0.0437,
+        0.3875
+      ],
+      "mean_mock_queries": 0,
+      "mean_honest_sends": 1963.5
+    },
+    "rb_llm": {
+      "n": 40,
+      "invalid": 0,
+      "disagree": 0,
+      "mean_cpd": 0.8875,
+      "anchored_minus": -0.0312,
+      "ci95": [
+        -0.1,
+        0.025
+      ],
+      "mean_mock_queries": 6,
+      "mean_honest_sends": 2520
+    },
+    "no_projection": {
+      "n": 40,
+      "invalid": 0,
+      "disagree": 0,
+      "mean_cpd": 0.8562,
+      "anchored_minus": 0.0,
+      "ci95": [
+        0.0,
+        0.0
+      ],
+      "mean_mock_queries": 4.05,
+      "mean_honest_sends": 1963.5
+    },
+    "no_evidence": {
+      "n": 40,
+      "invalid": 0,
+      "disagree": 0,
+      "mean_cpd": 0.4625,
+      "anchored_minus": 0.3937,
+      "ci95": [
+        0.1875,
+        0.5938
+      ],
+      "mean_mock_queries": 4.05,
+      "mean_honest_sends": 1963.5
+    },
+    "no_trigger": {
+      "n": 40,
+      "invalid": 0,
+      "disagree": 0,
+      "mean_cpd": 0.8812,
+      "anchored_minus": -0.025,
+      "ci95": [
+        -0.075,
+        0.0
+      ],
+      "mean_mock_queries": 6,
+      "mean_honest_sends": 1963.5
+    }
+  }
+}

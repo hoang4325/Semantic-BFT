@@ -1,0 +1,52 @@
+{
+  "suite": "vnext-exploratory",
+  "mode": "des",
+  "sizes": [
+    [
+      7,
+      1
+    ]
+  ],
+  "diameters": [
+    8
+  ],
+  "delay": 2,
+  "jitter": 1,
+  "tau": 2,
+  "seeds": [
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20
+  ],
+  "faults": [
+    "silent",
+    "split",
+    "lure",
+    "spam"
+  ],
+  "variants": [
+    "anchored",
+    "safe",
+    "nr",
+    "sac",
+    "mad",
+    "mad_phase2",
+    "majority",
+    "krum",
+    "tm",
+    "bla",
+    "center",
+    "medoid",
+    "rb_llm",
+    "no_projection",
+    "no_evidence",
+    "no_trigger"
+  ]
+}

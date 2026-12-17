@@ -1,0 +1,32 @@
+{
+  "suite": "vnext-exploratory",
+  "mode": "semantic",
+  "sizes": [
+    [
+      5,
+      1
+    ]
+  ],
+  "diameters": [
+    4
+  ],
+  "delay": 2,
+  "jitter": 1,
+  "tau": 2,
+  "seeds": [
+    17
+  ],
+  "faults": [
+    "split"
+  ],
+  "variants": [
+    "anchored",
+    "nr",
+    "safe",
+    "majority",
+    "mad",
+    "mad_phase2",
+    "rb_llm",
+    "sac"
+  ]
+}

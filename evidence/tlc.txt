@@ -1,0 +1,31 @@
+pcal.trans Version 1.11 of 31 December 2020
+Parsing completed.
+Translation completed.
+New file Witness.tla written.
+RBHonest
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Progress(10) at 2026-12-17 20:25:42: 562 states generated, 148 distinct states found, 0 states left on queue.
+Model checking completed. No error has been found.
+562 states generated, 148 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 10.
+Finished in 01s at (2026-12-17 20:25:42)
+RBFaulty
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Progress(10) at 2026-12-17 20:25:44: 2,266 states generated, 517 distinct states found, 0 states left on queue.
+Model checking completed. No error has been found.
+2266 states generated, 517 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 10.
+Finished in 01s at (2026-12-17 20:25:44)
+Witness
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Model checking completed. No error has been found.
+16411 states generated, 27 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 3.
+Finished in 01s at (2026-12-17 20:25:46)
+Anchored
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Progress(4) at 2026-12-17 20:26:02: 159,788 states generated, 2,672 distinct states found, 0 states left on queue.
+Model checking completed. No error has been found.
+159788 states generated, 2672 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 4.
+Finished in 15s at (2026-12-17 20:26:02)

@@ -1,0 +1,45 @@
+{
+  "suite": "vnext-exploratory",
+  "mode": "des",
+  "sizes": [
+    [
+      4,
+      1
+    ],
+    [
+      8,
+      2
+    ],
+    [
+      16,
+      5
+    ],
+    [
+      32,
+      10
+    ],
+    [
+      64,
+      21
+    ],
+    [
+      100,
+      33
+    ]
+  ],
+  "diameters": [
+    8
+  ],
+  "delay": 2,
+  "jitter": 1,
+  "tau": 2,
+  "seeds": [
+    17
+  ],
+  "faults": [
+    "silent"
+  ],
+  "variants": [
+    "anchored"
+  ]
+}
